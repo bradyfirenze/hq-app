@@ -1,0 +1,5 @@
+data/
+mac/build/
+.DS_Store
+dist/out/
+mac/build/

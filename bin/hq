@@ -1,0 +1,54 @@
+#!/usr/bin/env node
+// hq: put things in the owner's HQ Decisions tab, and read their answers.
+// Inside an HQ chat it knows which chat you are (HQ_CHAT_ID), so his tap comes straight back to you.
+const [, , cmd, ...rest] = process.argv;
+const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
+
+  hq decide "Question, one line" [--why "2 short lines"] [--yes Yes] [--no No] [--link URL --link-label "Open"] [--due today|soon] [--area handoff]
+  hq review "What to look at" (--file /path/to/file | --link URL) [--why "..."]
+  hq send --to "Jeremy Smith" --via outlook|email|instagram|text|link --msg "full message"
+          [--email x@y.com --subject "Re: ..."] [--handle somehandle] [--phone 3175550100] [--link URL]
+          [--attach /path/file.pdf --attach /path/two.docx] [--group "Instagram DMs"] [--title "..."]
+  hq answers [--ack]     what the owner answered that you have not seen yet (--ack marks them seen)
+  hq list                everything still open
+
+Areas: a folder id from HQ, or ceo (defaults to your chat's area).
+Outside HQ, add --from "Your chat name" so the owner knows who asked. Never send anything yourself: To Send gets it ready, the owner presses the button.`;
+if (!cmd || cmd === 'help' || cmd === '--help') { console.log(HELP); process.exit(0); }
+
+const opts = { _: [] };
+for (let i = 0; i < rest.length; i++) {
+  const a = rest[i];
+  if (a.startsWith('--')) {
+    const k = a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase()), v = rest[i + 1] && !rest[i + 1].startsWith('--') ? rest[++i] : true;
+    if (k === 'attach') (opts.attach ||= []).push(v); else opts[k] = v;
+  } else opts._.push(a);
+}
+const base = 'http://127.0.0.1:' + (process.env.HQ_PORT || 4800);
+const call = async (p, body) => {
+  const r = await fetch(base + p, body ? { method: 'POST', headers: { 'content-type': 'application/json', 'x-hq': '1' }, body: JSON.stringify(body) } : {});
+  return r.json();
+};
+const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.from || process.env.HQ_CHAT_NAME || '', area: opts.area || process.env.HQ_PROJECT || '' };
+
+(async () => {
+  try {
+    if (['decide', 'review', 'send'].includes(cmd)) {
+      const title = opts.title || opts._.join(' ') || (cmd === 'send' ? `${opts.to || 'Message'}${opts.via ? ` (${opts.via})` : ''}` : '');
+      if (!title) throw new Error('Give it a title.');
+      if (cmd === 'send' && !opts.msg) throw new Error('send needs --msg "the full message".');
+      if (cmd === 'review' && !opts.file && !opts.link) throw new Error('review needs --file or --link.');
+      const { item } = await call('/api/inbox/add', { kind: cmd, ...opts, ...me, title, attach: opts.attach || [] });
+      console.log(`Added to HQ > Decisions > ${cmd === 'send' ? 'To Send' : cmd === 'review' ? 'Review' : 'Decide'}: ${item.title}${item.auto ? `\nButton: ${item.auto.label}` : ''}\nid: ${item.id}`);
+    } else if (cmd === 'answers') {
+      const all = (await call('/api/inbox')).filter(x => x.answer && !x.delivered && (!me.chatId || x.chatId === me.chatId) && (!opts.from || x.from === opts.from));
+      if (!all.length) console.log('No new answers.');
+      for (const x of all) console.log(`- ${x.title}\n  Answer: ${x.answer.label || x.answer.choice}${x.answer.note ? ` | note: ${x.answer.note}` : ''} (${new Date(x.answer.at).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })} PT)`);
+      if (opts.ack && all.length) await call('/api/inbox/acked', { ids: all.map(x => x.id) });
+    } else if (cmd === 'list') {
+      const open = (await call('/api/inbox')).filter(x => x.status === 'open');
+      if (!open.length) console.log('Nothing open.');
+      for (const x of open) console.log(`- [${x.kind}] ${x.title}${x.from ? ` (from ${x.from})` : ''}`);
+    } else { console.log(HELP); process.exit(1); }
+  } catch (e) { console.error('hq: ' + (e.cause?.code === 'ECONNREFUSED' ? 'HQ is not running on this Mac.' : e.message)); process.exit(1); }
+})();
