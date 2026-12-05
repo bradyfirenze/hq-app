@@ -1471,6 +1471,49 @@ async function askUpdate() {
   };
 }
 loadUpdate(); setInterval(loadUpdate, 30 * 60000);
+
+// ---------- Feedback: ask how HQ works, change your own HQ, or tell the person who shared it that something's wrong ----------
+const FB = { tab: 'ask' };
+async function openFeedback(tab) {
+  if (tab) FB.tab = tab;
+  FB.info = await fetch('/api/feedback').then(r => r.json()).catch(() => ({ items: [], sharedBy: 'the person who shared HQ' }));
+  const card = modal('<div id="fbwrap"></div>', 'wide fbk'); fbDraw(card);
+}
+function fbDraw(card) {
+  const w = card.querySelector('#fbwrap'), who = esc(FB.info.sharedBy), t = FB.tab;
+  const tabs = [['ask', 'Ask a question'], ['change', 'Change my HQ'], ['wrong', "Something's wrong"]];
+  const sent = (FB.info.items || []).slice().reverse().slice(0, 6);
+  w.innerHTML = `<h2>Feedback</h2><p class="fbsub">Ask how something works, change your HQ, or tell ${who} something's wrong.</p>
+    <div class="seg fbtabs">${tabs.map(([k, l]) => `<button data-t="${k}" class="${t === k ? 'on' : ''}">${l}</button>`).join('')}</div>
+    ${t === 'ask' ? `<textarea class="stext" id="fbq" rows="3" placeholder="Like: how do I move a chat to another folder?">${esc(FB.q || '')}</textarea>
+      <div class="mrow"><button class="sbtn p" id="fbask"${FB.busy ? ' disabled' : ''}>${FB.busy ? 'Thinking…' : 'Ask'}</button></div>
+      ${FB.ans ? `<div class="fbans">${esc(FB.ans.answer)}</div>${FB.ans.known ? '' : `<div class="mrow"><button class="sbtn" id="fbfwd">Send this question to ${who}</button></div>`}` : ''}`
+    : t === 'change' ? `<p>Describe what you want different: a color, a size, a new button, a layout tweak. A chat makes the change on your Mac, and it stays when HQ updates. If it needs HQ's own code, the chat sends it to ${who} as a request.</p>
+      <textarea class="stext" id="fbc" rows="4" placeholder="Like: make the chat text a bit bigger">${esc(FB.c || '')}</textarea>
+      <div class="mrow"><button class="sbtn p" id="fbchange">Make the change</button></div>`
+    : `<p>Tell ${who} what broke or what you'd like. It sends HQ's version with it. Never your chats.</p>
+      <textarea class="stext" id="fbw" rows="4" placeholder="What happened, and what you expected">${esc(FB.w || '')}</textarea>
+      <label class="fbchk"><input type="checkbox" id="fblog" checked> Include HQ's recent error log (no chats, emails removed)</label>
+      <div class="mrow"><button class="sbtn p" id="fbsend">Send to ${who}</button></div>`}
+    ${FB.note ? `<p class="fbnote">${esc(FB.note)}</p>` : ''}
+    ${sent.length ? `<h3>SENT</h3><div class="fblist">${sent.map(x => `<div><b>${esc(x.text.slice(0, 90))}</b><span>${x.status === 'sent' ? 'Sent' : 'Waiting to send'} · ${ago(x.at)} ago</span></div>`).join('')}</div>` : ''}`;
+  const q = s => w.querySelector(s), redraw = () => fbDraw(card);
+  w.querySelectorAll('[data-t]').forEach(b => b.onclick = () => { FB.tab = b.dataset.t; FB.note = ''; redraw(); });
+  q('#fbq')?.addEventListener('input', e => { FB.q = e.target.value; });
+  q('#fbc')?.addEventListener('input', e => { FB.c = e.target.value; });
+  q('#fbw')?.addEventListener('input', e => { FB.w = e.target.value; });
+  const send = async (kind, text, withLog) => {
+    const r = await post('/api/feedback/send', { kind, text, withLog });
+    if (r.error) { FB.note = r.error; return redraw(); }
+    FB.note = r.connected ? `Sent to ${FB.info.sharedBy}.` : `Saved. It goes to ${FB.info.sharedBy} as soon as HQ's feedback line is connected.`;
+    FB.info = await fetch('/api/feedback').then(r => r.json()).catch(() => FB.info); redraw();
+  };
+  if (q('#fbask')) q('#fbask').onclick = async () => { if (!FB.q?.trim()) return; FB.busy = true; FB.ans = null; redraw(); FB.ans = await post('/api/feedback/ask', { q: FB.q }); FB.busy = false; redraw(); };
+  if (q('#fbfwd')) q('#fbfwd').onclick = () => { send('question', FB.q, false); FB.ans = null; FB.q = ''; };
+  if (q('#fbchange')) q('#fbchange').onclick = async () => { if (!FB.c?.trim()) return; const r = await post('/api/feedback/change', { text: FB.c }); if (r.chatId) { FB.c = ''; closeModal(); openChat(r.chatId); } else { FB.note = r.error || 'Could not start the chat.'; redraw(); } };
+  if (q('#fbsend')) q('#fbsend').onclick = () => { if (!FB.w?.trim()) return; const t = FB.w; FB.w = ''; send('broken', t, q('#fblog').checked); };
+}
+$('#fbk').onclick = () => openFeedback();
 $('#me').onclick = e => { e.stopPropagation(); openAcct(); };
 document.addEventListener('click', e => { if (!e.target.closest('#acct') && !e.target.closest('#me')) $('#acct').hidden = true; });
 

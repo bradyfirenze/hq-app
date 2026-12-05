@@ -14,6 +14,7 @@ import * as C from './clientdb.mjs';
 import * as U from './updater.mjs';
 import * as K from './known.mjs';
 import * as B from './bringin.mjs';
+import * as F from './feedback.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -30,6 +31,7 @@ fs.mkdirSync(CHATS_DIR, { recursive: true });
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 U.init(ROOT, log);
+F.init(ROOT, log);
 
 // ---------- projects (folders), from data/projects.json; see home.mjs ----------
 const PROJECTS = H.PROJECTS;
@@ -707,6 +709,19 @@ function sortChats(items, folders) {
     p.stdin.end(ask);
   });
 }
+// Feedback › Ask a question: answered from HELP.md only
+function feedbackAsk(q) {
+  return new Promise(resolve => {
+    const no = { answer: `I couldn't reach Claude just now. You can send the question on instead.`, known: false };
+    if (!SIGNED_IN) return resolve(no);
+    const p = spawn(CLAUDE, ['-p', '--model', 'claude-sonnet-5-5', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence', '--system-prompt', F.ASK_PROMPT + F.guide()], { cwd: CLEAN_DIR, env: cleanEnv() });
+    let out = ''; p.stdout.on('data', d => out += d);
+    const t = setTimeout(() => { p.kill(); resolve(no); }, 60000);
+    p.on('close', () => { clearTimeout(t); try { const j = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1)); resolve({ answer: String(j.answer || '').slice(0, 2000), known: !!j.known }); } catch { resolve(out.trim() ? { answer: out.trim().slice(0, 2000), known: false } : no); } });
+    p.on('error', () => { clearTimeout(t); resolve(no); });
+    p.stdin.end(String(q).slice(0, 2000));
+  });
+}
 function makePlan(answers, change, prev) {
   return new Promise(resolve => {
     if (!SIGNED_IN) return resolve(starterPlan(answers));
@@ -1190,6 +1205,12 @@ const handle = async (req, res, phone = false) => {
       return json(res, 200, { count: list.length, chats: list.slice(0, 500).map(c => ({ id: c.id, title: c.title, project: c.project, at: c.archivedAt || c.updatedAt, auto: !!c.autoArchived })) });
     }
     if (req.method === 'GET' && p === '/api/setup') { if (phone) return json(res, 403, {}); return json(res, 200, { state: setupState(), signedIn: SIGNED_IN, signinUrl, home: homeInfo(), hasClaude: fs.existsSync(CLAUDE) }); }
+    if (req.method === 'GET' && (p === '/custom/custom.css' || p === '/custom/custom.js')) {
+      const f = path.join(F.customDir(), path.basename(p));
+      res.writeHead(200, { 'content-type': p.endsWith('.css') ? 'text/css' : 'text/javascript', 'cache-control': 'no-store' });
+      return res.end(fs.existsSync(f) ? fs.readFileSync(f) : '');
+    }
+    if (req.method === 'GET' && p === '/api/feedback') return json(res, 200, { items: F.list(), sharedBy: F.sharedBy(), connected: F.connected(), owner: fs.existsSync(path.join(ROOT, '.git')) });
     if (req.method === 'GET' && p === '/api/update') return json(res, 200, U.state());
     if (req.method === 'GET' && p === '/api/inbox') return json(res, 200, listInbox());
     if (req.method === 'GET' && p === '/api/account') { refreshUsage(); return json(res, 200, { account: ACCOUNT, usage: USAGE, running: Object.values(runners).filter(r => r.status !== 'idle').length }); }
@@ -1217,6 +1238,30 @@ const handle = async (req, res, phone = false) => {
     }
     if (req.method === 'POST' && p.startsWith('/api/')) {
       if (req.headers['x-hq'] !== '1') { res.writeHead(403); return res.end(); }
+      if (p.startsWith('/api/feedback/')) {
+        if (phone) return json(res, 403, {});
+        const b = JSON.parse((await readRaw(req, 1e5)).toString() || '{}');
+        if (p === '/api/feedback/ask') return json(res, 200, await feedbackAsk(b.q || ''));
+        if (p === '/api/feedback/send') { try { return json(res, 200, F.add({ kind: b.kind, text: b.text, from: H.home().owner || P.profile()?.goesBy || '', withLog: !!b.withLog })); } catch (e) { return json(res, 400, { error: e.message }); } }
+        if (p === '/api/feedback/change') {
+          const want = String(b.text || '').trim().slice(0, 3000); if (!want) return json(res, 400, { error: 'Say what to change first.' });
+          if (!PROJECTS.length) return json(res, 400, { error: 'Finish setting up HQ first.' });
+          const owner = fs.existsSync(path.join(ROOT, '.git')), dir = owner ? ROOT : F.customDir();
+          const id = crypto.randomUUID().slice(0, 8);
+          const c = chats[id] = { id, title: 'Change my HQ: ' + want.replace(/\s+/g, ' ').slice(0, 40), titled: true, userTitled: true, project: PROJECTS.some(x => x.id === 'ceo') ? 'ceo' : PROJECTS[0].id, cwd: dir, model: settings().workerModel, createdAt: Date.now(), updatedAt: Date.now() };
+          saveIndex(); pushList();
+          sendUser(c, owner ? `Change my HQ app (its code is in this folder): ${want}` : [
+            `Change my HQ app: ${want}`, '',
+            `How: HQ loads two files of mine after its own code: custom.css and custom.js in this folder (${dir}). Make the change there only. They are kept when HQ updates.`,
+            `HQ's own code is in ${ROOT} (web/index.html, web/app.css, web/app.js). Read it to find the right ids and classes, but never edit anything outside this folder.`,
+            `When it's saved, tell me to quit HQ and open it again to see it.`,
+            `If it can't be done with CSS or a small script (it needs HQ's own code or its server), don't force it. Write the request in two or three plain sentences and send it to ${F.sharedBy()} with:`,
+            `curl -s -X POST -H 'x-hq: 1' -H 'content-type: application/json' http://127.0.0.1:${PORT}/api/feedback/send -d '{"kind":"request","text":"<the request>"}'`,
+            `then tell me it was sent.`].join('\n'));
+          return json(res, 200, { chatId: id });
+        }
+        return json(res, 404, {});
+      }
       if (p === '/api/update/check') { if (phone) return json(res, 403, {}); return json(res, 200, await U.check()); }
       if (p === '/api/update/apply') {
         if (phone) return json(res, 403, {});

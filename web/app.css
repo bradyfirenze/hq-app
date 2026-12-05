@@ -1034,3 +1034,20 @@ html.light #updbar { background: #fff; }
 .subring .sbr b { font-size: 13.5px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .subring .sbr span { font-size: 12px; color: var(--sub); }
 .subring .sbr select { max-width: 170px; background: rgb(var(--fg) / .06); color: var(--ink); border: 1px solid var(--line2); border-radius: 8px; padding: 4px 6px; font: 12.5px inherit; }
+
+/* feedback */
+.mcard.fbk { width: min(640px, 92vw); max-width: 640px; max-height: 86vh; overflow-y: auto; padding: 24px 26px; }
+.fbk h2 { margin: 0; }
+.fbk .fbsub { color: var(--sub); margin: 4px 0 14px; }
+.fbk .fbtabs { display: flex; gap: 4px; margin-bottom: 14px; }
+.fbk .fbtabs button { flex: 1; }
+.fbk textarea { width: 100%; box-sizing: border-box; }
+.fbk .fbans { margin-top: 14px; padding: 14px 16px; border-radius: 12px; background: rgb(var(--fg) / .04); border: 1px solid var(--line); white-space: pre-wrap; line-height: 1.5; color: var(--ink); }
+.fbk .fbchk { display: flex; gap: 8px; align-items: center; color: var(--sub); font-size: 13px; margin-top: 10px; }
+.fbk .fbnote { color: #3cc5f7; font-size: 13.5px; }
+.fbk h3 { font: 700 11px var(--mono); letter-spacing: .12em; color: var(--faint); margin: 20px 0 8px; }
+.fbk .fblist { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.fbk .fblist div { display: flex; flex-direction: column; padding: 9px 13px; border-top: 1px solid var(--line); }
+.fbk .fblist div:first-child { border-top: 0; }
+.fbk .fblist b { font-weight: 600; font-size: 13.5px; }
+.fbk .fblist span { font-size: 12px; color: var(--sub); }
