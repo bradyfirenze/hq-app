@@ -889,7 +889,7 @@ $('#new').onclick = newSection;
 // ---------- first-run setup (a new install): from sign-in to talking with your CEO ----------
 const SU = { st: null, signedIn: false, url: '', step: '', a: {}, plan: null, busy: false, tour: 0, mirror: 0 };
 const SU_STEPS = ['signin', 'intro', 'dump', 'thin', 'level', 'claude', 'asks', 'name', 'plan', 'access', 'phone', 'tour', 'goal', 'done'];
-const SU_DOTS = ['intro', 'dump', 'level', 'claude', 'asks', 'name', 'plan', 'access', 'goal'];
+const SU_DOTS = ['intro', 'known', 'dump', 'level', 'claude', 'asks', 'name', 'plan', 'bring', 'access', 'goal'];
 const suSave = (answers, step) => post('/api/setup/save', { answers, step }).catch(() => {});
 window.hqSetup = {
   onAuth(on) { if (on && SU.step === 'signin' && $('#setup') && !$('#setup').hidden) { SU.signedIn = true; SU.waiting = false; suGo('intro'); } },
@@ -907,7 +907,7 @@ window.hqSetup = {
 function suShow() {
   let el = $('#setup'); if (!el) { el = document.createElement('div'); el.id = 'setup'; document.body.appendChild(el); }
   el.hidden = false; document.documentElement.classList.add('insetup');
-  const i = SU.step === 'done' ? SU_DOTS.length : SU.step === 'building' ? SU_DOTS.indexOf('plan') : SU_DOTS.indexOf(SU.step === 'thin' ? 'dump' : ['phone', 'tour'].includes(SU.step) ? 'access' : SU.step);
+  const i = SU.step === 'done' ? SU_DOTS.length : SU.step === 'building' ? SU_DOTS.indexOf('plan') : SU.step === 'known' ? SU_DOTS.indexOf('known') : SU_DOTS.indexOf(SU.step === 'thin' ? 'dump' : ['phone', 'tour'].includes(SU.step) ? 'access' : SU.step);
   el.innerHTML = `<div class="sucard"><div class="sudots">${SU_DOTS.map((d, k) => `<i class="${k < i ? 'd' : k === i ? 'on' : ''}"></i>`).join('')}</div><div class="subody">${suBody()}</div></div>`;
   suWire(el);
 }
@@ -932,13 +932,31 @@ function suBody() {
     <div class="suhow"><div><span>${ICONS.crown}</span><b>You talk to your CEO</b><p>One chat that knows you and everything you've got going on.</p></div>
     <div><span>${ICONS.rocket}</span><b>The CEO hands jobs to managers</b><p>One manager per folder: a business, a project, a part of life.</p></div>
     <div><span>${ICONS.people}</span><b>Managers start the work</b><p>Each job gets its own chat. Anything that needs you shows up as a tap card.</p></div></div>
-    <p class="sunote">Next, a few questions so HQ can set itself up around you. Talk or type; about 5 minutes.</p>${suBtns('', 'dump', "Let's go")}`;
+    <p class="sunote">Next, a few questions so HQ can set itself up around you. Talk or type; about 5 minutes.</p>${suBtns('', 'known', "Let's go")}`;
   if (s === 'dump') { const m = suMeter(a.dump || ''); return `<h2>Who are you, and what do you do?</h2>
     <input class="sinput suname" placeholder="Your name" value="${esc(a.name || '')}">
     <p>Tell it everything: your work and businesses, the personal stuff, what you hate doing, and the tools you use. Talk if that's easier.</p>
     <div class="suta"><textarea id="sudump" rows="8" placeholder="I run a small design studio called…">${esc(a.dump || '')}</textarea><button class="sumic" id="sumic" data-tip="Talk">${ICONS.mic}</button></div>
     <div id="sumeterw">${m.html}</div>
-    ${suBtns('intro', m.ok ? 'level' : '', 'Continue', m.ok ? '' : `<button class="mbtn" data-next="thin">Continue anyway</button>`)}`; }
+    ${suBtns('known', m.ok ? 'level' : '', 'Continue', m.ok ? '' : `<button class="mbtn" data-next="thin">Continue anyway</button>`)}`; }
+  if (s === 'known') {
+    const K = SU.known || (SU.known = { code: false, paste: false, exp: false, text: '', file: null });
+    if (!SU.scan) { fetch('/api/setup/known/scan', { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/json' }, body: '{}' }).then(r => r.json()).then(j => { SU.scan = j; if (j.any && !K.touched) K.code = true; if (SU.step === 'known') suShow(); }).catch(() => { SU.scan = { any: false }; }); }
+    if (K.busy) return `<div class="suspin"></div><h2>Reading what Claude knows</h2><p class="sunote">Only on this Mac. Under a couple of minutes.</p>`;
+    if (K.profile != null) return `<h2>Here's what Claude knows about you</h2><p>Fix anything wrong or private before it's used. It goes into the next step, where you can add more.</p>
+      <textarea class="stext" id="suprof" rows="12">${esc(K.profile)}</textarea>
+      <div class="subtns"><button class="mbtn" id="suknowagain">Start over</button><span class="grow"></span><button class="mbtn" data-next="dump">Don't use it</button><button class="mbtn p" id="suknowuse">Use this</button></div>`;
+    const sc = SU.scan, found = sc ? (sc.any ? `Found ${sc.memory} memory notes and ${sc.chats} past chats` : 'Nothing found on this Mac') : 'Looking…';
+    const card = (k, t, d, dis) => `<button class="${K[k] ? 'on' : ''}" data-known="${k}"${dis ? ' disabled' : ''}><i></i><div><b>${t}</b><span>${d}</span></div></button>`;
+    return `<h2>Start from what Claude already knows</h2><p>HQ can read what your Claude already knows about you, so you don't have to say it all again. It stays on this Mac, and you see it before it's used.</p>
+      <div class="suacc">${card('code', 'My Claude Code chats and notes', found + '.', sc && !sc.any)}
+      ${card('paste', 'Paste from the Claude app', 'Ask your Claude app to describe you, then paste its answer here.')}
+      ${K.paste ? `<div class="suknow"><button class="mbtn" id="sucopy">${SU.copied ? 'Copied ✓' : 'Copy the question to ask it'}</button><textarea class="stext" id="supaste" rows="5" placeholder="Paste what your Claude app wrote">${esc(K.text)}</textarea></div>` : ''}
+      ${card('exp', 'My claude.ai data export', 'In the Claude app: Settings › Privacy › Export data. It arrives by email as a zip.')}
+      ${K.exp ? `<div class="suknow"><label class="mbtn">${K.file ? esc(K.file.name) : 'Choose the zip'}<input type="file" id="suexp" accept=".zip,.json" hidden></label></div>` : ''}</div>
+      ${K.error ? `<p class="suwarn">${esc(K.error)}</p>` : ''}
+      <div class="subtns"><button class="mbtn" data-go="intro">Back</button><span class="grow"></span><button class="mbtn" data-next="dump">Skip</button><button class="mbtn p" id="suknowgo">Read it</button></div>`;
+  }
   if (s === 'thin') return `<h2>Two quick ones</h2><p>That's a little thin, so HQ has less to go on. These help.</p>
     <label class="sulab">What kind of work do you do?<input class="sinput" data-a="thin1" value="${esc(a.thin1 || '')}"></label>
     <label class="sulab">What would you hand off first?<input class="sinput" data-a="thin2" value="${esc(a.thin2 || '')}"></label>${suBtns('dump', 'level')}`;
@@ -958,6 +976,18 @@ function suBody() {
     <div class="suplan">${pl.sections.map(x => `<div class="sps"><div class="spsh"><span class="tile on">${ICONS[x.icon] || ICONS.grid}</span><b>${esc(x.name)}</b></div>${x.folders.map(f => `<div class="spf"><b>${esc(f.name)}</b><span>${esc(f.about || '')}</span><em>manager</em></div>`).join('')}</div>`).join('')}</div>
     <div class="suchange"><input class="sinput" id="suchg" placeholder="Change something, like: split Work into my two businesses"><button class="mbtn" id="suchgb">Change</button></div>
     ${suBtns('name', '', '', `<button class="mbtn p" id="subuild">Build it</button>`)}`;
+  }
+  if (s === 'bring') {
+    if (!SU.bring) { SU.bring = { loading: true }; post('/api/setup/chats/list', {}).then(r => { SU.bring = { items: r.items || [], folders: r.folders || [], on: new Set() }; if (SU.step === 'bring') suShow(); }).catch(() => { SU.bring = { items: [], folders: [], on: new Set() }; suShow(); }); }
+    const B = SU.bring;
+    if (B.loading) return `<div class="suspin"></div><h2>Looking for your Claude Code chats</h2><p class="sunote">Only reading, on this Mac. Sorting them into your new folders.</p>`;
+    if (B.busy) return `<div class="suspin"></div><h2>Bringing them in</h2>`;
+    if (!B.items.length) return `<h2>Your Claude Code chats</h2><p>No Claude Code chats found on this Mac, so there's nothing to bring in. Your CEO and managers start fresh.</p>${suBtns('', 'access')}`;
+    const opts = B.folders.map(f => `<option value="${esc(f.project)}">${esc(f.section ? f.section + ' › ' + f.name : f.name)}</option>`).join('');
+    return `<h2>Bring in your Claude Code chats</h2><p>Tick the ones you want to keep going in HQ. Each lands under that folder's manager and picks up where it left off. Keep using each one in one place, HQ or the Claude app, so it doesn't split.</p>
+      <div class="subring-bar"><button class="mbtn" id="sub14">Tick the last 2 weeks</button><button class="mbtn" id="subnone">Clear</button><span class="grow"></span><b>${B.on.size} picked</b></div>
+      <div class="subring">${B.items.map((it, i) => `<label class="sbr${B.on.has(i) ? ' on' : ''}"><input type="checkbox" data-bi="${i}"${B.on.has(i) ? ' checked' : ''}><div><b>${esc(it.title)}</b><span>${esc(it.from)} · ${ago(it.at)} ago</span></div><select data-bs="${i}">${opts.replace(`value="${esc(it.project)}"`, `value="${esc(it.project)}" selected`)}</select></label>`).join('')}</div>
+      <div class="subtns"><span class="grow"></span><button class="mbtn" data-next="access">Skip</button><button class="mbtn p" id="subring"${B.on.size ? '' : ' disabled'}>Bring in ${B.on.size || ''} chat${B.on.size === 1 ? '' : 's'}</button></div>`;
   }
   if (s === 'building') return `<div class="suspin"></div><h2>Building your HQ</h2><p class="sunote">Making your folders, your CEO and a manager for each folder.</p>`;
   if (s === 'access') { const v = SU.acc || (SU.acc = { full: true, keepAwake: true, chrome: false }); return `<h2>Let it work without asking every time</h2><p>You can change these any time in Settings.</p>
@@ -984,7 +1014,7 @@ function suWire(el) {
   if (q('#sugo')) q('#sugo').onclick = async () => { SU.waiting = true; suShow(); const r = await post('/api/setup/signin', {}); if (r.signedIn) { SU.signedIn = true; SU.waiting = false; suGo('intro'); } else { if (r.url) SU.url = r.url; suShow(); } };
   if (q('.suname')) q('.suname').oninput = e => { a.name = e.target.value; };
   if (q('#sudump')) {
-    const ta = q('#sudump'), redraw = () => { const m = suMeter(ta.value); q('#sumeterw').innerHTML = m.html; const nb = el.querySelector('.subtns'); nb.outerHTML = suBtns('intro', m.ok ? 'level' : '', 'Continue', m.ok ? '' : `<button class="mbtn" data-next="thin">Continue anyway</button>`); suWireBtns(el); };
+    const ta = q('#sudump'), redraw = () => { const m = suMeter(ta.value); q('#sumeterw').innerHTML = m.html; const nb = el.querySelector('.subtns'); nb.outerHTML = suBtns('known', m.ok ? 'level' : '', 'Continue', m.ok ? '' : `<button class="mbtn" data-next="thin">Continue anyway</button>`); suWireBtns(el); };
     ta.oninput = () => { a.dump = ta.value; redraw(); };
     // the mic writes into the main message box; mirror it into this box while setup is open
     SU.lastIn = input.value;
@@ -996,7 +1026,36 @@ function suWire(el) {
   if (q('#subuild')) q('#subuild').onclick = async () => {
     SU.step = 'building'; suShow(); const r = await post('/api/setup/build', {});
     if (r.sections) { S.sections = r.sections; S.projects = r.projects; S.home = r.home; sec = r.sections[0]?.id; store.set('hq.sec', sec); }
-    suGo('access');
+    suGo('bring');
+  };
+  if (SU.bring?.items) {
+    const B = SU.bring, keep = () => { const y = q('.subring')?.scrollTop; suShow(); const l = $('#setup .subring'); if (l) l.scrollTop = y || 0; };
+    el.querySelectorAll('[data-bi]').forEach(c => c.onchange = () => { const i = +c.dataset.bi; c.checked ? B.on.add(i) : B.on.delete(i); keep(); });
+    el.querySelectorAll('[data-bs]').forEach(x => { x.onclick = e => e.stopPropagation(); x.onchange = () => { B.items[+x.dataset.bs].project = x.value; }; });
+    if (q('#sub14')) q('#sub14').onclick = () => { const t = Date.now() - 14 * 864e5; B.items.forEach((it, i) => { if (it.at >= t) B.on.add(i); }); keep(); };
+    if (q('#subnone')) q('#subnone').onclick = () => { B.on.clear(); keep(); };
+    if (q('#subring')) q('#subring').onclick = async () => {
+      const items = [...B.on].map(i => ({ sessionId: B.items[i].sessionId, project: B.items[i].project }));
+      B.busy = true; suShow(); await post('/api/setup/chats/bring', { items }); B.busy = false; suGo('access');
+    };
+  }
+  el.querySelectorAll('[data-known]').forEach(b => b.onclick = () => { const K = SU.known; K[b.dataset.known] = !K[b.dataset.known]; K.touched = true; K.error = ''; suShow(); });
+  if (q('#supaste')) q('#supaste').oninput = e => { SU.known.text = e.target.value; };
+  if (q('#sucopy')) q('#sucopy').onclick = async () => { try { await navigator.clipboard.writeText(SU.scan?.copyPrompt || ''); } catch { const t = document.createElement('textarea'); t.value = SU.scan?.copyPrompt || ''; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); } SU.copied = true; suShow(); };
+  if (q('#suexp')) q('#suexp').onchange = e => { SU.known.file = e.target.files[0] || null; suShow(); };
+  if (q('#suknowgo')) q('#suknowgo').onclick = async () => {
+    const K = SU.known, paste = K.paste ? K.text.trim() : '';
+    if (!K.code && !paste && !(K.exp && K.file)) { K.error = 'Pick at least one, or Skip.'; return suShow(); }
+    K.busy = true; K.error = ''; suShow();
+    let exportFile = '';
+    if (K.exp && K.file) { const u = await fetch('/api/upload?name=' + encodeURIComponent(K.file.name), { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/octet-stream' }, body: K.file }).then(x => x.json()).catch(() => ({})); if (!u.path) { K.busy = false; K.error = u.error || 'Could not load that file.'; return suShow(); } exportFile = u.path; }
+    const r = await post('/api/setup/known', { code: K.code, paste, exportFile }).catch(() => ({ error: 'HQ did not answer.' }));
+    K.busy = false; if (r.profile) K.profile = r.profile; else K.error = r.error || 'Something went wrong.'; suShow();
+  };
+  if (q('#suknowagain')) q('#suknowagain').onclick = () => { SU.known.profile = null; suShow(); };
+  if (q('#suknowuse')) q('#suknowuse').onclick = async () => {
+    const t = q('#suprof').value.trim(); if (t) { a.known = t; a.dump = a.dump && !a.dump.includes(t.slice(0, 80)) ? t + '\n\n' + a.dump : (a.dump || t); }
+    await suSave(a); suGo('dump');
   };
   el.querySelectorAll('[data-acc]').forEach(b => b.onclick = () => { SU.acc[b.dataset.acc] = !SU.acc[b.dataset.acc]; b.classList.toggle('on'); });
   const accSave = async v => { await post('/api/setup/access', { ...v, next: 'phone' }); suGo('phone'); };

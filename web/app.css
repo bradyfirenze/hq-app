@@ -1017,3 +1017,20 @@ html.light .ctxm { background: rgb(255 255 255 / .98); box-shadow: 0 18px 50px r
 .upderr { color: #ff7a7a; font-size: 13px; min-height: 1em; }
 html.light #updbar { background: #fff; }
 .mcard .mrow { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+/* setup: what Claude already knows */
+.suknow { display: flex; flex-direction: column; gap: 8px; margin: -2px 0 6px 34px; }
+.suknow .mbtn { align-self: flex-start; cursor: pointer; }
+.suacc button[disabled] { opacity: .45; cursor: default; }
+#suprof { width: 100%; font-size: 14px; line-height: 1.5; }
+/* setup: bring in Claude Code chats */
+.subring-bar { display: flex; align-items: center; gap: 8px; margin: 4px 0 8px; }
+.subring-bar b { color: var(--sub); font-size: 12.5px; font-weight: 600; }
+.subring { max-height: 340px; overflow-y: auto; border: 1px solid var(--line); border-radius: 12px; }
+.subring .sbr { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-top: 1px solid var(--line); cursor: pointer; }
+.subring .sbr:first-child { border-top: 0; }
+.subring .sbr.on { background: rgb(60 197 247 / .08); }
+.subring .sbr input { accent-color: #3cc5f7; width: 16px; height: 16px; flex: none; }
+.subring .sbr div { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.subring .sbr b { font-size: 13.5px; font-weight: 600; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.subring .sbr span { font-size: 12px; color: var(--sub); }
+.subring .sbr select { max-width: 170px; background: rgb(var(--fg) / .06); color: var(--ink); border: 1px solid var(--line2); border-radius: 8px; padding: 4px 6px; font: 12.5px inherit; }

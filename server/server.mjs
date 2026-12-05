@@ -12,6 +12,8 @@ import * as P from './prefs.mjs';
 import * as H from './home.mjs';
 import * as C from './clientdb.mjs';
 import * as U from './updater.mjs';
+import * as K from './known.mjs';
+import * as B from './bringin.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -132,7 +134,7 @@ function items(id) {
   if (!itemsCache[id]) { try { itemsCache[id] = JSON.parse(fs.readFileSync(itemsFile(id), 'utf8')); } catch { itemsCache[id] = []; } }
   return itemsCache[id];
 }
-const saveItems = id => { if (!chats[id]?.seat) fs.writeFileSync(itemsFile(id), JSON.stringify(items(id))); };
+const saveItems = id => { if (!linked(chats[id])) fs.writeFileSync(itemsFile(id), JSON.stringify(items(id))); };
 // what a chat runs with: its folder, the instruction files Claude Code loads for it (global, then folder by folder), and its size
 function chatInfo(c) {
   const proj = projectOf(c.project), cwd = c.cwd || proj.dir || HOME, rules = [];
@@ -289,6 +291,8 @@ function readTranscript(sessionId, max = 300) {
 }
 
 // A seat is busy elsewhere if another process is running its session, or its transcript changed in the last 90s.
+// chats that already existed in Claude before HQ (the owner's linked seats, or ones brought in at setup): their history is Claude's own transcript
+const linked = c => !!(c && (c.seat || c.imported));
 function busyElsewhere(chat) {
   if (runners[chat.id]) return false;
   try {
@@ -360,7 +364,7 @@ function systemPrompt(chat) {
     chat.project === 'ceo' ? `You are ${o}'s CEO: the one chat above every section and manager. Before anything else, read START.md and the files in memory/ in your home folder so you know ${o}, their goals and how they want you to work. You never build; you route to managers, check their work and bring ${o} decisions. Keep replies short. Pages for ${o} go in ~/HQ-Pages (see its README.md).` : '',
     `Pages ${o} acts on (things to send, checklists, status) go in ~/HQ-Pages/<kind>/<name>.html, see ~/HQ-Pages/README.md. They show in HQ's Pages tab.`,
     `Make few pages. Before making one, look in ~/HQ-Pages for a page on the same topic or project and update it instead (same file name). One page per topic per project; add a section rather than a new page. Small answers, single facts and quick updates go in the chat, never a page. Only make a page when ${o} has to act on it or will come back to it.`,
-    chat.seat ? `This is your existing chat (${chat.title}), now continued from HQ instead of the Claude desktop app. Desktop-only tools (ccd_*, Artifact, wrap_up) are not available here; just answer in the chat.` : '',
+    linked(chat) ? `This is your existing chat (${chat.title}), now continued from HQ instead of the Claude desktop app. Desktop-only tools (ccd_*, Artifact, wrap_up) are not available here; just answer in the chat.` : '',
     ...P.promptLines(chat, settings(), { sectionId: sectionOf(chat.project) }),
   ].filter(Boolean).join('\n');
 }
@@ -371,7 +375,7 @@ function startRunner(chat) {
     '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--append-system-prompt', systemPrompt(chat)];
   const prefs = settings(), setup = P.runnerSetup(chat, prefs);
   args.push(...setup.args);
-  if (!chat.seat) args.push('--name', chat.title);
+  if (!linked(chat)) args.push('--name', chat.title);
   if (chat.sessionId) args.push('--resume', chat.sessionId);
   const bin = setup.nice ? '/usr/bin/nice' : CLAUDE, argv = setup.nice ? ['-n', String(setup.nice), CLAUDE, ...args] : args;
   const proc = spawn(bin, argv, { cwd: chat.cwd || p.dir, env: { ...cleanEnv(), ...setup.env, HQ_CHAT_ID: chat.id, HQ_CHAT_NAME: String(chat.title || '').replace(/^\s*(🟢|🟡|🟠|⏸️?|🔴|🚨|🔥|✅|🔵)\s*/u, ''), HQ_PROJECT: chat.project }, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -503,7 +507,7 @@ function onMessage(chat, r, m) {
 function ensureRunner(chat) { return runners[chat.id] || startRunner(chat); }
 
 function sendUser(chat, text, opts = {}) {
-  if (chat.seat && busyElsewhere(chat)) {
+  if (linked(chat) && busyElsewhere(chat)) {
     addItem(chat.id, { kind: 'system', text: 'This chat is open in the Claude app right now, so HQ will not write to it (the two would write over each other). Close or archive it there, or keep talking to it in the Claude app.' });
     return false;
   }
@@ -675,6 +679,34 @@ function cleanPlan(j) {
   if (!secs.length) return null;
   return { sections: secs, words: (j.words || []).map(String).filter(Boolean).slice(0, 40), firstJobs: (j.firstJobs || []).map(String).filter(Boolean).slice(0, 3) };
 }
+// setup step "Start from what Claude knows about me": one Claude call, no tools, writes a first-person profile
+function knownProfile(text) {
+  return new Promise(resolve => {
+    if (!SIGNED_IN) return resolve({ error: 'Sign in first.' });
+    if (!text.trim()) return resolve({ error: 'Nothing found to read.' });
+    const p = spawn(CLAUDE, ['-p', '--model', 'claude-sonnet-5-5', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence', '--system-prompt', K.PROMPT], { cwd: CLEAN_DIR, env: cleanEnv() });
+    let out = ''; p.stdout.on('data', d => out += d);
+    const t = setTimeout(() => { p.kill(); resolve({ error: 'Claude took too long. Try fewer sources, or skip.' }); }, 180000);
+    p.on('close', () => { clearTimeout(t); const prof = out.trim(); resolve(prof ? { profile: prof.slice(0, 6000) } : { error: 'Claude did not answer. Try again, or skip.' }); });
+    p.on('error', () => { clearTimeout(t); resolve({ error: 'Could not start Claude.' }); });
+    p.stdin.end(text);
+  });
+}
+// setup step "Bring in my Claude Code chats": Claude sorts the titles into folders (falls back to word matching)
+function sortChats(items, folders) {
+  const fallback = B.suggest(items, folders);
+  return new Promise(resolve => {
+    if (!SIGNED_IN || !items.length) return resolve(fallback);
+    const ask = 'Folders:\n' + folders.map(f => `${f.project}: ${f.name}${f.about ? ' (' + f.about + ')' : ''}`).join('\n') + '\nceo: the CEO, for anything general\n\nChats:\n' + items.map((it, i) => `${i}. ${it.title} [ran in ${it.cwd.replace(HOME, '~')}]`).join('\n');
+    const p = spawn(CLAUDE, ['-p', '--model', 'claude-sonnet-5-5', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence', '--system-prompt', B.SORT_PROMPT], { cwd: CLEAN_DIR, env: cleanEnv() });
+    let out = ''; p.stdout.on('data', d => out += d);
+    const ok = new Set(['ceo', ...folders.map(f => f.project)]);
+    const t = setTimeout(() => { p.kill(); resolve(fallback); }, 60000);
+    p.on('close', () => { clearTimeout(t); let j = {}; try { j = JSON.parse(out.slice(out.indexOf('{'), out.lastIndexOf('}') + 1)); } catch {} resolve(items.map((_, i) => ok.has(j[i]) ? j[i] : fallback[i])); });
+    p.on('error', () => { clearTimeout(t); resolve(fallback); });
+    p.stdin.end(ask);
+  });
+}
 function makePlan(answers, change, prev) {
   return new Promise(resolve => {
     if (!SIGNED_IN) return resolve(starterPlan(answers));
@@ -703,6 +735,11 @@ function buildSetup() {
   if (!fs.existsSync(rules)) fs.writeFileSync(rules, [`# ${goesBy}'s rules`, '', `Made by HQ setup on ${new Date().toISOString().slice(0, 10)}. Edit freely: HQ never rewrites this file.`, '',
     `- Who I am: ${name}. Call me ${goesBy}.`, `- Talk style: ${STYLE_WORDS[a.style] || STYLE_WORDS.plain}.`,
     `- Claude level: ${LEVEL_WORDS[a.level] || 'not said'}${a.since ? `, for ${a.since}` : ''}.`,
+    '', '## How my HQ works (always, whatever else is said)',
+    '- One CEO chat sits above everything. It routes jobs to managers, checks their work and brings me only decisions and big items. It does not do the building itself.',
+    '- Each big part of my work or life is a section, and each folder in it has a manager chat. The managers are where I do most of my talking.',
+    '- A manager starts a new chat for each real job, checks it, and reports back to me and the CEO.',
+    '- New big things get their own folder and manager instead of piling into an existing chat.', '',
     asks.length ? `- Always ask me first before: ${asks.map(k => ASK_WORDS[k]).join(', ')}.` : '- I said nothing needs asking first, but never spend money without asking.',
     '- Each folder has START.md (what it is, decisions) and memory/MEMORY.md (facts). Read them before you start; add a short line after any decision or new fact.',
     '- When I need to choose, ask with a question card (AskUserQuestion), your pick first.', ''].join('\n'));
@@ -735,7 +772,7 @@ function buildSetup() {
   if (!Object.values(chats).some(c => c.project === 'ceo' && c.kind === 'ceo')) { const c = mk('ceo', 'CEO', 'ceo'); c.model = settings().headModel || c.model; }
   for (const s of secs) for (const f of s.folders) mk(f.project, `${f.name} manager`, 'ceo');
   saveIndex(); pushList(); broadcast('sections', secs);
-  st.step = 'access'; st.builtAt = Date.now(); saveSetup(st);
+  st.step = 'bring'; st.builtAt = Date.now(); saveSetup(st);
   return { ok: true, sections: secs, projects: PROJECTS, home: homeInfo() };
 }
 function finishSetup() {
@@ -980,7 +1017,7 @@ function exportChats() {
   fs.mkdirSync(dir, { recursive: true });
   let n = 0;
   for (const c of Object.values(chats)) {
-    const list = c.seat ? readTranscript(c.sessionId) : items(c.id);
+    const list = linked(c) ? readTranscript(c.sessionId) : items(c.id);
     if (!list?.length) continue;
     const md = [`# ${c.title}`, '', `Project: ${c.project}. Started ${new Date(c.createdAt || c.updatedAt).toLocaleString()}.`, '',
       ...list.filter(i => ['user', 'assistant'].includes(i.kind)).map(i => `**${i.kind === 'user' ? O() : 'Claude'}** (${new Date(i.at).toLocaleString()})\n\n${i.text}\n`)].join('\n');
@@ -1027,7 +1064,7 @@ function addItem2(b) {
 // The owner's answer goes straight back to the chat that asked (when HQ can reach it); otherwise it waits for `hq answers`.
 function deliverAnswer(it) {
   const c = it.chatId && chats[it.chatId];
-  if (!c || (c.seat && busyElsewhere(c))) return false;
+  if (!c || (linked(c) && busyElsewhere(c))) return false;
   const a = it.answer;
   const words = it.kind === 'send' ? (a.choice === 'sent' ? 'sent it' : 'marked it handled') : a.choice === 'handled' ? 'marked it already handled' : `chose "${a.label || a.choice}"`;
   const text = `[From HQ Decisions] ${O()} ${words} on: "${it.title}"${a.note ? `. Their note: ${a.note}` : ''}. Carry on from here.`;
@@ -1173,9 +1210,9 @@ const handle = async (req, res, phone = false) => {
     if (req.method === 'GET' && p.startsWith('/api/chat/')) {
       const id = p.split('/')[3];
       if (!chats[id]) return json(res, 404, { error: 'no chat' });
-      if (chats[id].seat && !runners[id]) itemsCache[id] = readTranscript(chats[id].sessionId);
+      if (linked(chats[id]) && !runners[id]) itemsCache[id] = readTranscript(chats[id].sessionId);
       const lastA = [...items(id)].reverse().find(i => i.kind === 'assistant');
-      const lw = runners[id] || !chats[id].seat ? (lastA ? { text: lastA.text, at: lastA.at } : null) : (chats[id].lastWord ? { text: chats[id].lastWord, at: chats[id].lastWordAt } : (lastA ? { text: lastA.text, at: lastA.at } : null));
+      const lw = runners[id] || !linked(chats[id]) ? (lastA ? { text: lastA.text, at: lastA.at } : null) : (chats[id].lastWord ? { text: chats[id].lastWord, at: chats[id].lastWordAt } : (lastA ? { text: lastA.text, at: lastA.at } : null));
       return json(res, 200, { lastWord: lw, chat: chats[id], items: items(id), live: runners[id]?.live || null, status: runners[id]?.status || 'idle' });
     }
     if (req.method === 'POST' && p.startsWith('/api/')) {
@@ -1220,6 +1257,39 @@ const handle = async (req, res, phone = false) => {
         const st = setupState();
         if (st.doneAt && p !== '/api/setup/signin') return json(res, 409, { error: 'Setup is already done.' });
         if (p === '/api/setup/signin') return json(res, 200, startSignin());
+        if (p === '/api/setup/chats/list') {
+          const have = new Set(Object.values(chats).map(c => c.sessionId).filter(Boolean));
+          const items = B.list({ skipIds: have, skipRoots: [H.root(), ROOT] });
+          const about = {}; for (const s of (st.plan?.sections || [])) for (const f of s.folders) about[f.name] = f.about || '';
+          const folders = sections().flatMap(s => s.folders.map(f => ({ project: f.project, name: f.name, section: s.name, about: about[f.name] || '' })));
+          const picks = await sortChats(items.slice(0, 80), folders);
+          return json(res, 200, { items: items.map((it, i) => ({ ...it, project: picks[i] || B.suggest([it], folders)[0] })), folders: [{ project: 'ceo', name: 'CEO', section: '' }, ...folders] });
+        }
+        if (p === '/api/setup/chats/bring') {
+          const ok = new Set(PROJECTS.map(x => x.id)), have = new Set(Object.values(chats).map(c => c.sessionId).filter(Boolean));
+          const real = new Map(B.list({ skipIds: have, skipRoots: [H.root(), ROOT] }).map(it => [it.sessionId, it]));
+          let n = 0;
+          for (const w of (Array.isArray(body.items) ? body.items : []).slice(0, 200)) {
+            const it = real.get(String(w.sessionId)); if (!it) continue;
+            const project = ok.has(w.project) ? w.project : 'ceo';
+            const mgr = project === 'ceo' ? null : Object.values(chats).find(c => c.project === project && c.kind === 'ceo' && !c.archived);
+            const id = crypto.randomUUID().slice(0, 8);
+            chats[id] = { id, title: it.title, titled: true, userTitled: true, project, cwd: it.cwd, sessionId: it.sessionId, imported: it.from, reportsTo: mgr ? mgr.title : '',
+              model: settings().workerModel, createdAt: it.at || Date.now(), updatedAt: it.at || Date.now() };
+            n++;
+          }
+          saveIndex(); pushList();
+          return json(res, 200, { ok: true, brought: n });
+        }
+        if (p === '/api/setup/known/scan') return json(res, 200, { ...K.scan(H.root()), copyPrompt: K.COPY_PROMPT });
+        if (p === '/api/setup/known') {
+          let file = '';
+          if (body.exportFile) { file = path.resolve(String(body.exportFile)); if (!file.startsWith(path.join(DATA, 'uploads') + path.sep) || !fs.existsSync(file)) return json(res, 400, { error: 'Pick the export file again.' }); }
+          let text = '';
+          try { text = K.gather({ code: !!body.code, paste: String(body.paste || '').slice(0, 40000), exportFile: file }, H.root(), CLEAN_DIR); } catch (e) { return json(res, 200, { error: 'Could not read that export: ' + String(e.message || e).slice(0, 120) }); }
+          finally { if (file) fs.rmSync(file, { force: true }); }
+          return json(res, 200, await knownProfile(text));
+        }
         if (p === '/api/setup/save') { st.answers = { ...st.answers, ...(body.answers || {}) }; if (body.step) st.step = String(body.step); return json(res, 200, { state: saveSetup(st) }); }
         if (p === '/api/setup/plan') { if (H.home().setupDone) return json(res, 409, { error: 'Already built.' }); st.plan = await makePlan(st.answers, String(body.change || ''), body.change ? st.plan : null); st.step = 'plan'; saveSetup(st); return json(res, 200, { plan: st.plan, signedIn: SIGNED_IN }); }
         if (p === '/api/setup/build') { if (H.home().setupDone) return json(res, 200, { ok: true, home: homeInfo(), sections: sections(), projects: PROJECTS }); return json(res, 200, buildSetup()); }
