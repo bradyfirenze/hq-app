@@ -29,6 +29,13 @@ HQ is a Mac app that runs your Claude chats in one place, on your own Claude pla
 - **Pages**: things chats make for you to read or act on (status, reports, plans, research). Named and sorted by kind.
 - **Decisions**: things only you can decide. Tap to answer.
 
+## Tools
+The Tools button on the left rail lists what you work in: apps, sites, folders and files. Every chat reads this list, so it uses your tools first.
+- **Add one**: type an app or site name (or paste a link) and press Add. Apps on your Mac show as Ready. Sites open in your Chrome and say Ask first: a chat asks you the first time it needs one, or tap Allow.
+- **A folder** / **A file**: pick one on your Mac. Folders you add here are open to every chat.
+- **On your Mac** suggests apps it found. Click the gray line under a tool to say what it's for. The × takes a tool off the list.
+- Never put passwords or keys here. Keys go in Settings › API Keys.
+
 ## Settings
 Open with the gear on the left rail, or Command-comma.
 - **Access**: full access lets chats work without stopping to ask; your ask-first list (spending money, sending messages as you, posting, deleting) still asks.

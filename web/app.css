@@ -324,7 +324,7 @@ button.me { border: 0; cursor: pointer; box-shadow: 0 0 0 2px var(--c0b0c0e, #0b
 .ami { display: flex; width: 100%; align-items: center; gap: 10px; border: 0; background: none; padding: 8px 8px; border-radius: 9px; font-size: 14px; text-align: left; }
 .ami:hover { background: rgb(var(--fg) / .05); } .ami span { margin-left: auto; color: var(--faint); font-size: 12.5px; }
 .asep { height: 1px; background: var(--line); margin: 6px 4px; }
-#skills, #settings { max-width: 1150px; margin: 0 auto; }
+#skills, #settings, #tools { max-width: 1150px; margin: 0 auto; }
 .skhead { display: flex; align-items: center; justify-content: space-between; }
 .skhead h2, .spane h2 { font: 400 32px/1 var(--head); letter-spacing: 1px; margin: 0 0 12px; display: flex; align-items: baseline; gap: 12px; }
 .skhead h2 small { font: 13px var(--font); color: var(--sub); letter-spacing: 0; }
@@ -1051,3 +1051,27 @@ html.light #updbar { background: #fff; }
 .fbk .fblist div:first-child { border-top: 0; }
 .fbk .fblist b { font-weight: 600; font-size: 13.5px; }
 .fbk .fblist span { font-size: 12px; color: var(--sub); }
+
+/* ---------- Tools ---------- */
+.tcols { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 18px; align-items: start; }
+.tgrp { margin-bottom: 16px; } .tgrp h3 { font: 400 20px var(--head); letter-spacing: 1px; margin: 4px 0 8px; display: flex; align-items: baseline; gap: 8px; }
+.tgrp h3 span { font: 12px var(--font); color: var(--faint); } .tgrp h3 em { margin-left: auto; font: 12.5px var(--font); color: var(--sub); font-style: normal; letter-spacing: 0; }
+.tool { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--line2); background: linear-gradient(180deg, var(--c15181c, #15181c), var(--c111317, #111317)); border-radius: 13px; margin-bottom: 8px; }
+.tini { width: 40px; height: 40px; flex: none; border-radius: 11px; border: 1px solid var(--line2); display: grid; place-items: center; font-weight: 700; font-size: 14px; color: var(--blue); background: rgb(var(--fg) / .04); }
+.tmain { flex: 1; min-width: 0; } .tname { font-weight: 600; font-size: 14.5px; }
+.tnote { color: var(--sub); font-size: 12.5px; cursor: text; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } .tnote:hover { color: var(--ink); }
+.thow { width: 210px; flex: none; color: var(--sub); font-size: 13px; } .thow a { color: var(--blue); margin-left: 4px; }
+.tst { width: 150px; flex: none; font-size: 13px; font-weight: 600; text-align: left; border: 0; background: none; padding: 0; }
+.tst.ok, .tread .ok { color: #4ade80; } .tst.bad, .tread .bad { color: var(--red); } .tst.ask, .tread .ask { color: var(--blue); } .tst.ask:hover { text-decoration: underline; }
+.tx { border: 0; background: none; color: var(--faint); font-size: 16px; padding: 2px 6px; } .tx:hover { color: var(--red); }
+.tright { display: flex; flex-direction: column; gap: 12px; }
+.tmeter { display: flex; align-items: center; gap: 8px; justify-content: flex-end; color: var(--sub); font-size: 13px; } .tmeter b { font: 400 22px var(--head); color: var(--ink); letter-spacing: 1px; }
+.tmeter i { width: 140px; height: 4px; border-radius: 3px; background: rgb(var(--fg) / .1); overflow: hidden; } .tmeter u { display: block; height: 100%; background: var(--blue); }
+.tcard { border: 1px solid var(--line2); border-radius: 13px; padding: 14px; background: rgb(var(--fg) / .025); }
+.tcard h4 { font: 400 17px var(--head); letter-spacing: 1px; margin: 0 0 10px; }
+.trow { display: flex; gap: 8px; margin-bottom: 8px; } .trow input { flex: 1; min-width: 0; border: 1px solid var(--line2); background: var(--panel); border-radius: 10px; padding: 7px 11px; outline: 0; color: var(--ink); } .trow .pill { flex: 1; padding: 7px 10px; }
+.tsug { display: flex; flex-wrap: wrap; gap: 6px; } .tsug .pill { font-size: 12.5px; }
+.tread { list-style: none; padding: 0; margin: 8px 0; font-size: 13px; } .tread li { padding: 3px 0; color: var(--sub); } .tread li b { color: var(--ink); }
+.tempty { border: 1px dashed var(--line2); border-radius: 13px; padding: 22px; } .tempty p { color: var(--sub); margin: 6px 0 0; }
+.sub2.red { color: var(--red); }
+@media (max-width: 900px) { .tcols { grid-template-columns: 1fr; } .thow { display: none; } .tst { width: auto; } }

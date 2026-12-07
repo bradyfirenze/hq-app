@@ -11,6 +11,9 @@ const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
           [--attach /path/file.pdf --attach /path/two.docx] [--group "Instagram DMs"] [--title "..."]
   hq answers [--ack]     what the owner answered that you have not seen yet (--ack marks them seen)
   hq list                everything still open
+  hq tool list           the owner's tools (apps, sites, folders) and which are ready
+  hq tool ok "Name"      the owner said yes to using an ask-first tool
+  hq tool add "Name"     add an app, site or link the owner works in
 
 Areas: a folder id from HQ, or ceo (defaults to your chat's area).
 Outside HQ, add --from "Your chat name" so the owner knows who asked. Never send anything yourself: To Send gets it ready, the owner presses the button.`;
@@ -49,6 +52,15 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
       const open = (await call('/api/inbox')).filter(x => x.status === 'open');
       if (!open.length) console.log('Nothing open.');
       for (const x of open) console.log(`- [${x.kind}] ${x.title}${x.from ? ` (from ${x.from})` : ''}`);
+    } else if (cmd === 'tool') {
+      const [op, ...n] = opts._, name = n.join(' ');
+      if (op === 'list' || !op) { const { tools } = await call('/api/tools'); if (!tools.length) console.log('No tools yet.'); for (const t of tools) console.log(`- ${t.name} (${t.how}${t.url ? ' ' + t.url : ''}${t.path && t.kind !== 'app' ? ' ' + t.path : ''}): ${({ ready: 'ready', ask: 'ask first', missing: 'missing' })[t.status]}`); }
+      else if (['ok', 'add', 'used'].includes(op)) {
+        if (!name) throw new Error('Give the tool a name.');
+        const r = await call('/api/tools', op === 'add' ? { op, text: name, note: opts.note } : { op: op === 'ok' ? 'allow' : 'used', name });
+        if (r.error) throw new Error(r.error);
+        console.log(op === 'add' ? `Added to HQ > Tools: ${r.tool.name} (${r.tool.how})` : op === 'ok' ? `${r.tool.name} is ready.` : 'Noted.');
+      } else throw new Error('tool needs list, ok, add or used.');
     } else { console.log(HELP); process.exit(1); }
   } catch (e) { console.error('hq: ' + (e.cause?.code === 'ECONNREFUSED' ? 'HQ is not running on this Mac.' : e.message)); process.exit(1); }
 })();

@@ -15,6 +15,7 @@ import * as U from './updater.mjs';
 import * as K from './known.mjs';
 import * as B from './bringin.mjs';
 import * as F from './feedback.mjs';
+import * as TL from './tools.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -31,7 +32,7 @@ fs.mkdirSync(CHATS_DIR, { recursive: true });
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 U.init(ROOT, log);
-F.init(ROOT, log);
+F.init(ROOT, log); TL.init(DATA);
 
 // ---------- projects (folders), from data/projects.json; see home.mjs ----------
 const PROJECTS = H.PROJECTS;
@@ -367,6 +368,7 @@ function systemPrompt(chat) {
     `Pages ${o} acts on (things to send, checklists, status) go in ~/HQ-Pages/<kind>/<name>.html, see ~/HQ-Pages/README.md. They show in HQ's Pages tab.`,
     `Make few pages. Before making one, look in ~/HQ-Pages for a page on the same topic or project and update it instead (same file name). One page per topic per project; add a section rather than a new page. Small answers, single facts and quick updates go in the chat, never a page. Only make a page when ${o} has to act on it or will come back to it.`,
     linked(chat) ? `This is your existing chat (${chat.title}), now continued from HQ instead of the Claude desktop app. Desktop-only tools (ccd_*, Artifact, wrap_up) are not available here; just answer in the chat.` : '',
+    TL.promptLine(o),
     ...P.promptLines(chat, settings(), { sectionId: sectionOf(chat.project) }),
   ].filter(Boolean).join('\n');
 }
@@ -377,6 +379,7 @@ function startRunner(chat) {
     '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--append-system-prompt', systemPrompt(chat)];
   const prefs = settings(), setup = P.runnerSetup(chat, prefs);
   args.push(...setup.args);
+  for (const d of TL.folders()) args.push('--add-dir', d);  // folders on the Tools page
   if (!linked(chat)) args.push('--name', chat.title);
   if (chat.sessionId) args.push('--resume', chat.sessionId);
   const bin = setup.nice ? '/usr/bin/nice' : CLAUDE, argv = setup.nice ? ['-n', String(setup.nice), CLAUDE, ...args] : args;
@@ -1210,6 +1213,7 @@ const handle = async (req, res, phone = false) => {
       res.writeHead(200, { 'content-type': p.endsWith('.css') ? 'text/css' : 'text/javascript', 'cache-control': 'no-store' });
       return res.end(fs.existsSync(f) ? fs.readFileSync(f) : '');
     }
+    if (req.method === 'GET' && p === '/api/tools') return json(res, 200, { tools: TL.list(), suggestions: TL.suggestions(), line: TL.promptLine(O()), chrome: !!settings().toolBrowser });
     if (req.method === 'GET' && p === '/api/feedback') return json(res, 200, { items: F.list(), sharedBy: F.sharedBy(), connected: F.connected(), owner: fs.existsSync(path.join(ROOT, '.git')) });
     if (req.method === 'GET' && p === '/api/update') return json(res, 200, U.state());
     if (req.method === 'GET' && p === '/api/inbox') return json(res, 200, listInbox());
@@ -1410,6 +1414,18 @@ const handle = async (req, res, phone = false) => {
       if (p === '/api/business') return json(res, 200, { business: P.setBusiness(body) });
       if (p === '/api/profile') { if (phone) return json(res, 403, {}); return json(res, 200, { profile: P.setProfile(body) }); }
       if (p === '/api/owners') return json(res, 200, { owners: P.setOwners(body.owners) });
+      if (p === '/api/tools') {
+        try {
+          const k = String(body.name || body.id || '');
+          if (body.op === 'add') return json(res, 200, { tool: TL.add(body) });
+          if (body.op === 'pick') { if (phone) return json(res, 403, {}); return json(res, 200, { tool: await TL.pick(body.kind) }); }
+          if (body.op === 'remove') return json(res, 200, { tools: TL.remove(k) });
+          if (body.op === 'allow') return json(res, 200, { tool: TL.allow(k, body.yes !== false) });
+          if (body.op === 'used') return json(res, 200, { tool: TL.used(k) });
+          if (body.op === 'note') return json(res, 200, { tool: TL.setNote(k, body.note) });
+        } catch (e) { return json(res, 200, { error: String(e.message) }); }
+        return json(res, 400, { error: 'op?' });
+      }
       if (p === '/api/keys') {
         if (phone) return json(res, 403, {});
         try {

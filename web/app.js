@@ -612,9 +612,10 @@ function renderLog() {
   $('#team').hidden = view !== 'team';
   $('#pages').hidden = view !== 'pages';
   $('#composer').hidden = view !== 'chats';
-  $('#side').hidden = ['pages', 'skills', 'settings', 'decisions'].includes(view);
+  $('#side').hidden = ['pages', 'skills', 'tools', 'settings', 'decisions'].includes(view);
   $('#decisions').hidden = view !== 'decisions';
   $('#skills').hidden = view !== 'skills';
+  $('#tools').hidden = view !== 'tools';
   $('#settings').hidden = view !== 'settings';
   $('#pageside').hidden = view !== 'pages';
   if (atBottom) sc.scrollTop = sc.scrollHeight;
@@ -622,7 +623,7 @@ function renderLog() {
 function renderHead() {
   const c = S.current, s = secOf(sec);
   $('#tmenu').hidden = $('#tfolder').hidden = !(view === 'chats' && S.current);
-  $('#title').textContent = view === 'decisions' ? 'Decisions' : view === 'skills' ? 'Skills' : view === 'settings' ? 'Settings' : view === 'team' ? 'Team' : view === 'pages' ? 'Pages' : c ? clean(c.title) : 'New chat';
+  $('#title').textContent = view === 'decisions' ? 'Decisions' : view === 'skills' ? 'Skills' : view === 'tools' ? 'Tools' : view === 'settings' ? 'Settings' : view === 'team' ? 'Team' : view === 'pages' ? 'Pages' : c ? clean(c.title) : 'New chat';
   const p = c && S.projects.find(x => x.id === c.project);
   $('#sub').textContent = view !== 'chats' ? '' : c ? [p?.name, c.id === ceoChat()?.id ? 'CEO' : c.kind === 'ceo' ? 'Manager' : c.seat ? null : 'HQ chat', c.reportsTo && c.reportsTo !== (S.home?.owner || '') ? `reports to ${c.reportsTo}` : null].filter(Boolean).join(' · ') : `New chat in ${s?.name || ''}`;
   $('#model').value = c?.model || store.get('hq.model') || S.models[0]?.id;
@@ -650,6 +651,7 @@ async function open(id) {
   if (location.hash === '#/pages') { view = 'pages'; loadPages(); render(); return; }
   if (location.hash === '#/decisions') { view = 'decisions'; render(); loadInbox(); return; }
   if (location.hash === '#/skills') { view = 'skills'; render(); loadSkills(); return; }
+  if (location.hash === '#/tools') { view = 'tools'; render(); loadTools(); return; }
   if (location.hash.startsWith('#/settings')) { view = 'settings'; setPane = location.hash.split('/')[2] || setPane; render(); loadSettings(); return; }
   view = 'chats';
   if (!id) { S.current = null; S.items = []; S.live = null; S.status = 'idle'; S.lastWord = null; if (isPhone() && !phoneNew) $('#app').classList.add('menu'); phoneNew = false; render(); if (!isPhone()) $('#input').focus(); return; }
@@ -1545,6 +1547,47 @@ function renderSkills() {
   el.querySelectorAll('[data-skill]').forEach(c => c.onchange = async () => { const r = await post('/api/skill', { name: c.dataset.skill, on: c.checked }); if (r.error) { alert(r.error); c.checked = !c.checked; } else { const x = SK.skills.find(x => x.name === c.dataset.skill); if (x) x.on = c.checked; } });
 }
 
+// ---------- tools: the apps, sites, folders and files you work in ----------
+let TO = null;
+async function loadTools() { TO = await fetch('/api/tools').then(r => r.json()).catch(() => null); renderTools(); }
+function renderTools() {
+  const el = $('#tools'); if (!TO) { el.innerHTML = '<p class="sub2">Loading…</p>'; return; }
+  const T = TO.tools, ready = T.filter(t => t.status === 'ready'), ask = T.filter(t => t.status === 'ask'), miss = T.filter(t => t.status === 'missing');
+  const ini = n => esc(n.replace(/[^A-Za-z0-9 ]/g, '').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '•');
+  const ico = t => t.kind === 'app' ? '▭' : t.kind === 'folder' ? '📁' : t.kind === 'file' ? '📄' : '🌐';
+  const st = t => ({ ready: '<span class="tst ok">● Ready</span>', ask: `<button class="tst ask" data-tallow="${esc(t.id)}" title="Let chats use it without asking">○ Ask first · Allow</button>`, missing: '<span class="tst bad">● Not found</span>' })[t.status];
+  const row = t => `<div class="tool" data-tid="${esc(t.id)}"><span class="tini">${ini(t.name)}</span><div class="tmain"><div class="tname">${esc(t.name)}</div><div class="tnote" data-tnote="${esc(t.id)}" title="Click to edit what it's for">${esc(t.note || (t.addedAt ? 'Added ' + dayWord(t.addedAt).toLowerCase() : 'Add a note'))}</div></div>
+    <div class="thow">${ico(t)} ${esc(t.how)}${t.url ? ` <a href="#" data-turl="${esc(t.url)}">open</a>` : ''}</div>${st(t)}<button class="tx" data-trm="${esc(t.id)}" title="Remove">×</button></div>`;
+  const grp = (name, l, tip) => l.length ? `<div class="tgrp"><h3>${name} <span>${l.length}</span>${tip ? `<em>${tip}</em>` : ''}</h3>${l.map(row).join('')}</div>` : '';
+  const pct = T.length ? Math.round(ready.length / T.length * 100) : 0;
+  el.innerHTML = `<div class="skhead"><h2>YOUR TOOLS<small>What you work in, and how your chats reach each one</small></h2><button class="pill" id="tref">Refresh</button></div>
+    <div class="tcols"><div class="tleft">
+      ${T.length ? grp('READY', ready) + grp('ASK FIRST', ask, 'A chat asks you the first time it needs one.') + grp('NOT FOUND', miss, 'Moved or deleted. Remove it or add it again.')
+        : '<div class="tempty"><b>No tools yet.</b><p>Add the apps, sites and folders you work in. Every chat sees this list, so it knows to open Final Cut instead of guessing, or to use your Instagram in Chrome.</p></div>'}
+    </div><div class="tright">
+      ${T.length ? `<div class="tmeter"><b>${ready.length} OF ${T.length}</b> ready<i><u style="width:${pct}%"></u></i></div>` : ''}
+      <div class="tcard"><h4>+ ADD ONE</h4><div class="trow"><input id="tadd" placeholder="A tool, site or app" autocomplete="off"><button class="sbtn" id="taddb">Add</button></div>
+        ${isPhone() ? '' : '<div class="trow"><button class="pill" id="tfold">📁 A folder</button><button class="pill" id="tfile">📄 A file</button></div>'}
+        ${TO.suggestions.length ? `<p class="sub2">On your Mac:</p><div class="tsug">${TO.suggestions.map(n => `<button class="pill" data-tsug="${esc(n)}">+ ${esc(n)}</button>`).join('')}</div>` : ''}
+        ${ask.length && !TO.chrome ? '<p class="sub2 red">Sites need <a href="#/settings/permissions">Use Chrome</a> turned on in Settings.</p>' : ''}</div>
+      <div class="tcard"><h4>WHAT EVERY CHAT READS</h4><p class="sub2">Chats use these first, and ask you with a card when one isn't ready.</p>
+        <ul class="tread">${T.map(t => `<li><b>${esc(t.name)}</b> · ${esc(t.how[0].toLowerCase() + t.how.slice(1))} · <span class="${t.status === 'ready' ? 'ok' : t.status === 'ask' ? 'ask' : 'bad'}">${t.status === 'ready' ? 'ready' : t.status === 'ask' ? 'ask first' : 'not found'}</span></li>`).join('') || '<li class="sub2">Nothing yet.</li>'}</ul>
+        <p class="sub2">Names and places only: never a password or a key. Keys go in <a href="#/settings/apikeys">Settings › API Keys</a>. Folders you add here open up to every chat.</p></div>
+    </div></div>`;
+  const q = s => el.querySelector(s), qa = s => el.querySelectorAll(s);
+  const done = (r, msg) => { if (r.error) { toast(r.error, 3000); return false; } if (msg) toast(msg, 2200); loadTools(); return true; };
+  const add = async text => { if (!text.trim()) return; const r = await post('/api/tools', { op: 'add', text }); done(r, r.tool && `Added ${r.tool.name}: ${r.tool.how.toLowerCase()}`); };
+  q('#tref').onclick = loadTools;
+  q('#taddb').onclick = () => add(q('#tadd').value);
+  q('#tadd').onkeydown = e => { if (e.key === 'Enter') add(e.target.value); };
+  qa('[data-tsug]').forEach(b => b.onclick = () => add(b.dataset.tsug));
+  [['#tfold', 'folder'], ['#tfile', 'file']].forEach(([id, kind]) => q(id) && (q(id).onclick = async () => { toast('Pick it in the window that opened…', 4000); const r = await post('/api/tools', { op: 'pick', kind }); if (r.error === 'Nothing picked.') return; done(r, r.tool && `Added ${r.tool.name}`); }));
+  qa('[data-tallow]').forEach(b => b.onclick = async () => done(await post('/api/tools', { op: 'allow', id: b.dataset.tallow }), 'Chats can use it now without asking.'));
+  qa('[data-trm]').forEach(b => b.onclick = async () => { const t = T.find(x => x.id === b.dataset.trm); if (!confirm(`Take ${t?.name} off your tools? Chats stop seeing it.`)) return; done(await post('/api/tools', { op: 'remove', id: b.dataset.trm })); });
+  qa('[data-turl]').forEach(a => a.onclick = e => { e.preventDefault(); post('/api/openurl', { url: a.dataset.turl }); });
+  qa('[data-tnote]').forEach(n => n.onclick = async () => { const t = T.find(x => x.id === n.dataset.tnote); const v = prompt(`What is ${t.name} for?`, t.note || ''); if (v === null) return; done(await post('/api/tools', { op: 'note', id: t.id, note: v })); });
+}
+
 // ---------- settings ----------
 // Every control here saves one setting (data-k) and the server or this window acts on it. Nothing is just for show.
 let ST = null, setPane = 'goal', setQ = '';
@@ -1752,7 +1795,7 @@ function paneHTML() {
         ${locked(['Pictures keep their true shape', 'Phone inputs stay 16px so iOS does not zoom'])}`;
     }
     case 'keys': {
-      const RAIL = [['pages', 'Pages'], ['decisions', 'Decisions'], ['team', 'Team'], ['skills', 'Skills'], ['speak', 'Voice replies button']];
+      const RAIL = [['pages', 'Pages'], ['decisions', 'Decisions'], ['team', 'Team'], ['tools', 'Tools'], ['skills', 'Skills'], ['speak', 'Voice replies button']];
       return `<h2>SIDEBAR & KEYS</h2><h3>Rail</h3>${grp('', [r2('Chats', '<span class="lock">Always shown</span>'), ...RAIL.map(([id, n]) => r2(n, `<label class="tg"><input type="checkbox" data-rail="${id}" ${st.railHidden.includes(id) ? '' : 'checked'}><i></i></label>`)), r2('Settings', '<span class="lock">Always shown</span>')])}
         ${grp('Chats list', [r2('Sort chats', seg('sort', [['needs', 'Needs you first'], ['az', 'A to Z']])), r2('Open on launch', sel('openOnLaunch', [['last', 'Last place'], ['ceo', 'CEO'], ['new', 'New chat'], ['decisions', 'Decisions']])),
           r2('Sidebar width', rng('sideWidth', 280, 780, 10, v => v + 'px'), 'You can also drag the sidebar edge.'), r2('Unread dots', tg('unreadDots')), r2('Counts on folders and sections', tg('counts')),
