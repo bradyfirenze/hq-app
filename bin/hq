@@ -14,6 +14,8 @@ const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
   hq tool list           the owner's tools (apps, sites, folders) and which are ready
   hq tool ok "Name"      the owner said yes to using an ask-first tool
   hq tool add "Name"     add an app, site or link the owner works in
+  hq app list            every app, dashboard and claude.ai page the owner has built
+  hq app add "<link or folder>" --name "Name"   put an app you built on HQ's Apps screen
 
 Areas: a folder id from HQ, or ceo (defaults to your chat's area).
 Outside HQ, add --from "Your chat name" so the owner knows who asked. Never send anything yourself: To Send gets it ready, the owner presses the button.`;
@@ -61,6 +63,15 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
         if (r.error) throw new Error(r.error);
         console.log(op === 'add' ? `Added to HQ > Tools: ${r.tool.name} (${r.tool.how})` : op === 'ok' ? `${r.tool.name} is ready.` : 'Noted.');
       } else throw new Error('tool needs list, ok, add or used.');
+    } else if (cmd === 'app') {
+      const [op, ...n] = opts._, text = n.join(' ');
+      if (op === 'list' || !op) { const { apps } = await call('/api/apps'); for (const a of apps.filter(x => !x.hidden)) console.log(`- ${a.name}: ${a.url || a.path}${a.kind === 'local' ? (a.running ? ' (running)' : ' (not running)') : ''}`); }
+      else if (op === 'add') {
+        if (!text) throw new Error('Give a link or a folder.');
+        const r = await call('/api/apps', { op, text, name: opts.name, area: opts.area || me.area });
+        if (r.error) throw new Error(r.error);
+        console.log(`Added to HQ > Apps: ${r.app.name}`);
+      } else throw new Error('app needs list or add.');
     } else { console.log(HELP); process.exit(1); }
   } catch (e) { console.error('hq: ' + (e.cause?.code === 'ECONNREFUSED' ? 'HQ is not running on this Mac.' : e.message)); process.exit(1); }
 })();

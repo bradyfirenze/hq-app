@@ -29,6 +29,13 @@ HQ is a Mac app that runs your Claude chats in one place, on your own Claude pla
 - **Pages**: things chats make for you to read or act on (status, reports, plans, research). Named and sorted by kind.
 - **Decisions**: things only you can decide. Tap to answer.
 
+## Apps
+The Apps button on the left rail shows everything you've built: apps on your Mac, dashboards, and claude.ai pages (artifacts).
+- HQ finds them on its own: claude.ai pages your Claude Code chats made, and folders on your Mac with a "Start …" launcher.
+- **Click an app** to open it. A Mac app that isn't running gets started first. claude.ai pages open in your browser.
+- Filter by part of your life at the top, or search. Hover a card to pin it (★), rename it (✎), open its folder (📁) or hide it (×). Hidden ones wait under Hidden.
+- **Add one**: paste any link or a folder path. Pages made in claude.ai chats aren't on your Mac, so paste those links once. Chats add new apps here themselves when they build one.
+
 ## Tools
 The Tools button on the left rail lists what you work in: apps, sites, folders and files. Every chat reads this list, so it uses your tools first.
 - **Add one**: type an app or site name (or paste a link) and press Add. Apps on your Mac show as Ready. Sites open in your Chrome and say Ask first: a chat asks you the first time it needs one, or tap Allow.

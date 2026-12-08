@@ -16,6 +16,7 @@ import * as K from './known.mjs';
 import * as B from './bringin.mjs';
 import * as F from './feedback.mjs';
 import * as TL from './tools.mjs';
+import * as AP from './apps.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -32,7 +33,7 @@ fs.mkdirSync(CHATS_DIR, { recursive: true });
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 U.init(ROOT, log);
-F.init(ROOT, log); TL.init(DATA);
+F.init(ROOT, log); TL.init(DATA); AP.init(DATA);
 
 // ---------- projects (folders), from data/projects.json; see home.mjs ----------
 const PROJECTS = H.PROJECTS;
@@ -369,6 +370,7 @@ function systemPrompt(chat) {
     `Make few pages. Before making one, look in ~/HQ-Pages for a page on the same topic or project and update it instead (same file name). One page per topic per project; add a section rather than a new page. Small answers, single facts and quick updates go in the chat, never a page. Only make a page when ${o} has to act on it or will come back to it.`,
     linked(chat) ? `This is your existing chat (${chat.title}), now continued from HQ instead of the Claude desktop app. Desktop-only tools (ccd_*, Artifact, wrap_up) are not available here; just answer in the chat.` : '',
     TL.promptLine(o),
+    AP.promptLine(o),
     ...P.promptLines(chat, settings(), { sectionId: sectionOf(chat.project) }),
   ].filter(Boolean).join('\n');
 }
@@ -1213,6 +1215,12 @@ const handle = async (req, res, phone = false) => {
       res.writeHead(200, { 'content-type': p.endsWith('.css') ? 'text/css' : 'text/javascript', 'cache-control': 'no-store' });
       return res.end(fs.existsSync(f) ? fs.readFileSync(f) : '');
     }
+    if (req.method === 'GET' && p === '/api/apps') {
+      if (url.searchParams.get('fresh')) AP.refresh();
+      const areas = PROJECTS.filter(x => x.id !== 'ceo').map(x => ({ id: x.id, name: x.name }));
+      const apps = withExtras((await AP.list(areas)).map(a => ({ ...a, title: a.name, at: a.at || 0 }))).map(({ title, chatId, ...a }) => a);
+      return json(res, 200, { apps, areas });
+    }
     if (req.method === 'GET' && p === '/api/tools') return json(res, 200, { tools: TL.list(), suggestions: TL.suggestions(), line: TL.promptLine(O()), chrome: !!settings().toolBrowser });
     if (req.method === 'GET' && p === '/api/feedback') return json(res, 200, { items: F.list(), sharedBy: F.sharedBy(), connected: F.connected(), owner: fs.existsSync(path.join(ROOT, '.git')) });
     if (req.method === 'GET' && p === '/api/update') return json(res, 200, U.state());
@@ -1414,6 +1422,19 @@ const handle = async (req, res, phone = false) => {
       if (p === '/api/business') return json(res, 200, { business: P.setBusiness(body) });
       if (p === '/api/profile') { if (phone) return json(res, 403, {}); return json(res, 200, { profile: P.setProfile(body) }); }
       if (p === '/api/owners') return json(res, 200, { owners: P.setOwners(body.owners) });
+      if (p === '/api/apps') {
+        try {
+          const id = String(body.id || '');
+          if (body.op === 'add') return json(res, 200, { app: AP.add(body) });
+          if (body.op === 'hide') { AP.hide(id, body.on !== false); return json(res, 200, { ok: true }); }
+          if (body.op === 'pin') { AP.pin(id, body.on !== false); return json(res, 200, { ok: true }); }
+          if (body.op === 'rename') { AP.rename(id, body.name); return json(res, 200, { ok: true }); }
+          if (body.op === 'used') { AP.used(id); return json(res, 200, { ok: true }); }
+          if (body.op === 'folder') { if (phone) return json(res, 403, {}); return json(res, 200, await AP.folder(id)); }
+          if (body.op === 'start') { if (phone) return json(res, 403, {}); return json(res, 200, await AP.start(id)); }
+        } catch (e) { return json(res, 200, { error: String(e.message) }); }
+        return json(res, 400, { error: 'op?' });
+      }
       if (p === '/api/tools') {
         try {
           const k = String(body.name || body.id || '');

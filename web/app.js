@@ -612,10 +612,11 @@ function renderLog() {
   $('#team').hidden = view !== 'team';
   $('#pages').hidden = view !== 'pages';
   $('#composer').hidden = view !== 'chats';
-  $('#side').hidden = ['pages', 'skills', 'tools', 'settings', 'decisions'].includes(view);
+  $('#side').hidden = ['pages', 'skills', 'apps', 'tools', 'settings', 'decisions'].includes(view);
   $('#decisions').hidden = view !== 'decisions';
   $('#skills').hidden = view !== 'skills';
   $('#tools').hidden = view !== 'tools';
+  $('#apps').hidden = view !== 'apps';
   $('#settings').hidden = view !== 'settings';
   $('#pageside').hidden = view !== 'pages';
   if (atBottom) sc.scrollTop = sc.scrollHeight;
@@ -623,7 +624,7 @@ function renderLog() {
 function renderHead() {
   const c = S.current, s = secOf(sec);
   $('#tmenu').hidden = $('#tfolder').hidden = !(view === 'chats' && S.current);
-  $('#title').textContent = view === 'decisions' ? 'Decisions' : view === 'skills' ? 'Skills' : view === 'tools' ? 'Tools' : view === 'settings' ? 'Settings' : view === 'team' ? 'Team' : view === 'pages' ? 'Pages' : c ? clean(c.title) : 'New chat';
+  $('#title').textContent = view === 'decisions' ? 'Decisions' : view === 'skills' ? 'Skills' : view === 'tools' ? 'Tools' : view === 'apps' ? 'Apps' : view === 'settings' ? 'Settings' : view === 'team' ? 'Team' : view === 'pages' ? 'Pages' : c ? clean(c.title) : 'New chat';
   const p = c && S.projects.find(x => x.id === c.project);
   $('#sub').textContent = view !== 'chats' ? '' : c ? [p?.name, c.id === ceoChat()?.id ? 'CEO' : c.kind === 'ceo' ? 'Manager' : c.seat ? null : 'HQ chat', c.reportsTo && c.reportsTo !== (S.home?.owner || '') ? `reports to ${c.reportsTo}` : null].filter(Boolean).join(' · ') : `New chat in ${s?.name || ''}`;
   $('#model').value = c?.model || store.get('hq.model') || S.models[0]?.id;
@@ -652,6 +653,7 @@ async function open(id) {
   if (location.hash === '#/decisions') { view = 'decisions'; render(); loadInbox(); return; }
   if (location.hash === '#/skills') { view = 'skills'; render(); loadSkills(); return; }
   if (location.hash === '#/tools') { view = 'tools'; render(); loadTools(); return; }
+  if (location.hash === '#/apps') { view = 'apps'; render(); loadApps(); return; }
   if (location.hash.startsWith('#/settings')) { view = 'settings'; setPane = location.hash.split('/')[2] || setPane; render(); loadSettings(); return; }
   view = 'chats';
   if (!id) { S.current = null; S.items = []; S.live = null; S.status = 'idle'; S.lastWord = null; if (isPhone() && !phoneNew) $('#app').classList.add('menu'); phoneNew = false; render(); if (!isPhone()) $('#input').focus(); return; }
@@ -1547,6 +1549,62 @@ function renderSkills() {
   el.querySelectorAll('[data-skill]').forEach(c => c.onchange = async () => { const r = await post('/api/skill', { name: c.dataset.skill, on: c.checked }); if (r.error) { alert(r.error); c.checked = !c.checked; } else { const x = SK.skills.find(x => x.name === c.dataset.skill); if (x) x.on = c.checked; } });
 }
 
+// ---------- apps: everything the owner has built, at a glance ----------
+let AP = null, apFilter = store.get('hq.apfilter') || 'all', apQ = '';
+async function loadApps(fresh) { AP = await fetch('/api/apps' + (fresh ? '?fresh=1' : '')).then(r => r.json()).catch(() => null); renderApps(); }
+function renderApps() {
+  const el = $('#apps'); if (!AP) { el.innerHTML = '<p class="sub2">Finding your apps…</p>'; return; }
+  const areaName = id => AP.areas.find(a => a.id === id)?.name || 'Other';
+  const q = apQ.toLowerCase();
+  const vis = AP.apps.filter(a => !a.hidden), hid = AP.apps.filter(a => a.hidden);
+  const inF = a => apFilter === 'all' || (apFilter === 'pinned' ? a.pinned : apFilter === 'other' ? !a.area : a.area === apFilter);
+  const list = (apFilter === 'hidden' ? hid : vis.filter(inF)).filter(a => !q || `${a.name} ${a.from || ''} ${a.path || ''} ${areaName(a.area)}`.toLowerCase().includes(q));
+  const used = [...new Set(vis.map(a => a.area))].sort((x, y) => (x ? 0 : 1) - (y ? 0 : 1) || areaName(x).localeCompare(areaName(y)));
+  const chip = (id, name, n) => `<button class="pill apf ${apFilter === id ? 'on' : ''}" data-apf="${esc(id)}">${esc(name)} <span>${n}</span></button>`;
+  const hue = s => [...String(s)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
+  const ini = n => esc(n.replace(/[^A-Za-z0-9 ]/g, '').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '•');
+  const meta = a => a.kind === 'local' ? (a.running ? '<span class="apon">● Running</span>' : a.launcher ? '<span class="apoff">○ Not running · opens it</span>' : '<span class="apoff">○ Not running</span>')
+    : a.kind === 'claude' ? `claude.ai${a.at ? ' · ' + dayWord(a.at) : ''}` : esc(String(a.url || '').replace(/^https?:\/\/(www\.)?/, '').split('/')[0]);
+  const card = a => {
+    const th = a.thumb && (a.kind !== 'local' || a.running) ? `<img src="${esc(a.thumb)}" alt="" loading="lazy">` : `<span class="apini" style="--h:${hue(a.name)}">${ini(a.name)}</span>`;
+    return `<button class="pcard apcard" data-apid="${esc(a.id)}" style="--k:hsl(${hue(a.area || a.name)} 60% 55%)"><div class="th">${th}<span class="apkind">${a.kind === 'local' ? 'On this Mac' : a.kind === 'claude' ? 'claude.ai' : 'Link'}</span></div>
+      <div class="bd"><div class="pt">${a.pinned ? '★ ' : ''}${esc(a.name)}</div><div class="pm">${esc(areaName(a.area))} · ${meta(a)}</div></div>
+      ${apFilter === 'hidden' ? '<span class="unhide" data-apa="unhide">Bring back</span>' : `<span class="apacts"><span data-apa="pin" title="${a.pinned ? 'Unpin' : 'Pin to the top'}">${a.pinned ? '★' : '☆'}</span><span data-apa="rename" title="Rename">✎</span>${a.kind === 'local' ? '<span data-apa="folder" title="Open its folder">📁</span>' : ''}<span data-apa="hide" title="Hide">×</span></span>`}</button>`;
+  };
+  const sec = (name, l, tip) => l.length ? `<h3 class="aph">${name} <span>${l.length}</span>${tip ? `<em>${tip}</em>` : ''}</h3><div class="pgrid">${l.map(card).join('')}</div>` : '';
+  const loc = list.filter(a => a.kind === 'local'), cl = list.filter(a => a.kind === 'claude'), web = list.filter(a => a.kind === 'web');
+  el.innerHTML = `<div class="skhead"><h2>YOUR APPS<small>Everything you've built, in one place</small></h2><div class="aptop"><input id="apq" placeholder="Search apps" value="${esc(apQ)}" autocomplete="off"><button class="pill" id="apref">Refresh</button></div></div>
+    <div class="apfs">${chip('all', 'All', vis.length)}${vis.some(a => a.pinned) ? chip('pinned', '★ Pinned', vis.filter(a => a.pinned).length) : ''}${used.map(id => chip(id || 'other', areaName(id), vis.filter(a => a.area === id).length)).join('')}${hid.length ? chip('hidden', 'Hidden', hid.length) : ''}</div>
+    ${list.length ? sec('ON THIS MAC', loc, 'Apps that run on your Mac. Click one: HQ starts it if it isn\'t running.') + sec('CLAUDE.AI PAGES', cl, 'Artifacts and dashboards. They open in your browser.') + sec('LINKS', web)
+      : `<div class="tempty"><b>${apFilter === 'hidden' ? 'Nothing hidden.' : q ? 'No apps match.' : 'No apps here yet.'}</b><p>HQ finds claude.ai pages your chats made and apps on your Mac with a "Start …" launcher. Add anything else below.</p></div>`}
+    <div class="tcard apadd"><h4>+ ADD ONE</h4><div class="trow"><input id="apadd" placeholder="Paste a claude.ai link, any link, or a folder path" autocomplete="off"><button class="sbtn" id="apaddb">Add</button></div>
+      <p class="sub2">Pages made in claude.ai chats (not Claude Code) aren't on this Mac, so paste their links here once. Chats add new apps themselves when they build one.</p></div>`;
+  const qs = s => el.querySelector(s);
+  qs('#apq').oninput = e => { apQ = e.target.value; const pos = e.target.selectionStart; renderApps(); const i = $('#apq'); i.focus(); i.setSelectionRange(pos, pos); };
+  qs('#apref').onclick = () => { toast('Looking again…', 1500); loadApps(true); };
+  el.querySelectorAll('[data-apf]').forEach(b => b.onclick = () => { apFilter = b.dataset.apf; store.set('hq.apfilter', apFilter); renderApps(); });
+  const add = async () => { const v = qs('#apadd').value.trim(); if (!v) return; const r = await post('/api/apps', { op: 'add', text: v }); if (r.error) return toast(r.error, 3000); toast(`Added ${r.app.name}`, 2000); loadApps(); };
+  qs('#apaddb').onclick = add; qs('#apadd').onkeydown = e => { if (e.key === 'Enter') add(); };
+  el.querySelectorAll('.apcard').forEach(b => b.onclick = async e => {
+    const a = AP.apps.find(x => x.id === b.dataset.apid); if (!a) return;
+    const act = e.target.closest('[data-apa]')?.dataset.apa;
+    if (act === 'pin') { await post('/api/apps', { op: 'pin', id: a.id, on: !a.pinned }); return loadApps(); }
+    if (act === 'hide') { await post('/api/apps', { op: 'hide', id: a.id }); toast('Hidden. The Hidden filter brings it back.', 2500); return loadApps(); }
+    if (act === 'unhide') { await post('/api/apps', { op: 'hide', id: a.id, on: false }); return loadApps(); }
+    if (act === 'rename') { const v = prompt('Name it', a.name); if (v === null) return; await post('/api/apps', { op: 'rename', id: a.id, name: v }); return loadApps(); }
+    if (act === 'folder') { await post('/api/apps', { op: 'folder', id: a.id }); return; }
+    if (a.kind !== 'local') { post('/api/apps', { op: 'used', id: a.id }); if (onMac) await post('/api/openurl', { url: a.url }); else window.open(a.url, '_blank', 'noopener'); return; }
+    if (!onMac) return toast('Mac apps open on the Mac itself.', 2500);
+    if (!a.running) toast(a.launcher ? `Starting ${a.name}…` : `${a.name} isn't running. Opening its folder.`, 3000);
+    const r = await post('/api/apps', { op: 'start', id: a.id });
+    if (r.error) return toast(r.error, 3000);
+    if (r.url) await post('/api/openurl', { url: r.url });
+    if (r.slow) toast('Still starting. Give it a few seconds, then reload the page.', 4000);
+    loadApps();
+  });
+  if (native) for (const a of list.filter(x => x.needThumb && x.url && (x.kind !== 'local' || x.running))) askThumbs([a]);
+}
+
 // ---------- tools: the apps, sites, folders and files you work in ----------
 let TO = null;
 async function loadTools() { TO = await fetch('/api/tools').then(r => r.json()).catch(() => null); renderTools(); }
@@ -1795,7 +1853,7 @@ function paneHTML() {
         ${locked(['Pictures keep their true shape', 'Phone inputs stay 16px so iOS does not zoom'])}`;
     }
     case 'keys': {
-      const RAIL = [['pages', 'Pages'], ['decisions', 'Decisions'], ['team', 'Team'], ['tools', 'Tools'], ['skills', 'Skills'], ['speak', 'Voice replies button']];
+      const RAIL = [['pages', 'Pages'], ['decisions', 'Decisions'], ['team', 'Team'], ['apps', 'Apps'], ['tools', 'Tools'], ['skills', 'Skills'], ['speak', 'Voice replies button']];
       return `<h2>SIDEBAR & KEYS</h2><h3>Rail</h3>${grp('', [r2('Chats', '<span class="lock">Always shown</span>'), ...RAIL.map(([id, n]) => r2(n, `<label class="tg"><input type="checkbox" data-rail="${id}" ${st.railHidden.includes(id) ? '' : 'checked'}><i></i></label>`)), r2('Settings', '<span class="lock">Always shown</span>')])}
         ${grp('Chats list', [r2('Sort chats', seg('sort', [['needs', 'Needs you first'], ['az', 'A to Z']])), r2('Open on launch', sel('openOnLaunch', [['last', 'Last place'], ['ceo', 'CEO'], ['new', 'New chat'], ['decisions', 'Decisions']])),
           r2('Sidebar width', rng('sideWidth', 280, 780, 10, v => v + 'px'), 'You can also drag the sidebar edge.'), r2('Unread dots', tg('unreadDots')), r2('Counts on folders and sections', tg('counts')),
