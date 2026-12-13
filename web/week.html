@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Your week</title>
+<style>
+@font-face { font-family: Bebas; src: url(/fonts/bebas-neue.woff2) format("woff2"); }
+* { box-sizing: border-box; } :root { --ink: #f2f5f7; --sub: #98a2ab; --faint: #626c75; --line: rgb(255 255 255 / .1); --card: rgb(255 255 255 / .035); --blue: #3cc5f7; --green: #4ade80; --yellow: #f7c948; --teal: #2fe0b5; }
+body { margin: 0; background: #08090c; color: var(--ink); font: 15px/1.5 Inter, -apple-system, "SF Pro Text", sans-serif; -webkit-font-smoothing: antialiased; }
+main { max-width: 860px; margin: 0 auto; padding: 34px 22px 90px; }
+h1 { font: 400 46px/1 Bebas, Impact, sans-serif; letter-spacing: 1px; margin: 4px 0 18px; } h2 { font-size: 12px; letter-spacing: 1.5px; color: var(--sub); margin: 40px 0 12px; font-weight: 600; text-transform: uppercase; }
+.top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; } .eye { white-space: nowrap; font-size: 12px; letter-spacing: 1.5px; color: var(--sub); font-weight: 600; flex: 1; }
+button { font: inherit; color: inherit; cursor: pointer; } .pill { border: 1px solid var(--line); background: none; border-radius: 99px; padding: 6px 15px; font-size: 14px; color: var(--sub); } .pill:hover { color: var(--ink); } .pill.on { border-color: var(--ink); color: var(--ink); } .pill:disabled { opacity: .35; cursor: default; }
+.hero { border: 1px solid rgb(60 197 247 / .35); border-radius: 22px; background: linear-gradient(135deg, rgb(60 197 247 / .1), rgb(255 255 255 / .02) 60%); padding: 26px 28px; display: grid; grid-template-columns: 1.2fr 1fr; gap: 24px; align-items: center; }
+.num { font: 400 104px/.9 Bebas, Impact, sans-serif; color: var(--green); letter-spacing: 1px; } .hero p { margin: 8px 0 0; color: var(--sub); } .cmp { font-weight: 600; color: var(--ink); }
+.bars { display: grid; gap: 14px; } .bars div > b { font: 400 34px/1 Bebas; letter-spacing: .5px; } .bars span { color: var(--sub); font-size: 13px; margin-left: 8px; } .bar { height: 8px; border-radius: 9px; background: rgb(255 255 255 / .08); margin-top: 6px; overflow: hidden; } .bar i { display: block; height: 100%; border-radius: 9px; background: var(--blue); }
+.days { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.rp { border: 1px solid var(--line); border-radius: 16px; background: #0c0e11; overflow: hidden; transition: border-color .4s, box-shadow .4s; } .rp.fin { border-color: rgb(47 224 181 / .6); box-shadow: inset 0 0 40px -14px rgb(47 224 181 / .5); }
+.rp > div { border-bottom: 1px solid rgb(255 255 255 / .07); } .rh { display: flex; padding: 12px 18px; font-size: 14px; gap: 12px; } .rh span { color: var(--sub); } .rh em { margin-left: auto; font-style: normal; color: var(--teal); } 
+.rs { display: grid; grid-template-columns: 2fr 1fr 1fr 1fr; padding: 13px 18px; font-variant-numeric: tabular-nums; } .rs small { display: block; color: var(--sub); font-size: 13px; } .rs b { font-weight: 400; font-size: 23px; } .rs div:first-child b { font-size: 36px; line-height: 1.15; } .rs .w { color: var(--teal); }
+.tl { position: relative; } .ax { position: relative; height: 30px; font-size: 12px; color: var(--sub); border-bottom: 1px solid rgb(255 255 255 / .07); } .ax > b { position: absolute; left: 18px; top: 6px; font-weight: 400; } .ax i { position: absolute; top: 7px; font-style: normal; transform: translateX(-50%); }
+.rw { position: relative; height: 29px; border-bottom: 1px solid rgb(255 255 255 / .05); font-size: 14px; } .rw span { position: absolute; left: 18px; width: 225px; top: 4px; white-space: nowrap; overflow: hidden; -webkit-mask-image: linear-gradient(90deg, #000 82%, transparent); } .rw em { position: absolute; left: 248px; width: 62px; text-align: right; top: 5px; font-style: normal; font-size: 12.5px; color: var(--sub); font-variant-numeric: tabular-nums; } .rw i { position: absolute; top: 12px; height: 5px; border-radius: 5px; background: #43669f; min-width: 3px; } .rw i.now { background: var(--teal); box-shadow: 0 0 10px var(--teal); }
+.lane { position: absolute; left: 326px; right: 18px; top: 0; bottom: 0; pointer-events: none; overflow: hidden; } .ph { position: absolute; top: 30px; bottom: 0; width: 1.5px; background: rgb(255 255 255 / .75); }
+.rc { display: flex; align-items: center; gap: 10px; padding: 11px 16px; border: 0 !important; } .ib { width: 34px; height: 34px; border-radius: 9px; border: 1px solid var(--line); background: none; display: grid; place-items: center; } .ib svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; } .sp { width: 46px; font-size: 12.5px; color: var(--sub); font-variant-numeric: tabular-nums; } .scr { flex: 1; height: 34px; position: relative; cursor: pointer; touch-action: none; } .scr svg { width: 100%; height: 100%; display: block; } .scr i { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--teal); } .scr i::before { content: ""; position: absolute; top: -2px; left: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--teal); }
+.note { color: var(--sub); font-size: 14px; margin: 12px 0 0; } .tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; } .tile { border: 1px solid var(--line); border-radius: 16px; background: var(--card); padding: 15px 16px; font-size: 13.5px; color: var(--sub); line-height: 1.35; } .tile b { display: block; font: 400 38px/1.05 Bebas; color: var(--blue); letter-spacing: .5px; margin: 3px 0; } .tile u { text-decoration: none; font-size: 21px; }
+.list { border-top: 1px solid var(--line); } .list > * { display: flex; align-items: center; gap: 12px; padding: 12px 2px; border-bottom: 1px solid var(--line); color: inherit; text-decoration: none; } .list span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .list em { font: 400 22px/1 Bebas; font-style: normal; color: var(--green); } .list small { color: var(--sub); }
+.empty { color: var(--sub); padding: 40px 0; text-align: center; }
+@media (max-width: 640px) { main { padding: 20px 14px 80px; } .hero { grid-template-columns: 1fr; padding: 20px; } .num { font-size: 84px; } .tiles { grid-template-columns: 1fr 1fr; } .rs { grid-template-columns: 1fr 1fr 1fr; } .rs div:first-child { grid-column: 1 / -1; } .rw span { width: 112px; } .rw em { display: none; } .lane { left: 136px; right: 8px; } }
+</style></head><body><main id="m"><p class="empty">Adding up your week. The first time can take a few minutes.</p></main>
+<script>
+const $ = s => document.querySelector(s), esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const clean = s => String(s || '').replace(/^[^\p{L}\p{N}]+/u, '').trim() || s, plural = (n, w) => `${n.toLocaleString()} ${w}${n === 1 ? '' : 's'}`;
+const big = n => n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? Math.round(n / 1e6) + 'M' : Math.round(n / 1e3) + 'K', dur = m => m >= 60 ? `${Math.floor(m / 60)}h ${Math.floor(m % 60)}m` : `${Math.max(1, Math.floor(m))}m`;
+const md = (k, o = { month: 'short', day: 'numeric' }) => new Date(k + 'T12:00').toLocaleDateString('en-US', o), ck = m => { m = Math.floor(m) % 1440; return `${(Math.floor(m / 60) + 11) % 12 + 1}:${String(m % 60).padStart(2, '0')} ${m < 720 ? 'AM' : 'PM'}`; };
+const today = () => new Date().toLocaleDateString('en-CA'), nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes() + d.getSeconds() / 60; };
+let D, week = new URLSearchParams(location.search).get('w') || '', di = 0, T = 0, playing = false, last = 0, rate = 0, seenOnce = false;
+async function load(first) {
+  if (first && window.WK?.days) { D = window.WK; window.WK = null; week = D.from; return draw(); }
+  const r = await fetch('/api/week?w=' + encodeURIComponent(week)).then(x => x.json()).catch(() => null);
+  if (!r || !r.days) { setTimeout(() => load(first), 4000); return; }
+  D = r; week = r.from;
+  if (first) { draw(); } else if (!playing) { calc(); frame(); }
+}
+let P = null;
+function calc() { // everything the replay of one day needs
+  const d = D.days[di]; P = { d, live: d.d === today(), load: new Float32Array(1441) };
+  for (const c of d.chats) for (const [a, b] of c.sp) for (let m = a; m < b && m < 1440; m++) P.load[m]++;
+  P.first = Math.max(0, Math.min(1440, ...d.chats.map(c => c.sp[0][0])) - 5); P.end = P.live ? nowMin() : 1440; P.max = Math.max(1, ...P.load);
+}
+function draw() {
+  const t = D.days.reduce((a, d) => { a.h += d.hours; a.s += d.steps; for (const k of ['tokens', 'helpers', 'timers', 'web', 'saves', 'edits']) a[k] = (a[k] || 0) + (d[k] || 0); a.peak = Math.max(a.peak, d.peak); return a; }, { h: 0, s: 0, peak: 0 });
+  const by = {}, sec = {}; for (const d of D.days) for (const c of d.chats) { const k = c.id || c.t; (by[k] ||= { t: c.t, id: c.id, m: 0 }).m += c.min; const s = D.sections[c.p] || 'Everything else'; sec[s] = (sec[s] || 0) + c.min; }
+  const top = Object.values(by).sort((a, b) => b.m - a.m), secs = Object.entries(sec).sort((a, b) => b[1] - a[1]).slice(0, 5), cur = D.to >= today();
+  const prevH = D.prev ? D.prev.hours : 0, diff = prevH ? Math.round((t.h / prevH - 1) * 100) : null;
+  const t0 = D.days.findIndex(d => d.d === today()); di = t0 >= 0 ? t0 : D.days.reduce((b, d, i) => d.hours > D.days[b].hours ? i : b, 0);
+  $('#m').innerHTML = `<div class="top"><span class="eye">${md(D.from).toUpperCase()} TO ${md(D.to).toUpperCase()}</span>${D.weeks.map(w => `<button class="pill ${w === D.from ? 'on' : ''}" data-w="${w}">${w === D.weeks[0] ? 'This week' : w === D.weeks[1] ? 'Last week' : md(w)}</button>`).join('')}</div>
+  <h1>${cur ? 'Your week so far' : 'Your week'}</h1>
+  <section class="hero"><div><div class="num">${t.h.toFixed(t.h < 10 ? 1 : 0)} HOURS</div><p>of Claude working for you, counting chats that ran side by side.${diff !== null && !cur ? ` <span class="cmp">${diff >= 0 ? 'Up' : 'Down'} ${Math.abs(diff)}% from the week before.</span>` : ''}</p></div>
+  <div class="bars">${secs.map(([n, m]) => `<div><b>${dur(m)}</b><span>${esc(n)}</span><div class="bar"><i style="width:${m / secs[0][1] * 100}%"></i></div></div>`).join('')}</div></section>
+  <h2>Your week, replayed</h2><div class="days">${D.days.map((d, i) => `<button class="pill" data-d="${i}" ${d.chats.length ? '' : 'disabled'}>${d.d === today() ? 'Today' : md(d.d, { weekday: 'short' })}</button>`).join('')}</div><div class="rp" id="rp"></div><p class="note" id="rn"></p>
+  <h2>What got done</h2><div class="tiles">${[['💬', top.length, 'chats with work in them'], ['👣', t.s, 'steps taken'], ['✏️', t.edits, 'direct file edits'], ['💾', t.saves, 'saved versions of code'], ['🧵', t.helpers, 'helpers it sent out'], ['🔎', t.web, 'web searches and pages read'], ['⏰', t.timers, 'timers it set to come back'], ['🏃', t.peak, 'chats at once at the peak']].map(x => `<div class="tile"><u>${x[0]}</u><b>${x[1].toLocaleString()}</b>${x[2]}</div>`).join('')}</div><p class="note">${big(t.tokens)} tokens in all, most of them Claude re-reading the conversation.</p>
+  <h2>Where the time went</h2><div class="list">${top.slice(0, 10).map(c => `<div><span>${esc(clean(c.t))}</span><em>${dur(c.m)}</em></div>`).join('')}</div>
+  ${D.built.length ? `<h2>Pages made</h2><div class="list">${D.built.map(p => `<div><span>${esc(p.title)}</span><small>${esc(p.kind)}</small></div>`).join('')}</div>` : ''}`;
+  document.querySelectorAll('[data-w]').forEach(b => b.onclick = () => { week = b.dataset.w; load(true); });
+  document.querySelectorAll('[data-d]').forEach(b => b.onclick = () => { di = +b.dataset.d; start(true); });
+  start(false);
+  new IntersectionObserver(es => { if (es[0].isIntersecting && !seenOnce && !P.live && !matchMedia('(prefers-reduced-motion: reduce)').matches) { seenOnce = true; play(true); } }, { threshold: .6 }).observe($('#rp'));
+}
+const PAUSE = '<svg viewBox="0 0 24 24"><path d="M9 5v14M15 5v14"/></svg>', PLAY = '<svg viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z"/></svg>';
+function start(go) {
+  calc(); const d = P.d; document.querySelectorAll('[data-d]').forEach(b => b.classList.toggle('on', +b.dataset.d === di));
+  let path = 'M0 34'; for (let m = 0; m <= 1440; m += 4) path += `L${m} ${34 - Math.max(...P.load.slice(m, m + 4), 0) / P.max * 30}`;
+  $('#rp').innerHTML = `<div class="rh"><span>Replay</span>${md(d.d, { weekday: 'long', month: 'short', day: 'numeric' })}<em></em></div><div class="rs"><div><small>Clock</small><b class="c"></b></div><div><small>At work</small><b class="w"></b></div><div><small>Steps</small><b class="s"></b></div><div><small>Hours</small><b class="h"></b></div></div><div class="tl"><div class="ax"><b></b></div><div class="rows"></div><div class="lane"><div class="ph"></div></div></div><div class="rc"><button class="ib pp"></button><button class="ib rr" title="Start over"><svg viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 2.2-5.1M5 4v4h4"/></svg></button><span class="sp"></span><div class="scr"><svg viewBox="0 0 1440 36" preserveAspectRatio="none"><path d="${path}L1440 34Z" fill="rgb(255 255 255 / .22)"/></svg><i></i></div></div>`;
+  $('#rn').textContent = `${md(d.d, { weekday: 'long' })}: ${plural(d.chats.length, 'chat')}, ${d.peak} at once at the peak, ${d.hours.toFixed(1)} hours of work. Tap a day to watch it.`;
+  $('.pp').onclick = () => playing ? play(false) : play(true); $('.rr').onclick = () => { T = P.first; play(true); };
+  const sc = $('.scr'), to = e => { const r = sc.getBoundingClientRect(); T = Math.min(P.end, Math.max(0, (e.clientX - r.left) / r.width * 1440)); frame(); };
+  sc.onpointerdown = e => { play(false); sc.setPointerCapture(e.pointerId); to(e); sc.onpointermove = to; }; sc.onpointerup = () => sc.onpointermove = null;
+  T = P.live && !go ? P.end : go ? P.first : P.first; play(go);
+}
+function play(on) { if (on && T >= P.end - .5) T = P.first; playing = on; last = 0; frame(); if (on) requestAnimationFrame(tick); }
+function tick(t) {
+  if (!playing) return; const dt = last ? Math.min(80, t - last) : 16; last = t;
+  // a quiet stretch runs by fast, busy time plays slower
+  let quiet = true; for (let m = Math.floor(T); m < T + 12; m++) if (P.load[m]) { quiet = false; break; }
+  const want = quiet ? 7800 : 1400; rate = rate ? rate + (want - rate) * .08 : want; T += dt / 60000 * rate;
+  if (P.live) P.end = nowMin(); if (T >= P.end) { T = P.end; playing = false; } frame(); if (playing) requestAnimationFrame(tick);
+}
+function frame() {
+  if (!P || !$('#rp .rows')) return; const W = 190, a = T - W * .87, b = T + W * .13, x = m => (m - a) / W * 100, fin = T >= P.end - .5;
+  let steps = 0, mins = 0, at = 0; const rows = [];
+  for (const c of P.d.chats) {
+    let mm = 0, lastEnd = -1, on = false; const sp = [];
+    for (const [s, e] of c.sp) { if (s > T) break; const z = Math.min(e, T); mm += z - s; lastEnd = z; if (T < e) on = true; if (z > a) sp.push([s, z, T < e]); }
+    if (lastEnd < 0) continue; mins += mm; if (on) at++; for (const [m, n] of c.st) if (m <= T) steps += n; rows.push({ t: c.t, mm, lastEnd, on, sp });
+  }
+  const shown = rows.slice().sort((p, q) => q.lastEnd - p.lastEnd || q.mm - p.mm).slice(0, 11), lane = r => `<div class="lane">${r.sp.map(([s, e, n]) => `<i class="${n ? 'now' : ''}" style="left:${Math.max(0, x(s))}%;width:${Math.max(.4, x(e) - Math.max(0, x(s)))}%"></i>`).join('')}</div>`;
+  $('#rp').classList.toggle('fin', fin && !P.live); $('.rh em').textContent = P.live && fin ? '● Live' : fin ? 'Finished' : playing ? 'Replaying' : 'Paused';
+  $('.c').textContent = ck(T); $('.w').textContent = at; $('.s').textContent = steps.toLocaleString(); $('.h').textContent = (mins / 60).toFixed(1);
+  $('.ax').innerHTML = `<b>Chats <span style="color:#fff">${rows.length}</span></b><div class="lane">${[...Array(6)].map((_, i) => (Math.ceil(a / 60) + i) * 60).filter(m => m >= 0 && m <= 1440 && x(m) > 3 && x(m) < 98).map(m => `<i style="left:${x(m)}%">${ck(m).replace(':00', '')}</i>`).join('')}</div>`;
+  $('.rows').innerHTML = shown.map(r => `<div class="rw"><span>${esc(clean(r.t))}</span><em>${dur(r.mm)}</em>${lane(r)}</div>`).join('') + '<div class="rw"></div>'.repeat(11 - shown.length);
+  $('.ph').style.left = x(T) + '%'; $('.scr i').style.left = T / 14.4 + '%'; const pp = $('.pp'), ic = playing ? PAUSE : PLAY; if (pp.dataset.k !== String(playing)) { pp.dataset.k = playing; pp.innerHTML = ic; } $('.sp').textContent = playing ? (rate / 1000).toFixed(1) + 'k×' : '';
+}
+load(true); setInterval(() => { if (!document.hidden && P?.live) load(false).then(() => { if (!playing && P.live && T >= P.end - 4) { P.end = nowMin(); T = P.end; frame(); } }); }, 60000);
+</script></body></html>

@@ -3,3 +3,10 @@ mac/build/
 .DS_Store
 dist/out/
 mac/build/
+ios/build/
+web/build.js
+
+clock/state.json
+clock/logs/
+clock/locks/
+clock/relays/logs/

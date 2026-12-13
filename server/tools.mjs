@@ -9,7 +9,9 @@ import { execFile } from 'node:child_process';
 
 const HOME = os.homedir();
 let FILE = '';
-export function init(dataDir) { FILE = path.join(dataDir, 'tools.json'); }
+let GONE = '';
+export function init(dataDir) { FILE = path.join(dataDir, 'tools.json'); GONE = path.join(dataDir, 'tools-removed.json'); }
+const gone = () => { try { return new Set(JSON.parse(fs.readFileSync(GONE, 'utf8'))); } catch { return new Set(); } };
 const all = () => { try { return JSON.parse(fs.readFileSync(FILE, 'utf8')); } catch { return []; } };
 const save = l => { fs.writeFileSync(FILE + '.tmp', JSON.stringify(l, null, 1)); fs.renameSync(FILE + '.tmp', FILE); };
 const norm = s => String(s || '').toLowerCase().replace(/\.app$/, '').replace(/[^a-z0-9]/g, '');
@@ -69,7 +71,17 @@ function withStatus(t) {
   else { how = 'In your Chrome'; status = t.allowed ? 'ready' : 'ask'; }
   return { ...t, how, status };
 }
-export const list = () => all().map(withStatus);
+// apps HQ knows that are on this Mac join the list by themselves, ready (one taken off stays off)
+let autoAt = 0;
+function autofill() {
+  if (Date.now() - autoAt < 600000) return; autoAt = Date.now();
+  const l = all(), have = new Set(l.map(t => norm(t.name))), off = gone(), A = apps(); let added = 0;
+  for (const k of SUGGEST) { const a = A.get(k); if (!a || have.has(k) || off.has(k)) continue; l.push({ id: crypto.randomBytes(4).toString('hex'), addedAt: Date.now(), kind: 'app', name: a.name, path: a.path, note: APP_NOTES[k] || '', auto: true }); have.add(k); added++; }
+  if (added) save(l);
+}
+export const list = () => { try { autofill(); } catch {} return all().map(withStatus); };
+// a chat asked for a site that is not allowed yet: it moves to Needs one step
+export function asked(key, by) { const [l, i] = find(key); l[i].askedAt = Date.now(); l[i].askedBy = String(by || '').slice(0, 60); save(l); return withStatus(l[i]); }
 export const folders = () => all().filter(t => t.kind === 'folder' && fs.existsSync(t.path)).map(t => t.path);
 
 export function suggestions() {
@@ -80,6 +92,7 @@ export function suggestions() {
 function push(t) {
   const l = all();
   if (l.some(x => norm(x.name) === norm(t.name) && x.kind === t.kind)) throw new Error(`${t.name} is already on your list.`);
+  const g = gone(); if (g.delete(norm(t.name))) try { fs.writeFileSync(GONE, JSON.stringify([...g])); } catch {}
   const it = { id: crypto.randomBytes(4).toString('hex'), addedAt: Date.now(), ...t };
   l.push(it); save(l); return withStatus(it);
 }
@@ -113,7 +126,7 @@ export function pick(kind) {
 }
 
 const find = key => { const l = all(); const k = norm(key); const i = l.findIndex(t => t.id === key || norm(t.name) === k); if (i < 0) throw new Error(`No tool called ${key}.`); return [l, i]; };
-export function remove(key) { const [l, i] = find(key); l.splice(i, 1); save(l); return list(); }
+export function remove(key) { const [l, i] = find(key); const g = gone(); g.add(norm(l[i].name)); try { fs.writeFileSync(GONE, JSON.stringify([...g])); } catch {} l.splice(i, 1); save(l); return list(); }
 export function allow(key, yes = true) { const [l, i] = find(key); l[i].allowed = !!yes; l[i].allowedAt = Date.now(); save(l); return withStatus(l[i]); }
 export function used(key) { const [l, i] = find(key); l[i].usedAt = Date.now(); save(l); return withStatus(l[i]); }
 export function setNote(key, note) { const [l, i] = find(key); l[i].note = String(note || '').trim().slice(0, 80); save(l); return withStatus(l[i]); }
@@ -124,6 +137,6 @@ export function promptLine(owner) {
   const word = t => ({ ready: 'ready', ask: 'ask first', missing: 'not found on this Mac' }[t.status]);
   const where = t => t.kind === 'app' ? `app on this Mac` : t.kind === 'site' ? `in Chrome${t.url ? ' at ' + t.url : ''}` : `${t.kind} at ${t.path}`;
   return `${owner}'s tools (what they work in; use these first, by name): ${l.map(t => `${t.name}${t.note ? ` (${t.note})` : ''}: ${where(t)}, ${word(t)}`).join('; ')}. ` +
-    `For one marked ask first, ask ${owner} with AskUserQuestion before you use it the first time; on a yes run \`~/HQ-App/bin/hq tool ok "<name>"\`. ` +
+    `For one marked ask first, run \`~/HQ-App/bin/hq tool asked "<name>"\`, then ask ${owner} with AskUserQuestion before you use it the first time; on a yes run \`~/HQ-App/bin/hq tool ok "<name>"\`. ` +
     `When a job needs a tool that is not on this list, ask ${owner}, then add it with \`~/HQ-App/bin/hq tool add "<name>"\`. Open Mac apps with \`open -a "<app>"\`. Never type a password or key into any tool.`;
 }

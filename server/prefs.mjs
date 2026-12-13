@@ -47,10 +47,10 @@ export const SCHEMA = {
   access: ['full', ['ask', 'auto', 'full']],
   stopMoney: [true], stopSending: [true], stopPosting: [true], stopDeleting: [true],
   showAutoYes: [true],
-  toolBrowser: [true], toolPages: [true], toolFiles: [true],
+  toolBrowser: [true], chromeSafeVersion: [true], toolPages: [true], toolFiles: [true],
   extraDirs: [[]], allowRules: [[]], denyRules: [[]],
   // skills and rules
-  holdNewSkills: [true],
+  holdNewSkills: [true], ownSkillsOn: [true],
   rulesMonthly: [false],
   // notifications (Mac banners only; off unless the owner turns them on)
   notify: [false], notifyNeeds: [true], notifyDone: [false], notifyError: [true],
@@ -75,6 +75,8 @@ export const SCHEMA = {
   buttonsSectionColor: [true],
   // sidebar and keys
   railHidden: [[]],
+  secHidden: [[]],
+  pageWidth: [0, [0, 960]],
   sort: ['needs', ['needs', 'az']],
   openOnLaunch: ['last', ['last', 'ceo', 'new', 'decisions']],
   sideWidth: [470, [280, 780]],
@@ -84,7 +86,7 @@ export const SCHEMA = {
   pinnedTop: [true],
   numKeysAnswer: [true],
   // phone and voice
-  tidyDictation: [true], voiceReplies: [false], liveWords: [true],
+  smartStops: [true], tidyDictation: [true], voiceReplies: [false], liveWords: [true],
   speechModel: ['accurate', ['accurate', 'fast']],
   phoneTabs: [['chats', 'decisions', 'needs', 'pages', 'settings']],
   // this mac
@@ -213,8 +215,45 @@ const STOPS = {
   posting: /publish|post_?(to|status|tweet)?|tiktok|instagram|meta_ads_write|upload_?(video|post|story)|share_(project|file)|deploy_website/i,
   deleting: /\brm\s|\brmdir\b|trash|delete|\bunlink\b|git\s+(clean|reset\s+--hard|push\s+--force)|drop\s+table|truncate/i,
 };
+// Chats talking to each other never needs a yes (the owner's rule). Their words are taken out before the stops look,
+// so "ask Content to post the Instagram video" inside a message is not mistaken for posting. Everything else in the step is still checked.
+const TELL = /^\s*(?:~|\$HOME|\/Users\/[\w.-]+)\/HQ-App\/bin\/hq\s+(?:tell|read|team|start|close)\b/, CHATTOOL = /^mcp__(hq_team__\w+|ccd_session_mgmt__send_message)$/;
+export function withoutChatter(cmd) {
+  const c = String(cmd || ''); let out = '', i = 0, start = true;
+  while (i < c.length) {
+    if (start) {
+      const m = TELL.exec(c.slice(i));
+      if (m) { const e = endOfTell(c, i + m[0].length); if (e < 0) return out + c.slice(i); out += ' hqchat '; i = e; start = false; continue; }
+      start = false;
+    }
+    const ch = c[i];
+    if (ch === '\\') { out += c.slice(i, i + 2); i += 2; continue; }
+    if (ch === "'" || ch === '"') { let k = i + 1; while (k < c.length && c[k] !== ch) k += ch === '"' && c[k] === '\\' ? 2 : 1; out += c.slice(i, k + 1); i = k + 1; continue; }
+    if (ch === '#' || ch === '`' || c.startsWith('<<', i) || c.startsWith('$(', i)) return out + c.slice(i); // anything fancy: leave the rest exactly as it is
+    if (';\n&|'.includes(ch)) start = true;
+    out += ch; i++;
+  }
+  return out;
+}
+function endOfTell(c, i) { // -1 when the message could run something itself
+  while (i < c.length) {
+    const ch = c[i];
+    if (';\n&|<>'.includes(ch)) return i;
+    if (ch === '`' || ch === '$' || ch === '(' || ch === ')') return -1;
+    if (ch === '\\') { i += 2; continue; }
+    if (ch === "'") { const k = c.indexOf("'", i + 1); if (k < 0) return -1; i = k + 1; continue; }
+    if (ch === '"') {
+      const h = /^"\$\(cat <<'(\w+)'\n([\s\S]*?)\n\1\n?\s*\)"/.exec(c.slice(i)); if (h) { i += h[0].length; continue; }
+      let k = i + 1; for (; k < c.length && c[k] !== '"'; k++) { if (c[k] === '\\') k++; else if (c[k] === '`' || (c[k] === '$' && c[k + 1] === '(')) return -1; }
+      if (k >= c.length) return -1; i = k + 1; continue;
+    }
+    i++;
+  }
+  return i;
+}
 export function stopFor(tool, input, prefs) {
-  const text = tool === 'Bash' ? String(input?.command || '') : tool.startsWith('mcp__') ? tool + ' ' + JSON.stringify(input || {}).slice(0, 2000) : '';
+  if (CHATTOOL.test(tool)) return null;
+  const text = tool === 'Bash' ? withoutChatter(input?.command) : tool.startsWith('mcp__') ? tool + ' ' + JSON.stringify(input || {}).slice(0, 2000) : '';
   if (!text) return null;
   for (const [k, re] of Object.entries(STOPS)) {
     if (!prefs['stop' + k[0].toUpperCase() + k.slice(1)]) continue;
@@ -231,7 +270,12 @@ export const keysMeta = () => readJ(F('keys.json'), []);
 export function addKey({ name, value, scope, label }) {
   name = String(name || '').toUpperCase().replace(/[^A-Z0-9_]/g, '_').slice(0, 60); value = String(value || '').trim(); scope = String(scope || 'global').slice(0, 40);
   if (!name || !value) throw new Error('A key needs a name and a value.');
-  execFileSync('/usr/bin/security', ['add-generic-password', '-U', '-s', KC, '-a', `${scope}:${name}`, '-w', value], { stdio: 'ignore' });
+  if (!/^[\x21-\x7e]{4,4000}$/.test(value)) throw new Error('That does not look like a key. Paste just the key, with no spaces.');
+  if (!/^[\w-]+$/.test(scope)) throw new Error('Pick a section first.');
+  // handed over on stdin, so the key never shows in the Mac's list of running commands
+  const q = t => '"' + t.replace(/[\\"]/g, '\\$&') + '"';
+  execFileSync('/usr/bin/security', ['-i'], { input: `add-generic-password -U -s ${q(KC)} -a ${q(`${scope}:${name}`)} -w ${q(value)}\n`, stdio: ['pipe', 'ignore', 'ignore'] });
+  if (readKey(scope, name) !== value) throw new Error('The Keychain did not save it. Try again.');
   const m = keysMeta().filter(k => !(k.name === name && k.scope === scope));
   m.push({ name, scope, label: String(label || '').slice(0, 60), last4: value.slice(-4), added: Date.now() });
   writeJ(F('keys.json'), m); return m;
@@ -249,7 +293,22 @@ export function keyEnv(project) {
   if (sec) for (const k of keysMeta().filter(k => k.scope === sec)) { const v = readKey(sec, k.name); if (v) env[k.name] = v; }
   return env;
 }
-export const checkKeys = () => keysMeta().map(k => ({ ...k, works: !!readKey(k.scope, k.name) }));
+// "Check all": is it still in the Keychain, and, for the few services with a free question to ask, does the service still take it
+const ASK = [
+  [/^(GITHUB|GH)_/, v => ['https://api.github.com/user', { authorization: `Bearer ${v}`, 'user-agent': 'HQ' }]],
+  [/^OPENAI_/, v => ['https://api.openai.com/v1/models', { authorization: `Bearer ${v}` }]],
+  [/^ANTHROPIC_/, v => ['https://api.anthropic.com/v1/models', { 'x-api-key': v, 'anthropic-version': '2023-06-01' }]],
+];
+export async function checkKeys() {
+  const out = await Promise.all(keysMeta().map(async k => {
+    const v = readKey(k.scope, k.name); if (!v) return { ...k, works: false, note: 'Not in the Keychain', checkedAt: Date.now() };
+    const a = ASK.find(x => x[0].test(k.name)); if (!a) return { ...k, works: null, note: '', checkedAt: Date.now() };
+    const [url, headers] = a[1](v);
+    try { const r = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(9000) }); return { ...k, works: r.ok ? true : [401, 403].includes(r.status) ? false : null, note: r.ok ? '' : `Answered ${r.status}`, checkedAt: Date.now() }; }
+    catch { return { ...k, works: null, note: 'No answer', checkedAt: Date.now() }; }
+  }));
+  writeJ(F('keys.json'), out); return out;
+}
 
 // ---------- Claude Code's own settings file (keep chats for) ----------
 export function setClaudeSetting(key, value) {

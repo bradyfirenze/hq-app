@@ -101,7 +101,7 @@ export async function list(areas = []) {
   const out = [];
   for (const a of byId.values()) {
     const hay = `${a.name} ${a.path || ''} ${a.from || ''}`.toLowerCase();
-    // the area named deepest in the path wins (~/Handoff/…/speedway/… is Speedway)
+    // the area named deepest in the path wins (~/Work/…/shop/… is Shop)
     let area = a.area || '', best = -1;
     if (!area) for (const x of words) for (const w of x.w) { const i = hay.lastIndexOf(w); if (i > best) { best = i; area = x.id; } }
     out.push({ ...a, name: d.names[a.id] || a.name, area, hidden: d.hidden.includes(a.id), pinned: d.pinned.includes(a.id), usedAt: d.used[a.id] || 0 });
@@ -121,7 +121,14 @@ export function add({ text, name, area, at }) {
     it = { id: aid || 'u:' + hid(u.href), kind: aid ? 'claude' : 'web', url: u.href, name: String(name || '').trim() || (aid ? 'claude.ai page' : u.hostname.replace(/^www\./, '')), at: +at || Date.now() };
   } else {
     const p = path.resolve(text.replace(/^~(?=\/|$)/, HOME));
-    if (!fs.existsSync(p) || !fs.statSync(p).isDirectory()) throw new Error('No folder there.');
+    if (fs.existsSync(p) && fs.statSync(p).isFile() && /\.html?$/i.test(p)) { // a page on this Mac: opens in the browser
+      const t = (read(p).match(/<title>([^<]*)/i) || [])[1];
+      it = { id: 'f:' + hid(p), kind: 'page', path: p, name: String(name || '').trim() || (t || '').trim() || path.basename(p, path.extname(p)), at: +at || fs.statSync(p).mtimeMs };
+      if (area) it.area = String(area);
+      d.items = d.items.filter(x => x.id !== it.id).concat(it); d.hidden = d.hidden.filter(x => x !== it.id);
+      save(d); return it;
+    }
+    if (!fs.existsSync(p) || !fs.statSync(p).isDirectory()) throw new Error('No folder or page there.');
     const launcher = ls(p).find(e => e.isFile() && LAUNCH.test(e.name));
     const port = portIn(p, launcher ? read(path.join(p, launcher.name)) : '');
     it = { id: 'l:' + hid(p), kind: 'local', path: p, launcher: launcher ? path.join(p, launcher.name) : '', port, url: port ? `http://localhost:${port}` : '', name: String(name || '').trim() || titleOf(p) || path.basename(p), at: Date.now() };
@@ -139,8 +146,9 @@ export function used(id) { const d = db(); d.used[id] = Date.now(); save(d); }
 
 // open a Mac app: if it's already running, its page; if not, its launcher (it opens in Terminal), then its page
 export async function start(id) {
-  const a = (await list()).find(x => x.id === id); if (!a || a.kind !== 'local') throw new Error('No app like that on this Mac.');
+  const a = (await list()).find(x => x.id === id); if (!a || !['local', 'page'].includes(a.kind)) throw new Error('No app like that on this Mac.');
   used(id);
+  if (a.kind === 'page') { if (!fs.existsSync(a.path)) throw new Error('That page was moved or deleted.'); spawn('/usr/bin/open', [a.path]); return { url: '', opened: true }; }
   if (a.running) return { url: a.url, started: false };
   if (!a.launcher) { spawn('/usr/bin/open', [a.path]); return { url: '', started: false, folder: true }; }
   spawn('/usr/bin/open', [a.launcher]);
@@ -148,7 +156,7 @@ export async function start(id) {
   return { url: a.url, started: true, slow: true };
 }
 
-export async function folder(id) { const a = (await list()).find(x => x.id === id && x.kind === 'local'); if (!a) throw new Error('No app like that on this Mac.'); spawn('/usr/bin/open', [a.path]); return { ok: true }; }
+export async function folder(id) { const a = (await list()).find(x => x.id === id && (x.kind === 'local' || x.kind === 'page')); if (!a) throw new Error('No app like that on this Mac.'); spawn('/usr/bin/open', a.kind === 'page' ? ['-R', a.path] : [a.path]); return { ok: true }; }
 
 export function promptLine(owner) {
   return `When you build ${owner} an app, dashboard, tool or claude.ai page they will open again, add it to HQ's Apps screen: \`~/HQ-App/bin/hq app add "<link or folder>" --name "<name>"\`. Apps folders with a "Start <Name>.command" launcher are found on their own.`;

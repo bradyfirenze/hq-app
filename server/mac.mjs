@@ -1,0 +1,105 @@
+// Mac Control: the phone sees this Mac's screen and sends taps and typing back.
+// Off until the owner turns it on at the Mac. Only the paired phone may look or touch, never this Mac's own programs or chats.
+// The helper app (mac/control.swift) does the work; it connects here over a private socket file, so nothing new is open to the network.
+import fs from 'node:fs'; import net from 'node:net'; import os from 'node:os'; import path from 'node:path';
+import { spawn, execFile } from 'node:child_process'; import crypto from 'node:crypto'; import { fileURLToPath } from 'node:url';
+const HOME = os.homedir(), APP = path.join(HOME, 'Applications', 'HQ Mac Control.app');
+let FILE = '', SOCK = '', srv = null, sock = null, st = null, log = () => {}, on = false, idn = 0, lastOpen = 0;
+const waits = new Map();
+export function init(dataDir, port, logger) {
+  FILE = path.join(dataDir, 'mac-control.json'); ICONS = path.join(dataDir, 'mac-icons'); SOCK = path.join(os.tmpdir(), `hq-mac-${port}.sock`); log = logger || log;
+  try { on = JSON.parse(fs.readFileSync(FILE, 'utf8')).on === true; } catch {}
+  if (on) listen();
+}
+function listen() {
+  if (srv) return;
+  try { fs.unlinkSync(SOCK); } catch {}
+  const old = process.umask(0o177); // only this Mac user can touch the socket
+  srv = net.createServer(c => {
+    if (sock) sock.destroy(); sock = c; let buf = Buffer.alloc(0);
+    c.on('data', d => { buf = buf.length ? Buffer.concat([buf, d]) : d;
+      while (buf.length >= 5) { const n = buf.readUInt32BE(0); if (n > 3e7) return c.destroy(); if (buf.length < 4 + n) break; got(buf[4], buf.subarray(5, 4 + n)); buf = buf.subarray(4 + n); } });
+    c.on('error', () => {}); c.on('close', () => { if (sock === c) { sock = null; st = null; for (const w of waits.values()) w({ none: true }); waits.clear(); } });
+  });
+  srv.on('error', e => { log('mac control', e.message); srv = null; });
+  srv.listen(SOCK, () => process.umask(old)); setTimeout(() => process.umask(old), 50);
+}
+function got(type, d) {
+  if (type === 70) { const id = d.readUInt32BE(0), w = waits.get(id); if (w) { waits.delete(id); w({ seq: d.readUInt32BE(4), rect: [8, 12, 16, 20].map(o => d.readFloatBE(o)), jpg: Buffer.from(d.subarray(24)) }); } return; }
+  let o; try { o = JSON.parse(d.toString()); } catch { return; }
+  if (o.status && (o.v || 1) < 2) { lastOpen = 0; return send({ t: 'quit' }); } // an older helper: let it go, the new one opens on the next look
+  if (o.status) st = { screen: o.screen, ax: o.ax, displays: o.displays };
+  if (o.none !== undefined) { const w = waits.get(o.none); if (w) { waits.delete(o.none); w({ none: true, error: o.error }); } }
+  if (o.off) set(false);
+  if (o.did) log('mac control test', JSON.stringify(o.did));
+}
+const send = o => { if (sock) sock.write(JSON.stringify(o) + '\n'); };
+function wake() { if (sock || !fs.existsSync(APP) || Date.now() - lastOpen < 4000 || process.env.HQ_MACTEST) return; lastOpen = Date.now(); listen(); spawn('/usr/bin/open', ['-g', APP, '--args', '--sock', SOCK], { stdio: 'ignore' }).on('error', () => {}); }
+async function ready(ms = 6000) { listen(); wake(); const t = Date.now(); while (!(sock && st) && Date.now() - t < ms) await new Promise(r => setTimeout(r, 100)); return !!(sock && st); }
+export const state = () => ({ on, built: fs.existsSync(APP), connected: !!sock, screen: !!st?.screen, ax: !!st?.ax, displays: st?.displays || [] });
+export async function set(v) { // the Mac only
+  on = !!v; fs.writeFileSync(FILE, JSON.stringify({ on }));
+  log('mac control', on ? 'on' : 'off');
+  if (on) { if (await ready()) { send({ t: 'ask' }); await new Promise(r => setTimeout(r, 300)); } } else send({ t: 'quit' });
+  return state();
+}
+export async function check() { if (on) await ready(2500); send({ t: 'status' }); await new Promise(r => setTimeout(r, 120)); return state(); }
+export function ask() { send({ t: 'ask' }); }
+const num = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : d; };
+export async function frame(url, req, res) {
+  const bad = (code, o) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
+  if (!on) return bad(409, { why: 'off' });
+  if (!await ready()) return bad(409, { why: fs.existsSync(APP) ? 'helper' : 'missing' });
+  if (!st.screen) return bad(409, { why: 'screen' });
+  const g = k => url.searchParams.get(k), id = ++idn;
+  const r = (g('r') || '0,0,1,1').split(',').map(x => num(x, 0, 0, 1));
+  const reply = await new Promise(done => { waits.set(id, done);
+    res.on('close', () => { if (waits.delete(id)) { send({ t: 'cancel', id }); done(null); } });
+    setTimeout(() => { if (waits.delete(id)) { send({ t: 'cancel', id }); done({ none: true }); } }, 10000);
+    send({ t: 'frame', id, after: num(g('after'), 0, 0, 4e9), d: num(g('d'), 0, 0, 7), r: r.length === 4 && r[2] > .02 && r[3] > .02 ? r : [0, 0, 1, 1], px: num(g('px'), 1200, 200, 2600), q: num(g('q'), .5, .2, .9) }); });
+  if (!reply || res.destroyed) return;
+  if (reply.error) return bad(409, { why: 'error', error: reply.error });
+  if (reply.none) { res.writeHead(204); return res.end(); }
+  const d = st?.displays?.[num(g('d'), 0, 0, 7)] || st?.displays?.[0] || { w: 16, h: 10 };
+  res.writeHead(200, { 'content-type': 'image/jpeg', 'cache-control': 'no-store', 'content-length': reply.jpg.length, 'x-seq': reply.seq, 'x-rect': reply.rect.join(','), 'x-size': `${d.w},${d.h}`, 'x-ax': st?.ax ? 1 : 0, 'x-n': st?.displays?.length || 1 });
+  res.end(reply.jpg);
+}
+// ---------- apps: what is in the owner's Dock, what is running, and everything installed ----------
+let APPS = { at: 0, list: [] }, ICONS = '';
+const run = (cmd, args, ms = 5000) => new Promise(r => execFile(cmd, args, { timeout: ms, maxBuffer: 8e6 }, (e, out) => r(e ? '' : String(out))));
+function scan() {
+  if (Date.now() - APPS.at < 120000) return APPS.list;
+  const out = [], add = f => out.push({ id: crypto.createHash('sha1').update(f).digest('hex').slice(0, 14), name: path.basename(f, '.app'), path: f });
+  const look = (dir, deep) => { let l = []; try { l = fs.readdirSync(dir, { withFileTypes: true }); } catch {} for (const e of l) { if (e.name.startsWith('.')) continue; const f = path.join(dir, e.name); if (e.name.endsWith('.app')) add(f); else if (deep && e.isDirectory()) look(f, deep - 1); } };
+  look('/Applications', 2); look('/System/Applications', 1); look(path.join(HOME, 'Applications'), 1); add('/System/Library/CoreServices/Finder.app');
+  if (!out.some(a => a.name === 'Safari') && fs.existsSync('/Applications/Safari.app')) add('/Applications/Safari.app');
+  const seen = new Set(); APPS = { at: Date.now(), list: out.filter(a => a.name !== 'HQ Mac Control' && !/uninstall|helper|agent$|cleanup|dialog$|updater|audioserver|GCClient/i.test(a.name) && !seen.has(a.path) && seen.add(a.path)).sort((a, b) => a.name.localeCompare(b.name)) };
+  return APPS.list;
+}
+export async function apps() {
+  if (!on) return { apps: [] };
+  const list = scan(), by = new Map(list.map(a => [a.path, a]));
+  const dock = (await run('/usr/bin/defaults', ['read', 'com.apple.dock', 'persistent-apps'])).match(/"_CFURLString" = "file:[^"]+"/g) || [];
+  const dockIds = dock.map(x => { try { return by.get(fileURLToPath(x.slice(x.indexOf('file:'), -1)).replace(/\/$/, ''))?.id; } catch { return null; } }).filter(Boolean);
+  const ls = await run('/bin/ps', ['-axo', 'comm=']), live = list.filter(a => ls.includes(a.path + '/Contents/MacOS/')).map(a => a.id);
+  const finder = list.find(a => a.name === 'Finder')?.id;
+  return { dock: [...new Set([finder, ...dockIds].filter(Boolean))], live, apps: list.map(({ id, name }) => ({ id, name })) };
+}
+export async function openApp(id) { // only something on the list above, and only by its id
+  if (!on) return { ok: false }; const a = scan().find(x => x.id === id); if (!a) return { ok: false };
+  if (process.env.HQ_MACTEST) { log('mac control test open', a.name); return { ok: true }; }
+  await run('/usr/bin/open', ['-a', a.path], 10000); return { ok: true };
+}
+export async function icon(id, res) {
+  const a = on && scan().find(x => x.id === id); if (!a) { res.writeHead(404); return res.end(); }
+  const f = path.join(ICONS, id + '.png');
+  if (!fs.existsSync(f)) { fs.mkdirSync(ICONS, { recursive: true }); await run(path.join(APP, 'Contents/MacOS/HQ Mac Control'), ['--icon', a.path, f], 8000); }
+  if (!fs.existsSync(f)) { res.writeHead(404); return res.end(); }
+  res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'max-age=604800' }); fs.createReadStream(f).pipe(res);
+}
+const KINDS = ['dock', 'move', 'click', 'down', 'drag', 'up', 'scroll', 'key', 'text'];
+export function input(body) {
+  if (!on || !sock) return { ok: false };
+  send({ t: 'in', d: num(body.d, 0, 0, 7), e: (Array.isArray(body.e) ? body.e : []).filter(x => x && KINDS.includes(x.k)).slice(0, 200) });
+  return { ok: !!st?.ax };
+}

@@ -5,6 +5,7 @@ const [, , cmd, ...rest] = process.argv;
 const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
 
   hq decide "Question, one line" [--why "2 short lines"] [--yes Yes] [--no No] [--link URL --link-label "Open"] [--due today|soon] [--area handoff]
+          --option "Label | what happens, good and bad" (repeat 2 to 4 times) --pick "Label" --pick-why "why, one line"   always give a pick
   hq review "What to look at" (--file /path/to/file | --link URL) [--why "..."]
   hq send --to "Jeremy Smith" --via outlook|email|instagram|text|link --msg "full message"
           [--email x@y.com --subject "Re: ..."] [--handle somehandle] [--phone 3175550100] [--link URL]
@@ -12,10 +13,24 @@ const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
   hq answers [--ack]     what the owner answered that you have not seen yet (--ack marks them seen)
   hq list                everything still open
   hq tool list           the owner's tools (apps, sites, folders) and which are ready
+  hq tool asked "Name"   a chat needs an ask-first tool (shows on Tools as Needs one step)
   hq tool ok "Name"      the owner said yes to using an ask-first tool
   hq tool add "Name"     add an app, site or link the owner works in
   hq app list            every app, dashboard and claude.ai page the owner has built
   hq app add "<link or folder>" --name "Name"   put an app you built on HQ's Apps screen
+  hq power               battery and battery saver status
+  hq power check         exits 3 when battery saver is on: heavy jobs (renders, builds) should wait for power
+
+  hq team                everyone: the managers and the job chats under them
+  hq tell <name or id> "message" [--fyi]   message another chat ("manager" = the one above you; --fyi wakes nobody)
+  hq read <name or id> [--n 8]             a chat's latest messages
+  hq start "Title" --brief "the whole job" [--under manager] [--cwd folder]   a new job chat (CEO and managers)
+  hq close <name or id>  put a finished job chat away
+  hq chat rename <name or id> "New name" | pin <name or id> | unpin <name or id> | unhide <name or id>
+                         tidy a chat so the owner can find it (a big project gets its own pinned chat)
+  hq routine list | on <id> | off <id> | run <id>   jobs that run on a clock
+  hq wake <when> "what to do then"   wake this chat later: 4:59pm, 16:59, in 45m, tomorrow 9am, Dec 14 noon
+  hq wake list | cancel <id>          this chat's alarms
 
 Areas: a folder id from HQ, or ceo (defaults to your chat's area).
 Outside HQ, add --from "Your chat name" so the owner knows who asked. Never send anything yourself: To Send gets it ready, the owner presses the button.`;
@@ -26,7 +41,7 @@ for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
   if (a.startsWith('--')) {
     const k = a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase()), v = rest[i + 1] && !rest[i + 1].startsWith('--') ? rest[++i] : true;
-    if (k === 'attach') (opts.attach ||= []).push(v); else opts[k] = v;
+    if (k === 'attach' || k === 'option') (opts[k] ||= []).push(v); else opts[k] = v;
   } else opts._.push(a);
 }
 const base = 'http://127.0.0.1:' + (process.env.HQ_PORT || 4800);
@@ -54,15 +69,21 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
       const open = (await call('/api/inbox')).filter(x => x.status === 'open');
       if (!open.length) console.log('Nothing open.');
       for (const x of open) console.log(`- [${x.kind}] ${x.title}${x.from ? ` (from ${x.from})` : ''}`);
+    } else if (cmd === 'power') {
+      // hq power: battery and saver status. hq power check: exit 3 when battery saver says heavy jobs should wait.
+      const st = await call('/api/power');
+      const line = st.has ? `${st.pct}% ${st.onBattery ? 'on battery' : 'on power'}; saver ${st.level === 'none' ? 'not holding' : st.level}` : 'no battery';
+      console.log(line);
+      if (opts._[0] === 'check' && st.level && st.level !== 'none') process.exit(3);
     } else if (cmd === 'tool') {
       const [op, ...n] = opts._, name = n.join(' ');
       if (op === 'list' || !op) { const { tools } = await call('/api/tools'); if (!tools.length) console.log('No tools yet.'); for (const t of tools) console.log(`- ${t.name} (${t.how}${t.url ? ' ' + t.url : ''}${t.path && t.kind !== 'app' ? ' ' + t.path : ''}): ${({ ready: 'ready', ask: 'ask first', missing: 'missing' })[t.status]}`); }
-      else if (['ok', 'add', 'used'].includes(op)) {
+      else if (['ok', 'add', 'used', 'asked'].includes(op)) {
         if (!name) throw new Error('Give the tool a name.');
-        const r = await call('/api/tools', op === 'add' ? { op, text: name, note: opts.note } : { op: op === 'ok' ? 'allow' : 'used', name });
+        const r = await call('/api/tools', op === 'add' ? { op, text: name, note: opts.note } : { op: op === 'ok' ? 'allow' : op, name, by: process.env.HQ_CHAT_NAME || '' });
         if (r.error) throw new Error(r.error);
         console.log(op === 'add' ? `Added to HQ > Tools: ${r.tool.name} (${r.tool.how})` : op === 'ok' ? `${r.tool.name} is ready.` : 'Noted.');
-      } else throw new Error('tool needs list, ok, add or used.');
+      } else throw new Error('tool needs list, ok, add, asked or used.');
     } else if (cmd === 'app') {
       const [op, ...n] = opts._, text = n.join(' ');
       if (op === 'list' || !op) { const { apps } = await call('/api/apps'); for (const a of apps.filter(x => !x.hidden)) console.log(`- ${a.name}: ${a.url || a.path}${a.kind === 'local' ? (a.running ? ' (running)' : ' (not running)') : ''}`); }
@@ -72,6 +93,42 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
         if (r.error) throw new Error(r.error);
         console.log(`Added to HQ > Apps: ${r.app.name}`);
       } else throw new Error('app needs list or add.');
+    } else if (cmd === 'team') {
+      const t = await call('/api/team');
+      if (!t.on) console.log('Team messages are off in HQ.');
+      for (const m of t.team) { console.log(`${m.name}  (${m.id})  ${m.title}${m.job ? '  ' + m.job : ''}`); for (const j of m.jobs) console.log(`    ${j.id}  ${j.title}${j.status === 'idle' ? '' : '  [' + j.status + ']'}`); }
+    } else if (['tell', 'read', 'start', 'close'].includes(cmd)) {
+      const from = process.env.HQ_CHAT_ID || '', [to, ...w] = opts._;
+      const r = await call('/api/team/' + cmd, cmd === 'start' ? { from, title: opts._.join(' '), text: opts.brief, under: opts.under, cwd: opts.cwd } : { from, fromName: opts.from || '', to, text: w.join(' '), fyi: !!opts.fyi, n: opts.n });
+      if (r.error) throw new Error(r.error);
+      if (cmd === 'tell') console.log(`Sent to ${r.to} (reads it ${r.when}).`);
+      else if (cmd === 'start') console.log(`Started "${r.title}" (${r.id}).`);
+      else if (cmd === 'close') console.log(`Put away: ${r.title}`);
+      else for (const m of r.messages) console.log(`--- ${m.who}, ${new Date(m.at).toLocaleString('en-US')}\n${m.text}\n`);
+    } else if (cmd === 'chat') {
+      const [op, to, ...w] = opts._, r = await call('/api/team/chat', { op, to, text: w.join(' ') });
+      if (r.error) throw new Error(r.error);
+      console.log(op === 'rename' ? `Renamed: ${r.title} (${r.id})` : op === 'pin' ? `Pinned: ${r.title}` : op === 'unpin' ? `Unpinned: ${r.title}` : `Back in the list: ${r.title}`);
+    } else if (cmd === 'wake') {
+      const from = process.env.HQ_CHAT_ID || opts.chat || '', [a, ...w] = opts._;
+      let r;
+      if (a === 'list' || !a) r = await call('/api/team/wake', { from, op: 'list' });
+      else if (a === 'cancel') r = await call('/api/team/wake', { from, op: 'cancel', id: w[0] });
+      else {
+        // the time is the first 1 to 3 words that read as a time; the rest is the note ("tomorrow 9am check the render")
+        const words = [a, ...w]; let at = '', text = '';
+        for (let n = Math.min(4, words.length - 1); n >= 1; n--) { const t = words.slice(0, n).join(' '); if (/^(in \d|tomorrow|today|noon|midnight|\d{1,2}(:\d\d)? ?(am|pm|a|p)?$|\d{1,2}:\d\d|\d{4}-\d\d-\d\d|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d)/i.test(t)) { at = t; text = words.slice(n).join(' '); const r0 = await call('/api/team/wake', { from, op: 'check', at }); if (r0.ok) break; } }
+        if (!at) throw new Error('Start with the time, like: hq wake 4:59pm "post the story"');
+        r = await call('/api/team/wake', { from, at, text });
+      }
+      if (r.error) throw new Error(r.error);
+      if (r.alarms) { if (!r.alarms.length) console.log('No alarms.'); for (const x of r.alarms) console.log(`${x.id} · ${new Date(x.at).toLocaleString('en-US')} · ${x.toName} · ${x.text.slice(0, 80)}`); }
+      else if (r.when) console.log(`Alarm ${r.id} set: this chat wakes ${r.when}. Finish your turn now.`);
+      else console.log('Okay.');
+    } else if (cmd === 'routine') {
+      const [op = 'list', id] = opts._, r = await call('/api/team/routine', { op, id });
+      if (r.error) throw new Error(r.error);
+      if (r.routines) for (const x of r.routines) console.log(`${x.id} · ${x.on ? 'on' : 'off'} · ${x.when} · ${x.title}`); else console.log('Okay.');
     } else { console.log(HELP); process.exit(1); }
   } catch (e) { console.error('hq: ' + (e.cause?.code === 'ECONNREFUSED' ? 'HQ is not running on this Mac.' : e.message)); process.exit(1); }
 })();

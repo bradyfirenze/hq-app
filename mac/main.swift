@@ -90,6 +90,48 @@ final class Dictation {
     private func cleanupTask() { stopEngine(); task = nil; request = nil }
 }
 
+// The mic button: the app records with the Mac's own mic and hands the page 16 kHz sound every 100 ms.
+// (The web view's own mic sent only silence.) The page sends it to HQ, which writes the words while you talk.
+final class MacMic {
+    weak var web: WKWebView?
+    private var engine = AVAudioEngine()
+    private(set) var on = false
+    func call(_ c: String) { DispatchQueue.main.async { self.web?.evaluateJavaScript("window.hqMic && window.hqMic.\(c)") } }
+    func start() {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: begin()
+        case .notDetermined: AVCaptureDevice.requestAccess(for: .audio) { ok in DispatchQueue.main.async { ok ? self.begin() : self.off() } }
+        default: off()
+        }
+    }
+    private func off() { call("failed('HQ needs the microphone. Turn on HQ in System Settings > Privacy & Security > Microphone, then click the mic again.')") }
+    private func begin() {
+        if on { return }
+        engine = AVAudioEngine()
+        let input = engine.inputNode, from = input.outputFormat(forBus: 0)
+        guard from.sampleRate > 0, from.channelCount > 0,
+              let to = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true),
+              let conv = AVAudioConverter(from: from, to: to) else { return call("failed('No microphone found. Plug one in and click the mic again.')") }
+        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(from.sampleRate / 10), format: from) { [weak self] buf, _ in
+            guard let out = AVAudioPCMBuffer(pcmFormat: to, frameCapacity: AVAudioFrameCount(Double(buf.frameLength) * 16000 / from.sampleRate) + 32) else { return }
+            var fed = false
+            conv.convert(to: out, error: nil) { _, st in if fed { st.pointee = .noDataNow; return nil }; fed = true; st.pointee = .haveData; return buf }
+            guard out.frameLength > 0, let p = out.int16ChannelData?[0] else { return }
+            let b64 = Data(bytes: p, count: Int(out.frameLength) * 2).base64EncodedString()
+            self?.call("chunk('\(b64)')")
+        }
+        engine.prepare()
+        do { try engine.start() } catch { input.removeTap(onBus: 0); return call("failed('The mic did not start. Close any other app using it, then click the mic again.')") }
+        on = true; call("started()")
+    }
+    func stop() {
+        guard on else { call("ended()"); return }
+        on = false
+        engine.inputNode.removeTap(onBus: 0); engine.stop()
+        call("ended()")   // queued after the last sound, so nothing is cut off
+    }
+}
+
 // A clear strip along the top of the window: grab it to move the window, double-click to zoom.
 final class DragBar: NSView {
     override func mouseDown(with e: NSEvent) {
@@ -182,12 +224,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     var server: Process?
     let panel = PagePanel()
     let dictation = Dictation()
+    let mic = MacMic()
 
     // messages from the page: {cmd: "dictStart", words: [...]} or {cmd: "dictStop"}
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let cmd = body["cmd"] as? String else { return }
         if cmd == "dictStart" { dictation.start(words: body["words"] as? [String] ?? []) }
         if cmd == "dictStop" { dictation.stop() }
+        if cmd == "micStart" { mic.start() }
+        if cmd == "micStop" { mic.stop() }
         if cmd == "pageShow", let s = body["url"] as? String, let u = URL(string: s), ["https", "http"].contains(u.scheme ?? ""),
            let x = body["x"] as? Double, let y = body["y"] as? Double, let w = body["w"] as? Double, let h = body["h"] as? Double { panel.show(u, x: x, y: y, w: w, h: h) }
         if cmd == "pageHide" { panel.hide() }
@@ -220,8 +265,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         cfg.userContentController.add(self, name: "hq")
+        cfg.userContentController.addUserScript(WKUserScript(source: "window.hqMacMic = true", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         web = WKWebView(frame: .zero, configuration: cfg)
         dictation.web = web
+        mic.web = web
         web.navigationDelegate = self
         web.uiDelegate = self
         web.setValue(false, forKey: "drawsBackground")
@@ -298,6 +345,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     // links that leave HQ open in the real browser
+    // the page is reloading or crashed: never leave the mic on
+    func webView(_ webView: WKWebView, didCommit nav: WKNavigation!) { if webView === web { mic.stop() } }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { if webView === web { mic.stop(); webView.reload() } }
+
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if let u = action.request.url, u.host != "127.0.0.1", u.host != "localhost", action.navigationType == .linkActivated || action.targetFrame == nil {
             NSWorkspace.shared.open(u); decisionHandler(.cancel); return

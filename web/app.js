@@ -1,5 +1,19 @@
 import { marked } from '/vendor/marked.esm.js';
 import DOMPurify from '/vendor/purify.es.mjs';
+import { plainAsk } from '/plain.js';
+import '/reply.js';
+import '/picview.js';
+// Copy that works everywhere (the owner 12-11: copy on the phone did nothing). The phone reaches HQ over http, where iOS
+// turns off navigator.clipboard, so fall back to a hidden textarea and also hand the text to the iPhone app.
+window.hqCopy = async t => {
+  t = String(t ?? '');
+  try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(t); return true; } } catch {}
+  let ok = false;
+  try { const a = document.createElement('textarea'); a.value = t; a.setAttribute('readonly', ''); a.style.cssText = 'position:fixed;top:0;left:0;opacity:0;font-size:16px'; document.body.appendChild(a); a.select(); a.setSelectionRange(0, t.length); ok = document.execCommand('copy'); a.remove(); } catch {}
+  const h = window.webkit?.messageHandlers?.hqp; if (h) { try { h.postMessage({ cmd: 'copy', text: t }); ok = true; } catch {} }
+  return ok;
+};
+
 
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -11,6 +25,17 @@ const native = !!window.webkit?.messageHandlers?.hq;
 const onMac = ['127.0.0.1', 'localhost'].includes(location.hostname);
 const phoneQ = matchMedia('(max-width: 860px)');
 const isPhone = () => phoneQ.matches;
+// in the iPhone app HQ owns the whole screen: use its real height, so nothing stops short of the bottom edge
+const phoneApp = /iPhone/.test(navigator.userAgent) && !/Safari\//.test(navigator.userAgent);
+// on a phone HQ stays one size, like an app (Mac Control and the Team map do their own pinching)
+if (/iPhone|iPad/.test(navigator.userAgent)) for (const g of ['gesturestart', 'gesturechange']) document.addEventListener(g, e => e.preventDefault(), { passive: false });
+if (phoneApp) { document.documentElement.classList.add('papp'); const fit = () => document.documentElement.style.setProperty('--apph', (innerWidth > innerHeight ? innerHeight : Math.max(screen.height, innerHeight)) + 'px'); fit(); addEventListener('resize', fit);
+  let told = ''; // the app says how tall the screen really is; the sizes go to the Mac's log so a gap can be traced
+  window.hqFill = o => { document.documentElement.style.setProperty('--apph', o.h + 'px'); if (scrollY) scrollTo(0, 0); const r = q => { const e = document.querySelector(q); return e ? Math.round(e.getBoundingClientRect().bottom) : 0; }, m = JSON.stringify({ ...o, inner: innerHeight, vv: Math.round(visualViewport?.height || 0), vt: Math.round(visualViewport?.offsetTop || 0), app: r('#app'), side: r('#side'), list: r('#list'), main: r('#main'), box: r('#composer') }); if (m !== told) { told = m; fetch('/api/phonefit', { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/json' }, body: m }).catch(() => {}); } };
+}
+// the old home-screen shortcut: iOS leaves a strip at its bottom and gives it no Dynamic Island, so say so and offer the real app
+const shortcut = phoneApp && navigator.standalone === true && !window.webkit?.messageHandlers?.hqp;
+if (shortcut) addEventListener('load', () => { const b = document.createElement('div'); b.id = 'oldcut'; b.innerHTML = '<div><b>This is the old shortcut</b><span>The HQ app fills the whole screen and has the Dynamic Island.</span></div><a href="hq://open">Open app</a><button aria-label="Close">✕</button>'; document.body.append(b); b.querySelector('button').onclick = () => b.remove(); });
 if (native) document.documentElement.classList.add('mac');
 
 let S = { chats: [], projects: [], models: [], sections: [], pages: [], needs: [], current: null, items: [], live: null, status: 'idle', lastWord: null, voice: false };
@@ -22,6 +47,7 @@ const firstRun = !store.get('hq.seen');
 const pseen = jget('hq.pseen', {});
 const foldedF = new Set(jget('hq.foldedF', []));
 const openF = new Set(jget('hq.openF', []));
+let fp = { chat: null, open: new Set(), cache: {}, file: null }; // files panel state
 const saveSeen = () => store.set('hq.seen', JSON.stringify(seen));
 
 async function post(path, body) {
@@ -41,6 +67,9 @@ const ICONS = {
   compass: '<svg viewBox="0 0 24 24"><path d="M15.5 8.5l-2 5-5 2 2-5z"/></svg>',
   crown: '<svg viewBox="0 0 24 24"><path d="M4 8l4 3 4-6 4 6 4-3-2 10H6z"/></svg>',
   q: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7M12 17h.01"/></svg>',
+  bolt: '<svg viewBox="0 0 24 24"><path d="M13 2L5 14h6l-1 8 8-12h-6z" fill="currentColor" stroke="none"/></svg>',
+  check: '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  out: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 15l6-6M10 9h5v5"/></svg>',
   doc: '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>',
 };
 const KINDS = [
@@ -58,11 +87,24 @@ const ago = t => {
   return m < 1 ? 'now' : m < 60 ? Math.round(m) + 'm' : m < 1440 ? Math.round(m / 60) + 'h' : Math.round(m / 1440) + 'd';
 };
 const dayWord = t => { const d = Math.floor((Date.now() - t) / 864e5); return d < 1 ? 'Today' : d < 2 ? 'Yesterday' : d < 7 ? d + ' days ago' : new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); };
+// when a card came in: "2:14 PM" today, "Yesterday 4:10 PM", "Mon 9:02 AM" this week, then "Dec 3"
+const stampOf = t => { if (!t) return ''; const d = new Date(t), tm = d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }), sod = new Date().setHours(0, 0, 0, 0);
+  return t >= sod ? tm : t >= sod - 864e5 ? 'Yesterday ' + tm : t >= sod - 6 * 864e5 ? d.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + tm : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); };
+const agoOf = t => { const m = Math.max(0, Math.round((Date.now() - t) / 6e4)); return m < 1 ? 'just now' : m < 60 ? m + 'm ago' : m < 1440 ? Math.round(m / 60) + 'h ago' : Math.round(m / 1440) + 'd ago'; };
+const STALE_MS = 3 * 864e5;
 const clean = t => String(t || '').replace(/^\s*(🟢|🟡|🟠|⏸️?|🔴|🚨|🔥|✅|🔵)\s*/u, '');
-const isWaiting = c => !!(c.waiting || c.blocked);
-const norm = list => list.map(c => ({ ...c, done: !!(c.done || /^\s*✅/u.test(c.title || '')) }));
-const isUnread = c => !firstRun && S.current?.id !== c.id && c.updatedAt > (seen[c.id] || 0);
-const ceoChat = () => S.chats.find(c => c.project === 'ceo');
+// a leading emoji is a chat's or folder's icon: it goes in the round badge, not in the name
+const EMO = /^\s*((?:\p{Regional_Indicator}{2}|\p{Extended_Pictographic}\uFE0F?\p{Emoji_Modifier}?(?:\u200D\p{Extended_Pictographic}\uFE0F?)*))\s*/u;
+const splitE = t => { t = clean(t); const m = t.match(EMO); return m ? [m[1], t.slice(m[0].length)] : ['', t]; };
+const emoEl = e => `<span class="emo${e.startsWith('📁') ? ' gray' : ''}">${e}</span>`;
+const chatEmoji = c => splitE(c.title)[0] || (c.kind === 'ceo' ? '🧭' : '');
+const isWaiting = c => !!(c.waiting || c.blocked || c.l === 'you');
+const isGoing = c => !isWaiting(c) && !c.done && (c.status !== 'idle' || c.l === 'work' || c.l === 'going');
+// stopped and not marked done: it's waiting for the owner's next word (yellow, open circle). Managers and the old-chats folder stay plain.
+const isStill = c => !c.done && !isWaiting(c) && !isGoing(c) && c.kind !== 'ceo' && c.project !== 'ceo' && c.project !== 'earlier-chats';
+const norm = list => list.map(c => ({ ...c, done: !!(c.done || /^\s*✅/u.test(c.title || '') || (/^\s*🔁/u.test(c.title || '') && c.status === 'idle' && !c.waiting && !c.blocked && c.l !== 'work')) })); // a scheduled run that has stopped is finished
+const isUnread = c => !firstRun && S.current?.id !== c.id && c.updatedAt > Math.max(seen[c.id] || 0, (c.lseen || 0) + 2000);
+const ceoChat = () => S.chats.find(c => c.project === 'ceo' && c.kind === 'ceo');
 const namesOf = c => [c.name, c.fullName, (c.fullName || '').match(/\((.*?)\)/)?.[1], clean(c.title)].filter(Boolean).map(s => s.toLowerCase().trim());
 // folder look: icon + color per project (sections.json can override with "icon" and "color")
 const FOLDER_LOOK = new Proxy({}, { get: (_, k) => S.home?.looks?.[k] });
@@ -91,7 +133,7 @@ function toolLabel(name, i = {}) {
   }
 }
 function wantsTo(name, i = {}) {
-  if (name === 'Bash') { const c = String(i.command || ''); return /\brm\b|trash|delete/.test(c) ? 'Wants to delete some files' : `Wants to run: ${short(i.description || c, 60)}`; }
+  if (name === 'Bash') { const c = String(i.command || ''); return /(^|[;&|(`]\s*|\b(?:sudo|xargs|exec|then|do) )(?:rm|rmdir|trash|unlink)\b|\.Trash|-delete\b|rmtree|os\.remove/m.test(c) ? 'Wants to delete some files' : /\brm\b|trash|delete/i.test(c) ? `Check first, mentions deleting: ${short(i.description || c, 60)}` : `Wants to run: ${short(i.description || c, 60)}`; }
   if (['Edit', 'Write', 'MultiEdit'].includes(name)) return `Wants to change ${base(i.file_path)}`;
   return 'Wants to ' + toolLabel(name, i).replace(/^Used /, 'use ').replace(/^(\w)/, m => m.toLowerCase());
 }
@@ -100,81 +142,193 @@ const askTitle = (tool, i) => tool === 'Bash' ? 'Run this command?' : ['Edit', '
 
 // ---------- rail ----------
 function renderRail() {
-  $('#secs').innerHTML = S.sections.map(s => {
+  $('#secs').innerHTML = S.sections.filter(s => s.id === sec || !(PR.secHidden || []).includes(s.id)).map(s => {
     const n = S.chats.filter(c => secProjects(s).includes(c.project) && isWaiting(c) && !c.done).length;
     const col = PR.buttonsSectionColor ? secColor(s) : '';
     return `<button class="tile ${s.id === sec && view === 'chats' ? 'on' : ''}" data-s="${s.id}" title="${esc(s.name)}"${col ? ` style="--blue:${col}"` : ''}>${ICONS[s.icon] || ICONS.grid}${n ? `<b>${n}</b>` : ''}</button>`;
   }).join('');
-  $$('#secs .tile').forEach(b => b.onclick = () => { sec = b.dataset.s; store.set('hq.sec', sec); if (view !== 'chats') go(S.current ? '#/c/' + S.current.id : ''); render(); });
+  $$('#secs .tile').forEach(b => b.onclick = () => { sec = b.dataset.s; store.set('hq.sec', sec); go(''); render(); });
   $$('#rail .rb[data-view]').forEach(b => { b.classList.toggle('on', b.dataset.view === view && !(view === 'pages' && pageOpen?.id === 'product')); b.hidden = (PR.railHidden || []).includes(b.dataset.view); });
   const pp = productPage(); $('#prod').hidden = !pp; if (pp) { $('#prod').title = pp.title + ': the client version, with your data'; $('#prod span').textContent = 'Client'; $('#prod').classList.toggle('on', view === 'pages' && pageOpen?.id === 'product'); }
-  $('#speak').hidden = (PR.railHidden || []).includes('speak');
+  $('#speak').hidden = (PR.railHidden || []).includes('speak'); if ((PR.railHidden || []).includes('client')) $('#prod').hidden = true;
+  renderStabs();
+  setTimeout(lensHome, 0);
 }
 function secColor(s) { const i = S.sections.indexOf(s), pal = (typeof PALETTES !== 'undefined' && PALETTES[PR.sectionPalette]) || ['#3cc5f7']; return PR.sectionColors?.[s.id] || pal[Math.max(0, i) % pal.length]; }
+
+// ---------- a section's own tabs, under Chats on the left ----------
+const TABI = '<svg viewBox="0 0 24 24"><rect x="3.500" y="4.500" width="17" height="15" rx="1.500"/><path d="M3.500 9h17M6.500 6.800h.01M9 6.800h.01"/></svg>';
+let RTABS = null, STAB = jget('hq.stabs', {});
+const tabsFor = id => { const x = secOf(id); return (RTABS || []).filter(t => t.area ? t.area === id || secProjects(x).includes(t.area) : id === S.sections[0]?.id); };
+function stabList() {
+  const mine = STAB[sec] || {}, own = tabsFor(sec).map(t => ({ key: 'tab:' + t.id, name: t.name }));
+  const add = (mine.add || []).map(k => k.startsWith('tab:') ? { key: k, name: RTABS?.find(t => 'tab:' + t.id === k)?.name } : { key: k, name: S.pages.find(p => p.id === k)?.title }).filter(x => x.name);
+  return [...own, ...add].filter((x, i, l) => !(mine.hide || []).includes(x.key) && l.findIndex(y => y.key === x.key) === i);
+}
+const stabSave = (key, on) => { const m = STAB[sec] ||= {}; m.add = (m.add || []).filter(x => x !== key); m.hide = (m.hide || []).filter(x => x !== key); (on ? m.add : m.hide).push(key); store.set('hq.stabs', JSON.stringify(STAB)); renderRail(); };
+function openStab(x) {
+  const tab = x.key.startsWith('tab:'), id = x.key.slice(4), p = tab ? { id: x.key, title: x.name, url: '/tab/' + encodeURIComponent(id), phoneUrl: '/tab/' + encodeURIComponent(id), link: false, kind: 'status', at: Date.now(), from: '' } : S.pages.find(y => y.id === x.key);
+  if (!p) return; if (view !== 'pages') go('#/pages'); setTimeout(() => { openPage(p); renderRail(); }, 40);
+}
+function renderStabs() {
+  const el = $('#stabs'); if (!el) return;
+  if (!RTABS) { RTABS = []; fetch('/api/tabs').then(r => r.json()).then(t => { RTABS = t.tabs || t || []; renderRail(); }).catch(() => {}); }
+  const list = stabList(), cur = view === 'pages' && pageOpen?.id;
+  el.innerHTML = list.map((x, i) => `<button class="rb${cur === x.key ? ' on' : ''}" data-i="${i}" title="${esc(x.name)}">${TABI}<span>${esc(x.name)}</span>${isRevTab(x) ? `<b class="rbn rvn stabrv"${RVW ? '' : ' hidden'}>${revTxt()}</b>` : ''}</button>`).join('');
+  if (list.some(x => x.key === cur)) $('#rail .rb[data-view=pages]').classList.remove('on');
+  el.querySelectorAll('.rb').forEach(b => { const x = list[+b.dataset.i]; b.onclick = () => isRevTab(x) ? openRevTab() : openStab(x);
+    b.oncontextmenu = e => { e.preventDefault(); e.stopPropagation(); popList(b, x.name, [['gone', 'Take off this section']], () => stabSave(x.key, false)); }; });
+}
+function popList(btn, title, items, pick) {
+  if ($('#pick')) return closePick(); hideTip();
+  const r = btn.getBoundingClientRect(), m = document.createElement('div'); m.id = 'pick'; m.className = 'down';
+  m.innerHTML = `<div class="pkh">${esc(title)}</div>` + items.map(([k, n]) => `<button class="pki" data-k="${esc(k)}"><span>${esc(n)}</span></button>`).join('');
+  document.body.appendChild(m); m.style.width = '250px'; m.style.maxHeight = '60vh'; m.style.overflowY = 'auto'; m.style.left = (r.right + 8) + 'px'; m.style.top = Math.max(8, Math.min(r.top, innerHeight - m.offsetHeight - 8)) + 'px';
+  requestAnimationFrame(() => m.classList.add('show'));
+  m.onclick = ev => { const k = ev.target.closest('.pki')?.dataset.k; if (k == null) return; closePick(); pick(k); };
+}
+$('#newtab').onclick = e => {
+  e.stopPropagation(); const on = new Set(stabList().map(x => x.key));
+  const items = [['new', 'Make a new one…'], ...(RTABS || []).map(t => ['tab:' + t.id, t.name]), ...S.pages.filter(p => !p.hidden && !p.link && !p.id.startsWith('week:')).map(p => [p.id, p.title])].filter(([k]) => !on.has(k));
+  popList(e.currentTarget, 'Add a tab to ' + secOf(sec).name, items, k => { if (k !== 'new') return stabSave(k, true); go(''); setTimeout(() => { input.value = `Make me a new HQ page for ${secOf(sec).name}: `; input.focus(); }, 80); });
+};
+$('#railphone').onclick = () => go('#/settings/phone');
 
 // ---------- side: CEO, folders, managers, chats ----------
 function row(c, cls = '') {
   const b = document.createElement('button');
-  const wait = isWaiting(c) && !c.done, un = isUnread(c), work = c.status !== 'idle' && !c.waiting;
+  const wait = isWaiting(c) && !c.done, un = isUnread(c), work = (c.status !== 'idle' && !c.waiting) || c.l === 'work', going = !work && isGoing(c), still = isStill(c);
   b.className = `row1 ${cls}${S.current?.id === c.id ? ' on' : ''}${wait ? ' wait' : ''}${un ? ' unread' : ''}${c.done ? ' donec' : ''}`;
-  const dot = c.done ? 'done' : work ? 'work' : wait ? 'need' : un ? 'unread' : 'none';
-  const mark = dot === 'done' ? '<span class="st2 ok">✓</span>' : dot === 'work' ? '<span class="st2 wave"><i></i><i></i><i></i><i></i></span>' : `<span class="dot ${dot}"></span>`;
-  if (dot === 'work') b.classList.add('working');
-  const lead = cls.includes('ceo') ? `<span class="crowni">${ICONS.crown}</span>` : cls.includes('mgr') ? `<span class="compass"><i></i></span>` : '';
-  b.innerHTML = `${mark}${lead}<span class="t">${c.pinned ? '📌 ' : ''}${esc(cls.includes('ceo') ? 'CEO' : clean(c.title))}</span><span class="tm">${ago(c.updatedAt)}</span>`;
+  const dot = c.done ? 'done' : (work || going) && un ? 'unread' : work ? 'work' : going ? 'go' : wait ? (cls.includes('mgr') ? 'ask' : un ? 'unread' : 'wait') : un ? 'unread' : still ? 'wait' : 'none';
+  const mark = dot === 'done' ? '<span class="st2 ok"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span>' : dot === 'work' ? '<span class="st2 wave"><i></i><i></i><i></i><i></i></span>' : `<span class="dot ${dot}"></span>`;
+  if (work) b.classList.add('working'); if (work || going) b.classList.add('going'); if (still) b.classList.add('still');
+  if (c.mark && !c.done) b.classList.add('mk-' + c.mark); // Urgent / Low from the chat sheet: urgent gets a red dot, low goes quiet
+  const mgr = cls.includes('mgr'), isCeo = cls.includes('ceo'), [em, nm] = splitE(c.title);
+  const lead = isCeo ? `<span class="crowni">${ICONS.crown}</span>` : mgr ? `<span class="badge">${emoEl(em || '🧭')}</span>` : '';
+  const sub = mgr && wait ? `<small>${esc(c.waiting || !c.blocked ? 'Has a question for you' : short(c.blocked, 60))}</small>` : '';
+  b.innerHTML = `${mark}${lead}<span class="t">${esc(isCeo ? 'CEO' : mgr ? nm : clean(c.title))}${sub}</span>${c._kids ? `<span class="kf${foldedG.has('kids:' + c.id) ? ' shut' : ''}" title="${foldedG.has('kids:' + c.id) ? 'Show' : 'Fold'} its chats">${foldedG.has('kids:' + c.id) ? '›' : '⌄'} ${c._kids}</span>` : ''}<span class="tm">${ago(c.updatedAt)}</span>`;
+  const kf = b.querySelector('.kf'); if (kf) kf.onclick = e => { e.stopPropagation(); const k = 'kids:' + c.id; foldedG.has(k) ? foldedG.delete(k) : foldedG.add(k); store.set('hq.foldedG', JSON.stringify([...foldedG])); renderSide(); };
   b.title = clean(c.title) + (c.blocked ? `\nWaiting on you: ${c.blocked}` : '');
   b.onclick = () => openChat(c.id);
   b.dataset.chat = c.id;
+  if (!isPhone()) dragChat(b, c, cls);
   return b;
 }
 
+// ---------- drag a chat in the sidebar (like LOYA) ----------
+// top or bottom edge of a chat: put it just above or below (same group, same branch); middle: make it a branch of that chat;
+// a group's header: move it into that group. Managers and the CEO stay put; they can still take chats.
+const ORD = jget('hq.order', {}); // a copy of the order on this device, so it holds even before the Mac's HQ has restarted
+const ordOf = c => c.order ?? ORD[c.id];
+const ordCmp = (a, b) => { const x = ordOf(a), y = ordOf(b); return x == null && y == null ? 0 : x == null ? -1 : y == null ? 1 : x - y; };
+let dragC = null;
+const DZ = ['dropin', 'dropb', 'dropa'];
+const dropOffAll = () => document.querySelectorAll('.dropin,.dropb,.dropa').forEach(x => DZ.forEach(k => x.classList.toggle(k, false)));
+const parentOf = c => { const k = (c.reportsTo || '').toLowerCase(); return k ? S.chats.find(p => p !== c && !p.archived && p.project === c.project && namesOf(p).includes(k)) || null : null; };
+const below = (c, out = new Set()) => { branch(c, S.chats.filter(x => !x.archived)).forEach(k => { if (!out.has(k)) { out.add(k); below(k, out); } }); return out; };
+const groupName = id => (S.sections || []).flatMap(s => s.folders || []).find(f => f.project === id)?.name || id;
+function dragChat(b, c, cls) {
+  const boss = cls.includes('mgr') || cls.includes('ceo') || c.kind === 'ceo';
+  if (!boss) {
+    b.draggable = true;
+    b.addEventListener('dragstart', e => { dragC = c; b.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', 'hq-chat'); try { hideTip(); } catch {} });
+    b.addEventListener('dragend', () => { b.classList.toggle('dragging', false); dropOffAll(); dragC = null; });
+  }
+  b.addEventListener('dragover', e => {
+    if (!dragC || dragC === c || below(dragC).has(c)) return; e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+    const r = b.getBoundingClientRect(), y = (e.clientY - r.top) / r.height, z = boss ? 'dropin' : y < .28 ? 'dropb' : y > .72 ? 'dropa' : 'dropin';
+    if (!b.classList.contains(z)) { dropOffAll(); b.classList.add(z); }
+  });
+  b.addEventListener('dragleave', e => { if (!b.contains(e.relatedTarget)) DZ.forEach(k => b.classList.toggle(k, false)); });
+  b.addEventListener('drop', async e => {
+    e.preventDefault(); const m = dragC, z = DZ.find(k => b.classList.contains(k)); dropOffAll(); dragC = null;
+    if (!m || !z || m === c) return;
+    if (z === 'dropin') return moveChat(m, c.project, c.id, `Now a branch of ${clean(c.title)}`);
+    const p = parentOf(c), sibs = [...document.querySelectorAll('#list .row1[data-chat]')].map(x => S.chats.find(k => k.id === x.dataset.chat)).filter(k => k && k !== m && k.project === c.project && parentOf(k) === p);
+    const ids = [...new Set(sibs.map(k => k.id))]; ids.splice(ids.indexOf(c.id) + (z === 'dropa' ? 1 : 0), 0, m.id);
+    await moveChat(m, c.project, p ? p.id : '', null, ids);
+  });
+}
+// a group's header takes a chat into that group, at the top level (under its manager)
+function dropGroup(h, project) {
+  if (!project || project === '__pins') return;
+  h.addEventListener('dragover', e => { if (!dragC) return; e.preventDefault(); if (!h.classList.contains('dropin')) { dropOffAll(); h.classList.add('dropin'); } });
+  h.addEventListener('dragleave', e => { if (!h.contains(e.relatedTarget)) h.classList.toggle('dropin', false); });
+  h.addEventListener('drop', e => { e.preventDefault(); const m = dragC; dropOffAll(); dragC = null; if (m) moveChat(m, project, '', `Moved to ${clean(groupName(project))}`); });
+}
+async function moveChat(m, project, parentId, say, ids) {
+  if (m.project !== project) { const r = await post('/api/move', { chatId: m.id, project }); if (r?.error) return toast(r.error); m.project = project; }
+  if ((parentOf(m)?.id || '') !== (parentId || '') || (!parentId && m.reportsTo)) { const r = await post('/api/parent', { chatId: m.id, parentId }); if (r?.error) return toast(r.error); if (r?.reportsTo != null) m.reportsTo = r.reportsTo; }
+  if (ids) { ids.forEach((id, i) => { ORD[id] = i; const k = S.chats.find(x => x.id === id); if (k) k.order = i; }); store.set('hq.order', JSON.stringify(ORD)); post('/api/order', { chatId: m.id, ids }).catch(() => {}); }
+  renderSide(); if (say) toast(say);
+}
+
 // Branch tree: each chat shows the chats that report to it, indented on a line, with Waiting first and Done folded.
-const openDone = new Set();
+const openDone = new Set(), moreG = new Set();
 const foldedG = new Set((() => { try { return JSON.parse(store.get('hq.foldedG') || '[]'); } catch { return []; } })());
 function branch(parent, pool, keyBase) {
   const keys = namesOf(parent);
   const kids = pool.filter(c => c !== parent && c.reportsTo && keys.includes(c.reportsTo.toLowerCase()));
   return kids;
 }
-function renderBranch(kids, pool, key, used) {
+function renderBranch(kids, pool, key, used, plain) {
   const box = document.createElement('div'); box.className = 'branch';
-  let waiting = kids.filter(c => isWaiting(c) && !c.done), working = kids.filter(c => !c.done && !isWaiting(c) && c.status !== 'idle'), live = kids.filter(c => !isWaiting(c) && !c.done && c.status === 'idle');
+  let waiting = kids.filter(c => (isWaiting(c) || isStill(c)) && !c.done).sort((a, b) => (isWaiting(b) ? 1 : 0) - (isWaiting(a) ? 1 : 0) || (isUnread(b) ? 1 : 0) - (isUnread(a) ? 1 : 0) || b.updatedAt - a.updatedAt), working = kids.filter(isGoing), live = kids.filter(c => !isWaiting(c) && !isStill(c) && !c.done && !isGoing(c));
   const done = kids.filter(c => c.done);
   if (PR.sort === 'az') { live = [...working, ...waiting, ...live].sort((a, b) => clean(a.title).localeCompare(clean(b.title))); waiting = []; working = []; }
+  waiting.sort(ordCmp); working.sort(ordCmp); live.sort(ordCmp); // the order you dragged them into
   if (PR.pinnedTop !== false) live.sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0));
   const add = c => {
-    used.add(c.id);
+    if (used.has(c.id)) return; used.add(c.id);
     const item = document.createElement('div'); item.className = 'leaf';
     item.appendChild(row(c, 'job'));
     const sub = branch(c, pool).filter(x => !used.has(x.id));
     if (sub.length) item.appendChild(renderBranch(sub, pool, key + '>' + c.id, used));
     box.appendChild(item);
   };
+  const hold = c => { used.add(c.id); branch(c, pool).filter(x => !used.has(x.id)).forEach(hold); }; // folded away, but accounted for, so it isn't listed again below
   const group = (list, name, cls, k) => {
-    if (!list.length) return;
+    if (!list.length) return; if (plain) return list.forEach(add);
     const shut = foldedG.has(key + k), l = document.createElement('button'); l.className = `wlabel leaf ${cls}`;
     l.innerHTML = `<i></i>${name} <span>${list.length}</span> <em>${shut ? '›' : '⌄'}</em>`;
     l.onclick = () => { shut ? foldedG.delete(key + k) : foldedG.add(key + k); store.set('hq.foldedG', JSON.stringify([...foldedG])); renderSide(); };
-    box.appendChild(l); if (!shut) list.forEach(add);
+    box.appendChild(l); const cut = !shut && list.length > 9 && !moreG.has(key + k) ? 8 : list.length;
+    list.forEach((c, i) => (shut || i >= cut ? hold : add)(c));
+    if (cut < list.length) { const m = document.createElement('button'); m.className = 'gmore leaf'; m.textContent = `+${list.length - cut} more`; m.onclick = () => { moreG.add(key + k); renderSide(); }; box.appendChild(m); }
   };
   group(working, 'WORKING', 'wk', ':w');
-  group(waiting, 'WAITING', '', ':q');
+  group(waiting, 'WAITING', 'wy', ':q');
   live.forEach(add);
   if (done.length) {
     const on = openDone.has(key);
-    const d = document.createElement('button'); d.className = 'dlabel leaf'; d.innerHTML = `<i></i>DONE <span>${done.length}</span> ${on ? '⌄' : '›'}`;
+    const d = document.createElement('button'); d.className = 'dlabel leaf'; d.innerHTML = `<i></i>DONE <span>${done.length}</span><svg viewBox="0 0 24 24" class="${on ? 'op' : ''}"><path d="M9 6l6 6-6 6"/></svg>`;
     d.onclick = () => { on ? openDone.delete(key) : openDone.add(key); renderSide(); };
     box.appendChild(d);
-    if (on) done.forEach(add);
+    if (on) done.forEach(add); else done.forEach(hold);
   }
   return box;
 }
 
+// phone: Chats | Routines at the top of the list, and the week report card under them
+let sideTab = 'chats', ROUT = [];
+const loadRoutines = () => fetch('/api/routines').then(r => r.json()).then(l => { ROUT = Array.isArray(l) ? l : []; $('#nrout').textContent = ROUT.length; if (sideTab === 'routines') renderSide(); }).catch(() => {});
+function renderRoutines(nav) {
+  if (!ROUT.length) { nav.innerHTML = '<div class="empty1">No routines yet.</div>'; return; }
+  for (const r of ROUT) { const b = document.createElement('button'); b.className = 'rtrow'; b.innerHTML = `<span class="rti"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/></svg></span><span class="rtt"><b>${esc(r.name)}</b><small>${esc(r.when)}</small></span><span class="tm">${r.last ? ago(r.last) : ''}</span>`;
+    b.onclick = () => r.chatId && S.chats.some(c => c.id === r.chatId) ? openChat(r.chatId) : toast('No run of this one is in HQ yet'); nav.appendChild(b); }
+}
+function renderWeekCard() {
+  const el = $('#wkcard'), wk = (S.pages || []).filter(p => p.id.startsWith('week:') && !p.hidden).sort((a, b) => b.at - a.at)[0];
+  el.hidden = !(isPhone() && wk && !pseen[wk.id] && Date.now() - wk.at < 7 * 864e5); if (el.hidden) return;
+  el.querySelector('em').textContent = wk.saved ? `$${wk.saved} SAVED` : wk.hours ? `${wk.hours} HOURS` : '';
+  el.onclick = () => { $('#app').classList.remove('menu'); go('#/pages'); setTimeout(() => { openPage(wk); renderWeekCard(); }, 60); };
+}
+const PINI = '<svg viewBox="0 0 24 24"><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7"/></svg>';
 function renderSide() {
   const s = secOf(sec); if (!s) return;
-  $('#secname').textContent = s.name.toUpperCase();
+  $('#secname').textContent = isPhone() ? s.name : s.name.toUpperCase(); $('#secname').classList.toggle('fresh', S.chats.some(c => secProjects(s).includes(c.project) && isUnread(c)));
   const nav = $('#list'); nav.innerHTML = '';
-  if (isPhone()) {
+  if (false) {
     const chips = document.createElement('div'); chips.className = 'secchips';
     chips.innerHTML = S.sections.map(x => { const n = S.chats.filter(c => secProjects(x).includes(c.project) && isWaiting(c) && !c.done).length; return `<button class="${x.id === sec ? 'on' : ''}" data-s="${x.id}">${ICONS[x.icon] || ''}${esc(x.name)}${n ? `<b>${n}</b>` : ''}</button>`; }).join('');
     chips.querySelectorAll('button').forEach(b => b.onclick = () => { sec = b.dataset.s; store.set('hq.sec', sec); renderSide(); renderRail(); });
@@ -182,13 +336,14 @@ function renderSide() {
   }
   const ceo = ceoChat();
   const q = search.toLowerCase();
-  const inSec = S.chats.filter(c => secProjects(s).includes(c.project) && c !== ceo);
+  const inSec = S.chats.filter(c => (secProjects(s).includes(c.project) || c.everywhere) && c !== ceo); // 'Show in every section' (the owner 12-11)
   $('#nchats').textContent = inSec.filter(c => !c.done).length;
   const unread = inSec.filter(isUnread);
   $('#nunread').textContent = unread.length;
-  $('#readall').hidden = !unread.length;
-  const doneN = inSec.filter(c => c.done).length; $('#ndone').textContent = doneN; $('#archall').hidden = !doneN;
+  $('#readall').hidden = !unread.length && !isPhone(); $('#readall').classList.toggle('zero', !unread.length); $('#nchats2').textContent = $('#nchats').textContent;
+  const doneN = inSec.filter(c => c.done).length; $('#ndone').textContent = doneN; $('#archall').hidden = !doneN && !isPhone(); $('#archall').classList.toggle('zero', !doneN); renderWeekCard();
   const decN = +($('#ndec')?.textContent || 0); $('#ndec2').textContent = decN || ''; $('#ndec2').hidden = !decN;
+  if (sideTab === 'routines' && isPhone() && !q) return renderRoutines(nav);
   if (ceo && !q) nav.appendChild(row(ceo, 'ceo'));
 
   if (q) { // search: flat list
@@ -196,84 +351,326 @@ function renderSide() {
     if (!nav.children.length) nav.innerHTML = '<div class="empty1">Nothing matches.</div>';
     return;
   }
-  for (const f of s.folders) {
-    const list = inSec.filter(c => c.project === f.project);
-    const mgr = list.find(c => c.kind === 'ceo');
+  const pins = inSec.filter(c => c.pinned || (c.everywhere && !secProjects(s).includes(c.project))), pset = new Set(pins);
+  // a pinned manager brings its own chats along, so they aren't listed again in the folder
+  const under = m => { const out = [], walk = x => branch(x, inSec).forEach(k => { if (!pset.has(k) && !out.includes(k)) { out.push(k); walk(k); } }); walk(m); return out; };
+  const taken = new Set(pins); pins.filter(c => c.kind === 'ceo').forEach(m => under(m).forEach(k => taken.add(k)));
+  const mgrRow = (m, kids) => { m._kids = kids.filter(c => !c.done).length; return row(m, 'mgr'); };
+  const groups = [...(pins.length ? [{ pin: true, name: 'Pinned' }] : []), ...s.folders];
+  const empty = s.folders.filter(f => !S.chats.some(c => c.project === f.project && !c.archived)); if (empty.length && s.folders.length > empty.length && !store.get('hq.tidyno:' + s.id)) tidyCard = { s, empty };
+  for (const f of groups) {
+    const list = f.pin ? [...taken] : inSec.filter(c => c.project === f.project && !taken.has(c));
+    if (f.pin) f.project = '__pins';
+    const nNeed = list.filter(c => isWaiting(c) && !c.done && isUnread(c)).length, [fem, fname] = splitE(f.name);
+    const mgr = f.pin ? null : list.find(c => c.kind === 'ceo'), tint = f.pin || !fem ? '' : { '💵': '--tint:#259159', '📣': '--tint:#e1536f' }[fem] || (/^🛠/u.test(fem) ? '--tint:#2869cb' : '') || (/^(🎥|🎧)/u.test(fem) ? '' : tileTint(fem)), nOpen = list.filter(c => !c.done).length;
     const [icon, color] = [f.icon || FOLDER_LOOK[f.project]?.[0] || 'folder', f.color || FOLDER_LOOK[f.project]?.[1] || '#8c96a0'];
     const key = s.id + ':' + f.project, isF = PR.groupsStart === 'folded' ? !openF.has(key) : foldedF.has(key);
     const active = list.some(c => (isWaiting(c) && !c.done) || c.status !== 'idle');
     const fold = document.createElement('div'); fold.className = 'folder'; fold.style.setProperty('--fc', color);
     const h = document.createElement('button'); h.className = 'fhead';
-    h.innerHTML = `<span class="fi">${ICONS[icon] || ICONS.folder}</span>${esc(f.name)} <span class="c">${list.filter(c => !c.done).length}</span><span class="car">${isF ? '›' : '⌄'}</span>`;
+    h.innerHTML = `<span class="fi${tint ? ' tinted' : ''}"${tint ? ` style="${tint}"` : ''}>${f.pin ? PINI : fem ? emoEl(fem) : ICONS[icon] || ICONS.folder}</span><span class="fn">${esc(fname)}</span> <span class="c">${f.pin ? list.length : nOpen || ''}</span><span class="car">${nNeed ? `<b>${nNeed}</b>` : ''}<svg viewBox="0 0 24 24" class="${isF ? 'shut' : ''}"><path d="M6 9l6 6 6-6"/></svg></span>`;
     h.onclick = () => { if (PR.groupsStart === 'folded') { openF.has(key) ? openF.delete(key) : openF.add(key); store.set('hq.openF', JSON.stringify([...openF])); } else { foldedF.has(key) ? foldedF.delete(key) : foldedF.add(key); store.set('hq.foldedF', JSON.stringify([...foldedF])); } renderSide(); };
-    fold.appendChild(h);
+    fold.appendChild(h); dropGroup(h, f.project);
     if (!isF) {
       const body = document.createElement('div'); body.className = 'fbody' + (active ? ' hot' : '');
       const used = new Set();
+      if (f.pin) {
+        for (const m of pins.filter(c => c.kind === 'ceo').sort((a, b) => b.updatedAt - a.updatedAt)) {
+          used.add(m.id); const kids = branch(m, inSec).filter(c => !pset.has(c)); body.appendChild(mgrRow(m, kids));
+          if (foldedG.has('kids:' + m.id)) under(m).forEach(c => used.add(c.id)); else if (kids.length) body.appendChild(renderBranch(kids, list, key + m.id, used, true));
+        }
+        const rest = list.filter(c => !used.has(c.id));
+        if (rest.length) { const w = renderBranch(rest, list, key, used); w.classList.add('flat'); body.appendChild(w); }
+      } else {
       const others = list.filter(c => c !== mgr);
       // the manager's tree: everyone who reports to it, plus anyone whose boss isn't in this folder
       const names = new Set(list.flatMap(namesOf));
       const orphans = others.filter(c => !c.reportsTo || !names.has(c.reportsTo.toLowerCase()));
       if (mgr) {
         used.add(mgr.id);
-        body.appendChild(row(mgr, 'mgr'));
-        const kids = [...new Set([...branch(mgr, list), ...orphans])];
-        if (kids.length) body.appendChild(renderBranch(kids, list, key, used));
-      } else if (others.length) body.appendChild(renderBranch(orphans.length ? orphans : others, list, key, used));
+        const kids = branch(mgr, list), loose = orphans.filter(c => !kids.includes(c)); body.appendChild(mgrRow(mgr, others));
+        if (foldedG.has('kids:' + mgr.id)) others.forEach(c => used.add(c.id));
+        else if (kids.length || loose.length) body.appendChild(renderBranch([...kids, ...loose], list, key, used));
+      } else if (others.length) { const w = renderBranch(orphans.length ? orphans : others, list, key, used); w.classList.add('flat'); body.appendChild(w); }
       const left = others.filter(c => !used.has(c.id));
       if (left.length) body.appendChild(renderBranch(left, list, key + ':rest', used));
-      if (!list.length) { const e = document.createElement('div'); e.className = 'empty1'; e.textContent = 'No chats yet. Tap + to start one.'; body.appendChild(e); }
-      fold.appendChild(body);
+      }
+      if (body.children.length) fold.appendChild(body);
     }
     nav.appendChild(fold);
   }
-}
-
-// ---------- team ----------
-function renderTeam() {
-  const t = $('#team');
-  t.innerHTML = `<h2>YOUR TEAM</h2><p class="lead2">Your CEO, then every manager and the chats they run, by section.</p><div class="tgrid"></div>`;
-  const grid = t.querySelector('.tgrid');
-  const ceo = ceoChat();
-  if (ceo) { const c = document.createElement('div'); c.className = 'tcard'; c.innerHTML = '<h3>CEO</h3>'; c.appendChild(row(ceo, 'ceo')); grid.appendChild(c); }
-  for (const s of S.sections) {
-    const card = document.createElement('div'); card.className = 'tcard'; card.innerHTML = `<h3>${esc(s.name.toUpperCase())}</h3>`;
-    for (const f of s.folders) {
-      const list = S.chats.filter(c => c.project === f.project && c !== ceo && c.kind !== 'fork' && !c.done);
-      const mgr = list.find(c => c.kind === 'ceo');
-      if (mgr) card.appendChild(row(mgr, 'mgr'));
-      for (const c of list.filter(c => c !== mgr && c.seat)) card.appendChild(row(c, 'job'));
-    }
-    grid.appendChild(card);
+  // groups with no chats left: one quiet card offers to take them out of the list
+  if (tidyCard?.s === s) {
+    const { empty } = tidyCard, t = document.createElement('div'); t.className = 'tidycard';
+    t.innerHTML = `<b>${empty.length} empty group${empty.length === 1 ? '' : 's'}</b><span>${esc(empty.slice(0, 3).map(f => splitE(f.name)[1]).join(', '))}${empty.length > 3 ? '…' : ''}</span><div><button class="ty">Tidy up</button><button class="tn">Keep</button></div>`;
+    t.querySelector('.ty').onclick = async () => { const r = await post('/api/folders/tidy', { projects: empty.map(f => f.project) }); toast(r.removed ? `Took ${r.removed} empty group${r.removed === 1 ? '' : 's'} out of the list. Their folders are still on your Mac.` : 'Nothing to tidy'); };
+    t.querySelector('.tn').onclick = () => { store.set('hq.tidyno:' + s.id, '1'); t.remove(); };
+    nav.appendChild(t);
   }
+  tidyCard = null;
+}
+var tidyCard = null;
+
+// ---------- team: a live tree, CEO at the top, sections as columns, managers and their jobs on stems ----------
+const TM = { x: 0, y: 0, k: 1, fit: true, sel: null, jobs: store.get('hq.tjobs') === '1', off: jget('hq.toff', {}), drag: null, view: store.get('hq.tview') || '', open: new Set() };
+const teamList = () => (TM.view || (isPhone() ? 'list' : 'map')) === 'list';
+function teamData() {
+  const ceo = ceoChat();
+  const open = c => !c.done && c.kind !== 'fork';
+  const work = c => c.status && c.status !== 'idle' && !c.waiting;
+  const wait = c => isWaiting(c) && !c.done;
+  const secs = S.sections.map(s => {
+    const mgrs = [];
+    for (const f of s.folders) for (const m of S.chats.filter(c => c.project === f.project && c.kind === 'ceo' && c !== ceo)) {
+      const keys = namesOf(m), kids = S.chats.filter(c => c !== m && c.reportsTo && keys.includes(c.reportsTo.toLowerCase()) && c.kind !== 'fork');
+      const jobs = kids.filter(open), done = kids.filter(c => c.done).length;
+      const hot = work(m) || jobs.some(work) ? 'work' : wait(m) || jobs.some(wait) ? 'wait' : '';
+      mgrs.push({ c: m, folder: f, jobs, done, hot, nwait: [m, ...jobs].filter(wait).length });
+    }
+    return { s, mgrs, hot: mgrs.some(m => m.hot === 'work') ? 'work' : mgrs.some(m => m.hot === 'wait') ? 'wait' : '' };
+  }).filter(x => x.mgrs.length);
+  return { ceo, secs, work, wait };
+}
+function teamLayout(D) {
+  const NW = 210, NH = 56, JH = 32, SW = TM.jobs ? 270 : 250, GAP = 34, TOP = 250, L = [];
+  let x = 0;
+  for (const sd of D.secs) {
+    const o = TM.off[sd.s.id] || { x: 0, y: 0 };
+    const bx = x + o.x, by = TOP + o.y; let y = by + 40;
+    const ms = sd.mgrs.map(m => {
+      const n = { m, x: bx + 18, y, w: NW, h: NH, jobs: [] }; y += NH + 8;
+      if (TM.jobs) for (const j of m.jobs) { n.jobs.push({ c: j, x: bx + 44, y, w: SW - 60, h: JH }); y += JH + 8; }
+      if (m.done) { n.donePill = { x: bx + 44, y, w: SW - 60, h: 26 }; y += 34; }
+      y += 10; return n;
+    });
+    L.push({ sd, x: bx, y: by, w: SW, h: y - by + 4, ms });
+    x += SW + GAP;
+  }
+  const width = Math.max(x - GAP, 500), minX = Math.min(0, ...L.map(b => b.x)), maxX = Math.max(width, ...L.map(b => b.x + b.w));
+  const mid = (minX + maxX) / 2;
+  return { L, brady: { x: mid - 125, y: 0, w: 250, h: 64 }, ceo: { x: mid - 105, y: 110, w: 210, h: 60 }, NW, NH };
+}
+function renderTeam() {
+  mapTurn();
+  if (TM.pts?.size) { TM.late = true; return; } // fingers are on the map: redraw when they lift
+  const t = $('#team');
+  const D = teamData(), G = teamLayout(D);
+  const allJobs = D.secs.flatMap(s => s.mgrs.flatMap(m => m.jobs));
+  const nMgr = D.secs.reduce((a, s) => a + s.mgrs.length, 0), nWork = S.chats.filter(c => D.work(c) && !c.done).length, nWait = S.chats.filter(D.wait).length;
+  if (!t.querySelector('.tmv')) {
+    t.innerHTML = `<div class="tmhead"><div class="tmstats"></div><div class="tmsw"><button data-tv="list">List</button><button data-tv="map">Map</button></div><div class="tmkey"><span><i class="k1"></i>working</span><span><i class="k2"></i>waits on you</span><span><i class="k3"></i>idle</span></div></div>
+      <div class="tmv"><div class="tmw"><svg class="tml"></svg><div class="tmn"></div></div></div>
+      <div class="tmctl"><button data-z="fit">⤢ Fit</button><button data-z="-">−</button><button data-z="+">+</button><button data-z="jobs" class="tmjobs">≡ Jobs</button><button data-z="tidy">✦ Tidy up</button></div>
+      <div class="tmbar"></div><div class="tmlist"></div>`;
+    teamWire(t); t.querySelectorAll('[data-tv]').forEach(b => b.onclick = () => { TM.view = b.dataset.tv; store.set('hq.tview', TM.view); TM.sel = null; TM.fit = true; TM.full = false; renderTeam(); });
+  }
+  t.querySelector('.tmstats').innerHTML = `<span><b>${nMgr}</b> managers</span><span><b>${allJobs.length}</b> jobs</span><span class="${nWork ? 'w' : ''}"><b>${nWork}</b> working</span><span class="${nWait ? 'o' : ''}"><b>${nWait}</b> wait on you</span>`;
+  t.querySelector('.tmjobs').classList.toggle('on', TM.jobs);
+  t.classList.toggle('aslist', teamList()); t.querySelectorAll('[data-tv]').forEach(b => b.classList.toggle('on', (b.dataset.tv === 'list') === teamList()));
+  if (teamList()) return renderTeamList(t, D, nMgr);
+  // nodes
+  const st = c => D.work(c) ? 'work' : D.wait(c) ? 'wait' : '';
+  const icon = c => { const m = String(c.title || '').match(/^\s*(\p{Extended_Pictographic}️?)/u); return m ? `<span class="tme">${m[1]}</span>` : '<span class="compass"><i></i></span>'; };
+  const name = c => esc(clean(c.title).replace(/^\s*\p{Extended_Pictographic}️?\s*/u, '').toUpperCase());
+  const node = (c, b, cls, sub) => `<div role="button" class="tmnode ${cls} ${st(c)}${TM.sel === c.id ? ' sel' : ''}" data-id="${c.id}" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px">${cls === 'job' ? `<i class="dot ${D.work(c) ? 'work' : D.wait(c) ? 'need' : 'none'}"></i><span class="jt">${esc(clean(c.title))}</span><span class="tm2">${ago(c.updatedAt)}</span>` : `<div class="r1">${icon(c)}<b>${name(c)}</b>${D.wait(c) ? '<em class="wb">● 1</em>' : `<i class="sd ${st(c)}"></i>`}</div><div class="r2">${sub}</div>`}</div>`;
+  let html = `<div class="tmnode boss" style="left:${G.brady.x}px;top:${G.brady.y}px;width:${G.brady.w}px;height:${G.brady.h}px"><span class="bav">${esc((S.home?.owner || 'You')[0])}</span><div><b>${esc(S.home?.owner || 'You')}</b><small>👑 your CEO runs ${nMgr} managers</small></div></div>`;
+  if (D.ceo) html += node(D.ceo, G.ceo, 'ceo', '<span>runs the team · routes your asks</span>').replace(/<span class="(?:tme|compass)">.*?<\/span>/, '<span class="tme">👑</span>').replace(/<b>[^<]*<\/b>/, '<b>CEO</b>');
+  for (const b of G.L) {
+    html += `<div class="tmsec ${b.sd.hot}" data-sec="${esc(b.sd.s.id)}" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px"><div class="tmst">${esc(b.sd.s.name.toUpperCase())} <small>${b.sd.mgrs.length}</small></div></div>`;
+    for (const n of b.ms) {
+      const m = n.m, sub = `<span>${esc(m.c.role || `Manages the ${m.folder.name} group`)}</span>` + (m.jobs.length ? `<small>${m.jobs.length} job${m.jobs.length === 1 ? '' : 's'} under it</small>` : '');
+      html += node(m.c, n, 'mgr', sub);
+      for (const j of n.jobs) html += node(j.c, j, 'job');
+      if (n.donePill) html += `<div class="tmdone" style="left:${n.donePill.x}px;top:${n.donePill.y}px;width:${n.donePill.w}px;height:${n.donePill.h}px">${m.done} done</div>`;
+    }
+  }
+  t.querySelector('.tmn').innerHTML = html;
+  // stems
+  const P = [], cx = G.ceo.x + G.ceo.w / 2, cy = G.ceo.y + G.ceo.h;
+  P.push([`M${G.brady.x + G.brady.w / 2} ${G.brady.y + G.brady.h}V${G.ceo.y}`, 'dash']);
+  for (const b of G.L) {
+    const tx = b.x + 8, ty = b.y + 14, hot = b.sd.hot;
+    P.push([`M${cx} ${cy}C${cx} ${cy + 60} ${tx} ${ty - 70} ${tx} ${ty}`, hot]);
+    const last = b.ms.at(-1);
+    P.push([`M${tx} ${ty}V${last.y + last.h / 2 - 8}`, '']);
+    for (const n of b.ms) {
+      const my = n.y + n.h / 2;
+      P.push([`M${tx} ${my - 8}q0 8 8 8H${n.x}`, n.m.hot]);
+      if (n.m.hot) P.push([`M${tx} ${ty}V${my - 8}`, n.m.hot]);
+      const kids = [...n.jobs, ...(n.donePill ? [n.donePill] : [])];
+      if (kids.length) {
+        const jx = n.x + 14, lastK = kids.at(-1);
+        P.push([`M${jx} ${n.y + n.h}V${lastK.y + lastK.h / 2 - 6}`, '']);
+        for (const k of kids) { const kh = k.c ? (D.work(k.c) ? 'work' : D.wait(k.c) ? 'wait' : '') : ''; P.push([`M${jx} ${k.y + k.h / 2 - 6}q0 6 6 6H${k.x}`, kh]); if (kh) P.push([`M${jx} ${n.y + n.h}V${k.y + k.h / 2 - 6}`, kh]); }
+      }
+    }
+  }
+  const all = [G.brady, G.ceo, ...G.L], maxX = Math.max(...all.map(b => b.x + b.w)) + 40, maxY = Math.max(...all.map(b => b.y + b.h)) + 40, minX = Math.min(...all.map(b => b.x)) - 40;
+  const svg = t.querySelector('.tml');
+  svg.setAttribute('viewBox', `${minX} -20 ${maxX - minX} ${maxY + 20}`); svg.style.left = minX + 'px'; svg.style.top = '-20px'; svg.style.width = (maxX - minX) + 'px'; svg.style.height = (maxY + 20) + 'px';
+  svg.innerHTML = P.map(([d, c]) => `<path d="${d}" class="${c}"/>`).join('') + P.filter(p => p[1] === 'work').map(([d]) => `<path d="${d}" class="flow"/>`).join('');
+  TM.box = { x: minX, y: -20, w: maxX - minX, h: maxY + 20 };
+  if (TM.fit) teamFit(); else teamApply();
+  teamBar();
+}
+function renderTeamList(t, D, nMgr) {
+  const own = esc(S.home?.owner || 'You'), st = c => D.work(c) ? 'work' : D.wait(c) ? 'wait' : '';
+  const row = m => { const c = m.c, [e, n] = splitE(c.title), k = m.jobs.length, op = TM.open.has(c.id);
+    return `<div class="tl ${st(c) || m.hot}"><div class="tlr" data-id="${esc(c.id)}"><span class="tle">${e ? emoEl(e) : emoEl('🧭')}</span><b>${esc(n.toUpperCase())}</b><span class="tls">${esc(c.role || `Manages the ${m.folder.name} group`)}</span><i class="dot ${m.hot === 'work' ? 'work' : m.hot === 'wait' ? 'need' : 'none'}"></i>${k ? `<button class="tlj${op ? ' on' : ''}" data-jobs="${esc(c.id)}">${k} job${k > 1 ? 's' : ''}<svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg></button>` : ''}<u>›</u></div>
+      ${op ? m.jobs.map(j => `<div class="tlk ${st(j)}" data-chat="${esc(j.id)}"><i class="dot ${D.work(j) ? 'work' : D.wait(j) ? 'need' : 'none'}"></i><span>${esc(clean(j.title))}</span><em>${ago(j.updatedAt)}</em></div>`).join('') : ''}</div>`; };
+  const html = `<div class="tlme"><span class="bav">${own[0]}</span><div><b>${own}</b><small>👑 your CEO runs ${nMgr} managers</small></div></div>
+    ${D.ceo ? `<div class="tlceo" data-id="${esc(D.ceo.id)}"><span>👑</span><b>CEO</b><em>runs the team · routes your asks</em><i class="dot ${D.work(D.ceo) ? 'work' : D.wait(D.ceo) ? 'need' : 'none'}"></i><u>›</u></div>` : ''}
+    <div class="tlsecs">${D.secs.map(x => `<section class="tlsec ${x.hot}"><h4>${esc(x.s.name.toUpperCase())} <small>${x.mgrs.length}</small></h4>${x.mgrs.map(row).join('')}</section>`).join('')}</div>`;
+  const el = t.querySelector('.tmlist'); if (el._h === html) return; el._h = html; el.innerHTML = html;
+  el.querySelectorAll('[data-jobs]').forEach(b => b.onclick = e => { e.stopPropagation(); const id = b.dataset.jobs; TM.open.has(id) ? TM.open.delete(id) : TM.open.add(id); renderTeam(); });
+  el.querySelectorAll('[data-id]').forEach(b => b.onclick = () => chatDetails(b.dataset.id));
+  el.querySelectorAll('[data-chat]').forEach(b => b.onclick = () => openChat(b.dataset.chat));
+}
+function teamApply() { const w = $('#team .tmw'); if (w) w.style.transform = `translate(${TM.x}px,${TM.y}px) scale(${TM.k})`; }
+// on an upright phone the map opens big enough to read; Fit, or turning the phone sideways, shows all of it
+const teamWhole = r => Math.min((r.width - 40) / TM.box.w, (r.height - 30) / TM.box.h);
+function teamFit(full) {
+  const v = $('#team .tmv'); if (!v || !TM.box) return; const r = v.getBoundingClientRect(); if (!r.width) return;
+  if (full !== undefined) TM.full = full;
+  TM.k = Math.min(1.25, teamWhole(r));
+  if (isPhone() && !TM.full && r.height > r.width) TM.k = Math.max(TM.k, .62); else if (!isPhone()) TM.k = Math.max(TM.k, .25);
+  TM.x = (r.width - TM.box.w * TM.k) / 2 - TM.box.x * TM.k; TM.y = (TM.full || r.width > r.height ? Math.max(14, (r.height - TM.box.h * TM.k) / 2) : 14) - TM.box.y * TM.k; TM.fit = true; teamApply();
+}
+function teamZoom(f, px, py) {
+  const v = $('#team .tmv').getBoundingClientRect(); px ??= v.width / 2; py ??= v.height / 2;
+  const k = Math.min(2.5, Math.max(Math.min(.2, TM.box ? teamWhole(v) * .8 : .2), TM.k * f)); TM.x = px - (px - TM.x) * k / TM.k; TM.y = py - (py - TM.y) * k / TM.k; TM.k = k; TM.fit = false; teamApply();
+}
+// the iPhone app turns sideways only while the map (or Mac Control) is open
+let mapTurned = '';
+function mapTurn() {
+  const want = phoneApp && view === 'team' && !teamList() && !$('#app').classList.contains('menu'), mac = !!$('#macv') && !$('#macv').hidden, key = want + '/' + mac;
+  document.documentElement.classList.toggle('mapwide', want && !mac && innerWidth > innerHeight);
+  if (mac || key === mapTurned) { mapTurned = key; return; }
+  if (want || mapTurned.startsWith('true')) try { window.webkit.messageHandlers.hqp.postMessage({ cmd: 'turn', on: want }); } catch {}
+  mapTurned = key;
+}
+addEventListener('resize', () => { const was = document.documentElement.classList.contains('mapwide'); mapTurn(); if (was !== document.documentElement.classList.contains('mapwide')) { TM.full = false; TM.fit = true; setTimeout(() => view === 'team' && !teamList() && teamFit(), 120); } });
+const folderWord = id => { for (const x of S.sections) { const f = x.folders.find(f => f.project === id); if (f) return f.name; } return S.projects.find(x => x.id === id)?.name || 'folder'; };
+function teamBar() {
+  const bar = $('#team .tmbar'), c = S.chats.find(x => x.id === TM.sel);
+  if (!c) { bar.hidden = true; return; } bar.hidden = false;
+  const isCeo = c === ceoChat(), boss = c.reportsTo ? `${esc(c.reportsTo)} · ` : '';
+  const sub = isCeo ? 'Front door: routes your asks to the right manager' : c.kind === 'ceo' ? esc(c.role || `Manages the ${folderWord(c.project)} group: its chats and its jobs`) : `${boss}${c.done ? 'done' : c.status !== 'idle' && !c.waiting ? 'working now' : isWaiting(c) ? 'waits on you' : 'in progress'} · ${ago(c.updatedAt) === "now" ? "just now" : ago(c.updatedAt) + " ago"}`;
+  bar.innerHTML = `${isCeo ? '<span class="tme">👑</span>' : `<i class="dot ${c.status !== 'idle' && !c.waiting ? 'work' : isWaiting(c) ? 'need' : 'none'}"></i>`}<div><b>${isCeo ? 'CEO' : esc(clean(c.title))}</b><span>${sub}</span></div><button class="tmd">Details</button><button class="tmo">Open chat</button>`;
+  bar.querySelector('.tmd').onclick = () => chatDetails(c.id);
+  bar.querySelector('.tmo').onclick = () => openChat(c.id);
+}
+function teamWire(t) {
+  const v = t.querySelector('.tmv');
+  t.querySelector('.tmctl').onclick = e => { const z = e.target.closest('button')?.dataset.z; if (!z) return;
+    if (z === 'fit') teamFit(true); if (z === '+') teamZoom(1.2); if (z === '-') teamZoom(1 / 1.2);
+    if (z === 'jobs') { TM.jobs = !TM.jobs; store.set('hq.tjobs', TM.jobs ? '1' : ''); TM.fit = true; renderTeam(); }
+    if (z === 'tidy') { TM.off = {}; store.set('hq.toff', '{}'); TM.fit = true; renderTeam(); } };
+  v.addEventListener('wheel', e => { e.preventDefault(); const r = v.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) teamZoom(Math.exp(-e.deltaY / 200), e.clientX - r.left, e.clientY - r.top);
+    else { TM.x -= e.deltaX; TM.y -= e.deltaY; TM.fit = false; teamApply(); } }, { passive: false });
+  const pts = TM.pts = new Map(); let pinch = null; // two fingers zoom around the spot between them
+  const mid = () => { const [a, b] = [...pts.values()], r = v.getBoundingClientRect(); return { d: Math.max(1, Math.hypot(a.x - b.x, a.y - b.y)), x: (a.x + b.x) / 2 - r.left, y: (a.y + b.y) / 2 - r.top }; };
+  const lift = e => { if (!pts.delete(e.pointerId)) return false; const was = pinch; if (pts.size < 2) pinch = null;
+    if (was && pts.size === 1) { const p = [...pts.values()][0]; TM.drag = { sx: p.x, sy: p.y, x: TM.x, y: TM.y, moved: true }; }
+    if (!pts.size && TM.late) { TM.late = false; setTimeout(renderTeam, 0); }
+    return was || pts.size > 0; };
+  v.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'touch') { if (e.isPrimary) pts.clear(); pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pts.size > 1) { TM.drag = null; pinch = mid(); return; } pinch = null; }
+    const nodeB = e.target.closest('.tmnode[data-id]'), secB = !nodeB && e.pointerType !== 'touch' && e.target.closest('.tmsec');
+    TM.drag = { sx: e.clientX, sy: e.clientY, x: TM.x, y: TM.y, sec: secB ? secB.dataset.sec : null, o: secB ? { ...(TM.off[secB.dataset.sec] || { x: 0, y: 0 }) } : null, moved: false, node: nodeB?.dataset.id };
+  });
+  window.addEventListener('pointermove', e => { if (pts.has(e.pointerId)) { pts.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (pinch) { const m = mid(); TM.x += m.x - pinch.x; TM.y += m.y - pinch.y; teamZoom(m.d / pinch.d, m.x, m.y); pinch = m; return; } }
+    const d = TM.drag; if (!d) return; const dx = e.clientX - d.sx, dy = e.clientY - d.sy;
+    if (!d.moved && Math.hypot(dx, dy) < 6) return; d.moved = true; v.classList.add('grab');
+    if (d.sec) { TM.off[d.sec] = { x: d.o.x + dx / TM.k, y: d.o.y + dy / TM.k }; TM.fit = false; renderTeam(); }
+    else { TM.x = d.x + dx; TM.y = d.y + dy; TM.fit = false; teamApply(); } });
+  window.addEventListener('pointercancel', e => { lift(e); TM.drag = null; v.classList.remove('grab'); });
+  window.addEventListener('pointerup', e => { if (lift(e)) return; const d = TM.drag; TM.drag = null; v.classList.remove('grab'); if (!d) return;
+    if (d.sec && d.moved) store.set('hq.toff', JSON.stringify(TM.off));
+    if (!d.moved) { TM.sel = d.node || null; renderTeam(); } });
+  v.addEventListener('dblclick', e => { const n = e.target.closest('.tmnode[data-id]'); if (n) openChat(n.dataset.id); });
+  new ResizeObserver(() => TM.fit && teamFit()).observe(v);
 }
 
+// ---------- network: this Mac, your phone, and what's next ----------
+let NET = null, netTimer = 0;
+async function loadNetwork() { NET = await fetch('/api/network').then(r => r.json()).catch(() => null); renderNetwork(); clearTimeout(netTimer); if (view === 'network') netTimer = setTimeout(loadNetwork, 20000); }
+function renderNetwork() {
+  const el = $('#network'); if (!NET) { el.innerHTML = '<p class="sub2">Loading…</p>'; return; }
+  const ph = NET.phone, on = ph.seen && NET.now - ph.seen < 5 * 6e4, paired = !!ph.seen;
+  const phWord = on ? 'Online now' : paired ? 'Last seen ' + (ago(ph.seen) === 'now' ? 'just now' : ago(ph.seen) + ' ago') : ph.tailscale === 'on' ? 'Not paired yet' : 'Turn on Tailscale to pair';
+  const n = 1 + (paired ? 1 : 0);
+  el.innerHTML = `<div class="nwhead"><h2>NETWORK<small>Your computers and the phone that reaches them</small></h2></div>
+    <div class="nwmap"><div class="nwlbl">DEVICES <small>${n}</small></div>
+      <div class="nwrow">
+        <div class="nwdev mac"><div class="nwmac"><i></i></div><b>${esc((NET.mac.name || 'This Mac').toUpperCase())}</b><span><i class="dot work"></i>This Mac · runs your chats${NET.mac.running ? ' · ' + NET.mac.running + ' working' : ''}</span></div>
+        <div class="nwlink${on ? ' on' : paired ? '' : ' off'}"></div>
+        <div class="nwdev phone"><div class="nwphone${on ? ' on' : ''}"><i></i></div><b>IPHONE</b><span><i class="dot ${on ? 'work' : 'none'}"></i>${phWord}</span>${paired ? '' : '<a href="#/settings/phone" class="pill">Pair your phone</a>'}</div>
+        <div class="nwlink off"></div>
+        <div class="nwdev more"><div class="nwplus">+</div><b>ANOTHER COMPUTER</b><span>Coming later: send it big jobs</span></div>
+      </div></div>
+    <div class="nwph"><div class="nwcard"><button class="nwr" data-n="#/settings/mac"><span class="nwi mac"><i></i></span><div><b>${esc(NET.mac.name || 'This Mac')}</b><small><i class="dot work"></i>This Mac · runs your chats${NET.mac.running ? ' · ' + NET.mac.running + ' working' : ''}</small></div><u>›</u></button>
+      <button class="nwr" data-n="#/settings/phone"><span class="nwi ph"><i></i></span><div><b>iPhone</b><small><i class="dot ${on ? 'work' : 'none'}"></i>${phWord}</small></div><u>›</u></button>
+      <button class="nwgo" data-n="mac"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg>Control this Mac</button></div>
+      <div class="nwcard"><h4>TODAY</h4><button class="nwr sm" data-n="#/team"><span class="nwo">${S.chats.filter(c => c.status && c.status !== 'idle' && !c.waiting).length}</span><div><b>Chats working now</b><small>${S.chats.filter(c => !c.archived && new Date(c.updatedAt).toDateString() === new Date().toDateString()).length} active today</small></div><u>›</u></button></div></div>`;
+  el.querySelectorAll('[data-n]').forEach(b => b.onclick = () => b.dataset.n === 'mac' ? openMac() : go(b.dataset.n));
+}
 // ---------- pages ----------
+let pgIn = '', pgWeek = null; // phone: '' is the front page, else the folder you opened
+let psec = store.get('hq.psec') || 'all'; // the section filter: 'all' or a section id
+// the section a page was made in: its chat's folder's section, else the folder itself (CEO, Personal), else HQ
+function pageSec(p) {
+  const s = secOfProject(p.project);
+  if (s) return { id: s.id, name: s.name, icon: ICONS[s.icon] || ICONS.folder, k: secColor(s) };
+  if (!p.project) return { id: 'hq', name: 'HQ', icon: ICONS.home, k: '#9aa3ad' };
+  const pr = S.projects.find(x => x.id === p.project);
+  return { id: 'p:' + p.project, name: clean(pr?.name || p.project), icon: p.project === 'ceo' ? ICONS.flag : ICONS.folder, k: '#9aa3ad' };
+}
+// every section that has a page, in the switcher's order, then the rest
+function pageSecs(list) {
+  const m = new Map(); for (const p of list) { const s = pageSec(p); if (!m.has(s.id)) m.set(s.id, s); }
+  const order = S.sections.map(s => s.id);
+  return [...m.values()].sort((a, b) => (order.includes(a.id) ? order.indexOf(a.id) : 99) - (order.includes(b.id) ? order.indexOf(b.id) : 99) || a.name.localeCompare(b.name));
+}
+const inSec = p => psec === 'all' || pageSec(p).id === psec;
+const setSec = id => { psec = id; store.set('hq.psec', id); renderPages(); };
 function renderPages() {
+  if (isPhone()) return renderPagesPhone();
   const q = psearch.toLowerCase();
-  const match = S.pages.filter(p => !q || `${p.title} ${p.from}`.toLowerCase().includes(q));
-  const all = match.filter(p => !p.hidden), hid = match.filter(p => p.hidden);
-  const fresh = all.filter(p => !pseen[p.id] && Date.now() - p.at < 7 * 864e5);
+  const match = S.pages.filter(p => !q || `${p.title} ${p.from} ${pageSec(p).name}`.toLowerCase().includes(q));
+  const secs = pageSecs(S.pages.filter(p => !p.hidden));
+  if (psec !== 'all' && !secs.some(s => s.id === psec)) psec = 'all';
+  const isNew = p => !pseen[p.id] && Date.now() - p.at < 7 * 864e5;
+  const byKind = (l, k) => k === 'new' ? l.filter(isNew) : k === 'all' || k === 'hidden' ? l : l.filter(p => p.kind === k);
+  const vis = match.filter(p => !p.hidden), hidAll = match.filter(p => p.hidden);
+  const all = vis.filter(inSec), hid = hidAll.filter(inSec);
+  const fresh = all.filter(isNew);
   const count = id => all.filter(p => p.kind === id).length;
+  const secCount = id => byKind(pkind === 'hidden' ? hidAll : vis, pkind).filter(p => id === 'all' || pageSec(p).id === id).length;
   $('#kinds').innerHTML =
     `<button class="kd ${pkind === 'new' ? 'on' : ''}" data-k="new" style="--k:#3cc5f7"><span class="ki"><svg viewBox="0 0 24 24"><path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5L18 18M6 18l2.5-2.5M15.5 8.5L18 6"/></svg></span>New<span class="c ${fresh.length ? 'new' : ''}">${fresh.length}</span></button>` +
     `<button class="kd ${pkind === 'all' ? 'on' : ''}" data-k="all" style="--k:#9aa3ad"><span class="ki">${ICONS.doc}</span>All pages<span class="c">${all.length}</span></button>` +
     `<div class="ksep"></div><div class="klabel">KINDS</div>` +
     KINDS.map(k => `<button class="kd ${pkind === k.id ? 'on' : ''}" data-k="${k.id}" style="--k:${k.k}"><span class="ki">${k.icon}</span>${k.name}<span class="c">${count(k.id)}</span></button>`).join('') +
+    `<div class="ksep"></div><div class="klabel">MADE IN</div>` +
+    `<button class="kd ${psec === 'all' ? 'on' : ''}" data-s="all" style="--k:#9aa3ad"><span class="ki">${ICONS.grid}</span>Every section<span class="c">${secCount('all')}</span></button>` +
+    secs.map(x => `<button class="kd ${psec === x.id ? 'on' : ''}" data-s="${esc(x.id)}" style="--k:${x.k}"><span class="ki">${x.icon}</span>${esc(x.name)}<span class="c">${secCount(x.id)}</span></button>`).join('') +
     `<div class="ksep"></div><button class="kd ${pkind === 'hidden' ? 'on' : ''}" data-k="hidden" style="--k:#7d8590"><span class="ki"><svg viewBox="0 0 24 24"><path d="M3 3l18 18M10.6 6.1A9.8 9.8 0 0 1 12 6c5 0 9 6 9 6a17 17 0 0 1-3.1 3.6M6.6 6.7C4.3 8.3 3 12 3 12s4 6 9 6c1.6 0 3-.4 4.3-1.1"/></svg></span>Hidden<span class="c">${hid.length}</span></button>`;
-  $$('#kinds .kd').forEach(b => b.onclick = () => { pkind = b.dataset.k; renderPages(); });
+  $$('#kinds .kd').forEach(b => b.onclick = () => { if (b.dataset.s) return setSec(b.dataset.s); pkind = b.dataset.k; renderPages(); });
   const isHid = pkind === 'hidden';
   const list = isHid ? hid : pkind === 'new' ? fresh : pkind === 'all' ? all : all.filter(p => p.kind === pkind);
   const kname = isHid ? 'Hidden' : pkind === 'new' ? 'New' : pkind === 'all' ? 'All pages' : KINDS.find(k => k.id === pkind)?.name || 'Pages';
   const pg = $('#pages');
-  pg.innerHTML = `<h2>${esc(kname.toUpperCase())}<small>${list.length} · ${isHid ? 'still saved, Bring back shows one again' : 'drag to reorder'}</small></h2><div class="pgrid${isHid ? ' hidgrid' : ''}"></div>`;
+  const sname = psec === 'all' ? '' : ' · ' + (secs.find(x => x.id === psec)?.name || '');
+  pg.innerHTML = `<h2>${esc((kname + sname).toUpperCase())}<small>${list.length} · ${isHid ? 'still saved, Bring back shows one again' : 'drag to reorder'}</small></h2><div class="pgrid${isHid ? ' hidgrid' : ''}"></div>`;
   const grid = pg.querySelector('.pgrid');
-  if (!list.length) grid.innerHTML = `<p style="color:var(--sub)">${isHid ? 'No hidden pages.' : pkind === 'new' ? 'Nothing new this week.' : 'No pages here yet.'}</p>`;
+  if (!list.length) grid.innerHTML = `<p style="color:var(--sub)">${isHid ? 'No hidden pages.' : pkind === 'new' ? 'Nothing new this week.' : psec !== 'all' ? 'No pages from this section here yet.' : 'No pages here yet.'}</p>`;
   for (const p of list) {
     const k = KINDS.find(x => x.id === p.kind) || KINDS.at(-1);
     const b = document.createElement('button'); b.className = 'pcard'; b.style.setProperty('--k', k.k);
     const th = p.thumb ? `<img src="${esc(p.thumb)}" alt="" loading="lazy">` : !p.link ? `<iframe class="mini" src="${esc(onMac ? p.url : p.phoneUrl)}" loading="lazy" tabindex="-1" sandbox="allow-scripts"></iframe>` : `<span class="thi">${k.icon}<small>Preview coming</small></span>`;
-    b.innerHTML = `<div class="th">${th}</div><div class="bd"><div class="pt">${esc(p.title)}${!pseen[p.id] && !isHid ? '<span class="nw">New</span>' : ''}</div><div class="pm">${esc(p.from || (p.link ? 'claude.ai page' : 'HQ'))} · ${dayWord(p.at)}</div></div>` +
+    b.innerHTML = `<div class="th">${th}</div><div class="bd"><div class="pt">${esc(p.title)}${!pseen[p.id] && !isHid ? '<span class="nw">New</span>' : ''}</div><div class="pm"><b class="psec" style="--s:${pageSec(p).k}">${esc(pageSec(p).name)}</b> · ${esc(p.from || (p.link ? 'claude.ai page' : 'HQ'))} · ${dayWord(p.at)}</div></div>` +
       (isHid ? `<span class="unhide">Bring back</span>` : `<span class="hide" data-tip="Remove from this page">×</span>`);
     b.dataset.id = p.id;
     b.onclick = e => {
@@ -285,6 +682,34 @@ function renderPages() {
     grid.appendChild(b);
   }
   askThumbs(list);
+}
+function renderPagesPhone() {
+  const secs = pageSecs(S.pages.filter(p => !p.hidden)); if (psec !== 'all' && !secs.some(s => s.id === psec)) psec = 'all';
+  const pg = $('#pages'), q = psearch.toLowerCase(), vis = S.pages.filter(p => !p.hidden && inSec(p)), hid = S.pages.filter(p => p.hidden && inSec(p));
+  const fresh = vis.filter(p => !pseen[p.id] && Date.now() - p.at < 7 * 864e5), of = k => k === 'new' ? fresh : k === 'all' ? vis : k === 'hidden' ? hid : vis.filter(p => p.kind === k);
+  const card = p => { const k = KINDS.find(x => x.id === p.kind) || KINDS.at(-1);
+    const th = p.thumb ? `<img src="${esc(p.thumb)}" alt="" loading="lazy">` : `<span class="pgw">${esc(p.title)}</span>`;
+    return `<button class="pgc" data-id="${esc(p.id)}" style="--k:${k.k}"><div class="pgth">${th}${!pseen[p.id] && !p.hidden ? '<span class="pgn">✦ NEW</span>' : ''}<span class="pgk">${k.icon}${esc(k.name)}</span></div><b>${esc(p.title)}</b><small><span><b class="psec" style="--s:${pageSec(p).k}">${esc(pageSec(p).name)}</b> · ${esc(p.from || (p.link ? 'claude.ai' : 'HQ'))}</span> · ${dayWord(p.at)}</small></button>`; };
+  const all = S.pages.filter(p => !p.hidden), chips = `<div class="pgsec"><button class="pgsc${psec === 'all' ? ' on' : ''}" data-s="all">All<i>${all.length}</i></button>${secs.map(x => `<button class="pgsc${psec === x.id ? ' on' : ''}" data-s="${esc(x.id)}" style="--k:${x.k}">${x.icon}${esc(x.name)}<i>${all.filter(p => pageSec(p).id === x.id).length}</i></button>`).join('')}</div>`;
+  const tile = (id, name, icon, k, sub) => `<button class="pgt" data-k="${id}" style="--k:${k}"><span>${icon}</span><div><b>${name}</b><small>${sub}</small></div></button>`;
+  const wk = vis.filter(p => p.id.startsWith('week:')).sort((a, b) => b.at - a.at)[0], hrs = pgWeek?.hours;
+  if (wk && !pgWeek) { pgWeek = {}; fetch('/api/week?w=' + encodeURIComponent(wk.id.slice(5))).then(r => r.json()).then(d => { pgWeek = { hours: d.days?.reduce((n, x) => n + x.hours, 0) || 0, prev: d.prev?.hours || 0 }; if (view === 'pages') renderPages(); }).catch(() => {}); }
+  const spark = '<svg viewBox="0 0 24 24"><path d="M12 4l1.8 6.2L20 12l-6.2 1.8L12 20l-1.8-6.2L4 12l6.2-1.8z"/></svg>';
+  const kname = k => k === 'new' ? 'New' : k === 'all' ? 'All pages' : k === 'hidden' ? 'Hidden' : KINDS.find(x => x.id === k)?.name || 'Pages';
+  const grid = l => `<div class="pgg">${l.map(card).join('')}</div>` + (l.length ? '' : '<p class="sub2">Nothing here yet.</p>');
+  let body;
+  if (q) { const l = vis.filter(p => `${p.title} ${p.from} ${pageSec(p).name}`.toLowerCase().includes(q)); body = `<h3 class="pgh">FOUND <small>${l.length}</small></h3>` + grid(l); }
+  else if (pgIn) { const l = of(pgIn); body = `<button class="pgb">‹ Folders</button><h3 class="pgh">${kname(pgIn).toUpperCase()} <small>${l.length}</small></h3>` + grid(l); }
+  else body = (wk ? `<div class="pgl">WEEKLY REPORT</div><button class="pgwk" data-id="${esc(wk.id)}"><span class="pgwi">${KINDS[0].icon}</span><div><small>${esc(wk.title.replace('Your week, ', ''))}${wk.saved ? ` · <i class="wks">$${wk.saved} saved</i>` : ''}</small><b>${hrs ? Math.round(hrs) + ' HOURS OF WORK' : 'YOUR WEEK IS IN'}</b></div><u>Open →</u>${hrs && pgWeek.prev ? `<p><span>${hrs >= pgWeek.prev ? 'Up' : 'Down'} from ${Math.round(pgWeek.prev)} the week before</span><em><i style="width:${Math.min(100, pgWeek.prev / Math.max(hrs, pgWeek.prev) * 100)}%"></i><i class="g" style="width:${Math.min(100, hrs / Math.max(hrs, pgWeek.prev) * 100)}%"></i></em></p>` : ''}</button>` : '')
+    + `<div class="pgts">${tile('new', 'New', spark, '#3cc5f7', fresh.length + ' not opened')}${tile('all', 'All pages', ICONS.doc, '#9aa3ad', vis.length)}${KINDS.map(k => tile(k.id, k.name, k.icon, k.k, of(k.id).length)).join('')}${hid.length ? tile('hidden', 'Hidden', ICONS.doc, '#7d8590', hid.length) : ''}</div><h3 class="pgh">NEWEST</h3><div class="pgn2">${[...vis].sort((a, b) => b.at - a.at).slice(0, 8).map(card).join('') || '<p class="sub2">No pages yet.</p>'}</div>`;
+  let box = pg.querySelector('.pgph'); if (!box) { pg.innerHTML = `<div class="pgph"><label class="pgs"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input type="search" placeholder="Search pages"></label><div class="pgbody"></div></div>`; box = pg.querySelector('.pgph'); box.querySelector('input').oninput = e => { psearch = e.target.value.trim(); renderPages(); }; }
+  const inp = box.querySelector('input'); if (inp.value.trim() !== psearch) inp.value = psearch;
+  body = chips + body;
+  const bd = box.querySelector('.pgbody'); if (bd._h === body) return; bd._h = body; bd.innerHTML = body;
+  bd.querySelectorAll('.pgsc').forEach(b => b.onclick = () => setSec(b.dataset.s));
+  bd.querySelectorAll('.pgt').forEach(b => b.onclick = () => { pgIn = b.dataset.k; renderPages(); $('#scroll').scrollTop = 0; });
+  const bk = bd.querySelector('.pgb'); if (bk) bk.onclick = () => { pgIn = ''; renderPages(); };
+  bd.querySelectorAll('[data-id]').forEach(b => b.onclick = () => { const p = S.pages.find(x => x.id === b.dataset.id); if (!p) return; if (p.hidden) return post('/api/hidepage', { id: p.id, hide: false }).then(() => { toast('Back on your Pages'); loadPages(); }); openPage(p); });
 }
 // × asks first, then only hides the page from this screen (the file stays; Hidden brings it back)
 function confirmHide(p) {
@@ -362,37 +787,112 @@ function renderClientView(v, p) {
   v.querySelector('[data-a=reload]').onclick = () => { const f = v.querySelector('iframe'); f.src = clientSrc(); };
   v.querySelector('[data-a=live]').onclick = async () => { if (onMac) await post('/api/openurl', { url: p.live }); else window.open(p.live, '_blank', 'noopener'); };
 }
+// pages a chat made or linked: a preview card in the chat opens the page beside it
+const PGREF = [/HQ-Pages\/([a-z]+)\/([^\/?#"'\s)<>]+?\.html)/g, /(?:127\.0\.0\.1|localhost):4801\/([a-z]+)\/([^\/?#"'\s)<>]+)/g, /\/hqpage\/([a-z]+)\/([^\/?#"'\s)<>]+)/g];
+function pagesIn(t) {
+  const out = new Map(); t = String(t || '');
+  for (const re of PGREF) for (const m of t.matchAll(re)) { let f = m[2]; try { f = decodeURIComponent(f); } catch {} const p = (S.pages || []).find(x => x.id === `f:${m[1]}/${f}` && !x.hidden); if (p) out.set(p.id, p); }
+  return [...out.values()];
+}
+
+// pictures and videos a reply names (a path on this Mac): drawn in the chat. Videos play with sound, can go full screen or be saved
+const MEDIA_EXT = /\.(png|jpe?g|gif|webp|heic|mp4|m4v|mov|webm)$/i, isVid = f => /\.(mp4|m4v|mov|webm)$/i.test(f);
+const mediaUrl = f => '/api/media?path=' + encodeURIComponent(f);
+function mediaIn(t) {
+  const out = new Set(); t = String(t || '');
+  for (const m of t.matchAll(/`([^`\n]+)`|\]\(([^)\n]+)\)|((?:~|\/Users\/[^\s/]+)\/[^\s"'`<>()|*]+)/g)) { let f = (m[1] || m[2] || m[3] || '').trim().replace(/[.,;:]+$/, ''); try { f = decodeURI(f); } catch {} if (/^(~|\/Users\/)/.test(f) && MEDIA_EXT.test(f)) out.add(f); }
+  return [...out];
+}
+const fsize = n => n > 1e9 ? (n / 1e9).toFixed(1) + ' GB' : n > 1e6 ? (n / 1e6).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1e3)) + ' KB';
+function mediaCards(list) {
+  const w = document.createElement('div'); w.className = 'mdcards';
+  for (const f of list.slice(0, 6)) {
+    const name = base(f), d = document.createElement('div');
+    if (isVid(f)) {
+      d.className = 'vidcard';
+      d.innerHTML = `<video preload="metadata" playsinline src="${esc(mediaUrl(f))}#t=0.1"></video><button class="vplay" aria-label="Play"><svg viewBox="0 0 24 24"><path d="M8 5.5v13l10.5-6.5z"/></svg></button>
+        <div class="vbar"><div class="vt"><span class="vk">Sent you</span><b>${esc(name)}</b><em></em></div><button class="vbig" title="Full screen"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg></button><a class="vdl" title="Save a copy" href="${esc(mediaUrl(f))}" download="${esc(name)}"><svg viewBox="0 0 24 24"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg></a></div>`;
+      const v = d.querySelector('video'), pl = d.querySelector('.vplay');
+      pl.onclick = () => { v.controls = true; v.play().catch(() => {}); pl.hidden = true; };
+      v.onplay = () => { pl.hidden = true; v.controls = true; };
+      d.querySelector('.vbig').onclick = () => { v.controls = true; (v.requestFullscreen || v.webkitEnterFullscreen || v.webkitRequestFullscreen)?.call(v); v.play().catch(() => {}); };
+      v.onerror = () => { d.classList.add('gone'); d.querySelector('.vt em').textContent = 'Not on this Mac anymore'; };
+    } else {
+      d.className = 'piccard';
+      d.innerHTML = `<img src="${esc(mediaUrl(f))}" alt="${esc(name)}" loading="lazy"><span>${esc(name)}</span>`;
+      d.querySelector('img').onerror = () => d.remove();
+      d.onclick = () => window.PicView.open(mediaUrl(f), name);
+    }
+    fetch(mediaUrl(f) + '&info=1').then(r => r.json()).then(x => { const e = d.querySelector('.vt em'); if (e && x.size) e.textContent = fsize(x.size); }).catch(() => {});
+    w.appendChild(d);
+  }
+  return w;
+}
+function pageCards(list) {
+  const w = document.createElement('div'); w.className = 'pgcards';
+  for (const p of list.slice(0, 3)) {
+    const k = KINDS.find(x => x.id === p.kind) || KINDS.at(-1), b = document.createElement('button'); b.className = 'pgcard'; b.dataset.pid = p.id;
+    b.innerHTML = `<div class="pgth">${p.thumb ? `<img src="${esc(p.thumb)}" alt="" loading="lazy">` : `<span>${k.icon}</span>`}<em>${esc(k.name.toUpperCase())}</em></div><div class="pgtt"><b>${esc(p.title)}</b><span>${isPhone() ? 'Tap to open' : 'Opens beside this chat'} ›</span></div>`;
+    b.onclick = () => { const q = (S.pages || []).find(x => x.id === p.id) || p; openPage(q); renderTopBits(); };
+    w.appendChild(b);
+  }
+  return w;
+}
+// a link to a page in a reply opens it beside the chat too
+document.addEventListener('click', e => {
+  const a = e.target.closest?.('#log a[href]'); if (!a) return;
+  const p = pagesIn(a.getAttribute('href'))[0]; if (!p) return;
+  e.preventDefault(); e.stopPropagation(); openPage(p); renderTopBits();
+}, true);
 function openPage(p) {
   pseen[p.id] = Date.now(); store.set('hq.pseen', JSON.stringify(pseen));
   pageOpen = p; pvMenu = false; renderPageView();
 }
 function placeNative() {
-  if (!nativeOn() || pvMenu) { if (native) window.webkit.messageHandlers.hq.postMessage({ cmd: 'pageHide' }); return; }
+  if (!nativeOn() || pvMenu || !$('#needs').hidden || $('#srch, #modal, #pick')) { if (native) window.webkit.messageHandlers.hq.postMessage({ cmd: 'pageHide' }); return; }
   const f = $('#pageview .pvframe'); if (!f) return;
   const r = f.getBoundingClientRect();
-  window.webkit.messageHandlers.hq.postMessage({ cmd: 'pageShow', url: pageOpen.url, x: r.left, y: r.top, w: r.width, h: r.height });
+  window.webkit.messageHandlers.hq.postMessage({ cmd: 'pageShow', url: pageOpen.link || !pageOpen.id.startsWith('f:') ? pageOpen.url : pageOpen.url + (pageOpen.url.includes('?') ? '&' : '?') + 'v=' + Math.round(pageOpen.at || 0), x: r.left, y: r.top, w: r.width, h: r.height });
 }
-addEventListener('resize', () => { if (pageOpen) placeNative(); });
+const DEVI = { mac: '<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/></svg>', tablet: '<svg viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M11 18h2"/></svg>', phone: '<svg viewBox="0 0 24 24"><rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/></svg>' };
+// the phone and tablet frames shrink to fit the space, keeping the real screen size inside
+function fitDevice() {
+  const d = $('#pageview .device'); if (!d) return; const b = d.parentElement.getBoundingClientRect();
+  const k = Math.min(1, (b.width - 36) / (d.offsetWidth || 1), (b.height - 28) / (d.offsetHeight || 1)); d.style.transform = `scale(${k})`;
+}
+addEventListener('resize', () => { if (pageOpen) { fitDevice(); placeNative(); } });
 function renderPageView() {
   const v = $('#pageview'), p = pageOpen;
-  v.hidden = !p; $('#main').classList.toggle('pv', !!p);
+  const beside = !!p && view === 'chats' && !isPhone();
+  v.hidden = !p; $('#main').classList.toggle('pv', !!p && !beside); $('#main').classList.toggle('pvside', beside);
   if (!p) { document.body.classList.remove('prodv'); if (native) window.webkit.messageHandlers.hq.postMessage({ cmd: 'pageHide' }); return; }
   const k = KINDS.find(x => x.id === p.kind) || KINDS.at(-1);
-  const same = p.id === 'product' ? [] : S.pages.filter(x => x.kind === p.kind), i = same.findIndex(x => x.id === p.id);
-  document.body.classList.toggle('prodv', p.id === 'product');
+  const mine = view === 'chats' ? chatPages() : [], byChat = mine.length > 1 && mine.some(x => x.id === p.id);
+  const same = p.id === 'product' || p.id.startsWith('tab:') ? [] : byChat ? mine : S.pages.filter(x => x.kind === p.kind), i = same.findIndex(x => x.id === p.id);
+  const fresh = p.at && Date.now() - p.at < 15 * 60e3;
+  document.body.classList.toggle('prodv', p.id === 'product' || p.id.startsWith('tab:'));
   if (p.id === 'product') { if (native) window.webkit.messageHandlers.hq.postMessage({ cmd: 'pageHide' }); return renderClientView(v, p); }
   const [, , dw, dh] = DEVS[pvDev];
-  const src = onMac ? p.url : p.phoneUrl;
+  const src0 = onMac ? p.url : p.phoneUrl, src = p.link || !src0 ? src0 : src0 + (src0.includes('?') ? '&' : '?') + 'v=' + Math.round(p.at || 0);
   const inner = p.link && !native ? `<div class="pvoff">${p.thumb ? `<img src="${esc(p.thumb)}" alt="">` : ''}<p>claude.ai pages open in the Mac app or your browser.</p><button class="sbtn p" data-a="browser">Open in the browser</button></div>`
     : p.link ? '' : `<iframe src="${esc(src)}" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox allow-forms allow-modals" allow="clipboard-write"></iframe>`;
-  v.innerHTML = `<div class="pvhead" style="--k:${k.k}"><span class="ki">${k.icon}</span><div class="pvtt"><div class="pvt">${esc(p.title.toUpperCase())}</div><div class="pvm"><b>${k.name}</b> · ${dayWord(p.at)}${p.from ? ' · ' + esc(p.from) : ''}${same.length > 1 ? ` · <button class="pvn" data-d="-1">‹</button> ${i + 1} of ${same.length} <button class="pvn" data-d="1">›</button>` : ''}</div></div>
-    <button class="pvdev" title="View and actions">${pvDev === 'phone' ? '📱' : pvDev === 'tablet' ? '▯' : '🖥'} ⌄</button><button class="pvx" title="Close">✕</button>
-    ${pvMenu ? `<div class="pvmenu"><div class="pml">VIEW</div>${Object.entries(DEVS).map(([id, [n, d]]) => `<button data-dev="${id}"><b>${n}</b><span>${d}</span>${pvDev === id ? '<i>✓</i>' : ''}</button>`).join('')}<div class="pmsep"></div>
+  v.innerHTML = `<div class="pvhead" style="--k:${k.k}"><span class="ki">${k.icon}</span><div class="pvtt"><div class="pvt">${esc(p.title.toUpperCase())}</div><div class="pvm"><b>${k.name}</b> · ${dayWord(p.at)}${p.from ? ' · ' + esc(p.from) : ''}${fresh ? ' <span class="pvnew">New</span>' : ''}${same.length > 1 ? (byChat ? ` · <button class="pvlist">${i + 1} of ${same.length} <svg viewBox="0 0 24 24" class="chv"><path d="M7 10l5 5 5-5"/></svg></button>` : ` · <button class="pvn" data-d="-1">‹</button> ${i + 1} of ${same.length} <button class="pvn" data-d="1">›</button>`) : ''}</div></div>
+    <button class="pvdev" title="View and actions">${DEVI[pvDev]}<svg viewBox="0 0 24 24" class="chv"><path d="M7 10l5 5 5-5"/></svg></button><button class="pvx" title="Close">✕</button>
+    ${pvMenu ? `<div class="pvmenu"><div class="pml">VIEW</div>${Object.entries(DEVS).map(([id, [n, d]]) => `<button data-dev="${id}">${DEVI[id]}<b>${n}</b><span>${d}</span>${pvDev === id ? '<i>✓</i>' : ''}</button>`).join('')}<div class="pmsep"></div>
       <button data-a="browser">↗ Open in the browser</button>${p.chatId ? '<button data-a="chat">💬 Open its chat</button>' : ''}<button data-a="rename">✎ Rename</button></div>` : ''}</div>
-    <div class="pvbody"><div class="pvframe" style="${dw ? `width:${dw}px;max-height:${dh}px` : ''}">${inner}</div></div>`;
+    <div class="pvbody">${dw ? `<div class="device ${pvDev}" style="--dw:${dw}px;--dh:${dh}px"><div class="dstat"><b>${clock(Date.now())}</b>${pvDev === 'phone' ? '<u></u>' : ''}<span><svg viewBox="0 0 24 12"><path d="M2 11V8M7 11V6M12 11V4M17 11V2"/></svg><svg viewBox="0 0 26 12"><rect x="1" y="1" width="20" height="10" rx="3"/><path d="M4 6h13" stroke-width="5"/></svg></span></div><div class="pvframe">${inner}</div></div>` : `<div class="pvframe">${inner}</div>`}</div>`;
+  fitDevice();
   v.querySelector('.pvx').onclick = () => { pageOpen = null; renderPageView(); renderPages(); renderRail(); };
   v.querySelector('.pvdev').onclick = e => { e.stopPropagation(); pvMenu = !pvMenu; renderPageView(); };
   v.querySelectorAll('.pvn').forEach(b => b.onclick = () => openPage(same[(i + +b.dataset.d + same.length) % same.length]));
+  v.querySelector('.pvlist')?.addEventListener('click', e => {
+    e.stopPropagation(); if ($('#pick')) return closePick();
+    const r = e.currentTarget.getBoundingClientRect(), m = document.createElement('div'); m.id = 'pick'; m.className = 'down pgl';
+    m.innerHTML = `<div class="pkh">THIS CHAT'S PAGES</div>` + same.map((x, n) => `<button class="pki" data-n="${n}"><span>${esc(x.title)}</span><em>${dayWord(x.at)}</em>${x.id === p.id ? '<i>✓</i>' : ''}</button>`).join('');
+    document.body.appendChild(m); m.style.width = '320px'; m.style.left = Math.max(8, Math.min(r.left, innerWidth - 328)) + 'px'; m.style.top = (r.bottom + 8) + 'px';
+    requestAnimationFrame(() => m.classList.add('show'));
+    m.onclick = ev => { const n = ev.target.closest('.pki')?.dataset.n; if (n == null) return; closePick(); openPage(same[+n]); renderTopBits(); };
+  });
   v.querySelectorAll('[data-dev]').forEach(b => b.onclick = () => { pvDev = b.dataset.dev; store.set('hq.pvdev', pvDev); pvMenu = false; renderPageView(); });
   v.querySelectorAll('[data-a]').forEach(b => b.onclick = async () => {
     pvMenu = false; const a = b.dataset.a;
@@ -404,7 +904,7 @@ function renderPageView() {
   requestAnimationFrame(placeNative);
 }
 document.addEventListener('click', e => { if (pvMenu && !e.target.closest('.pvmenu') && !e.target.closest('.pvdev')) { pvMenu = false; renderPageView(); } });
-async function loadPages() { S.pages = await fetch('/api/pages').then(r => r.json()).catch(() => []); askThumbs(S.pages.filter(p => !p.hidden)); if (view === 'pages') renderPages(); }
+async function loadPages() { S.pages = await fetch('/api/pages').then(r => r.json()).catch(() => []); askThumbs(S.pages.filter(p => !p.hidden)); renderHome(); renderWeekCard(); if (view === 'pages') renderPages(); renderTopBits(); }
 
 // ---------- needs you pop-out ----------
 const tucked = new Set((() => { try { return JSON.parse(localStorage.getItem('hq.tucked') || '[]'); } catch { return []; } })());
@@ -413,39 +913,116 @@ const liveNeeds = () => S.needs.filter(n => !tucked.has(needKey(n)));
 async function loadNeeds() {
   S.needs = await fetch('/api/needs').then(r => r.json()).catch(() => []);
   const keep = new Set(S.needs.map(needKey)); for (const k of [...tucked]) if (!keep.has(k)) tucked.delete(k);
+  const kq = S.current && view === 'chats' ? S.needs.filter(x => x.kind === 'question' && kidsOf(S.current).some(k => k.id === x.chatId)).map(needKey).join() : ''; if (kq !== (loadNeeds.kq || '')) { loadNeeds.kq = kq; renderLog(); }
   try { localStorage.setItem('hq.tucked', JSON.stringify([...tucked])); } catch {}
-  const n = liveNeeds().length;
+  const n = needCount(), R = needRows();
   $('#needn').textContent = n;
-  $('#needtab').hidden = !n || isPhone();
+  const face = x => `<i class="nf" style="${tileTint(x.emoji)}" data-tip="${esc(splitE(x.chat || x.from || '')[1])}">${x.emoji ? emoEl(x.emoji) : x.icon || ICONS.folder}</i>`;
+  const pick = (l, k) => { const seen = new Set(); return l.map(x => ({ ...x, emoji: x.kind === 'todo' ? '' : rowEmoji(x), icon: x.kind === 'todo' ? ICONS.out : '' })).filter(x => { const key = x.emoji || x.icon + (x.chatId || x.chat); return !seen.has(key) && seen.add(key); }).slice(0, k); };
+  const tdo = pick([...R.asks, ...R.todo], 2), rdy = pick(R.ready, tdo.length ? 1 : 2);
+  $('#needtab').innerHTML = `<b id="needn">${n}</b>` + tdo.map(face).join('') + (tdo.length && rdy.length ? '<hr>' : '') + rdy.map(face).join('') + '<svg viewBox="0 0 24 24" class="chv"><path d="M15 6l-6 6 6 6"/></svg>';
+  $('#needtab').hidden = !n;
   $('#mneed').hidden = !n; $('#mneed').textContent = n;
   if (!n) $('#needs').hidden = true;
   if (!$('#needs').hidden) renderNeeds();
+  renderAsks();
+  renderHome(); renderCneeds();
+}
+const gotIt = new Set((() => { try { return JSON.parse(localStorage.getItem('hq.gotit') || '[]'); } catch { return []; } })());
+const saveGot = id => { gotIt.add(id); try { localStorage.setItem('hq.gotit', JSON.stringify([...gotIt].slice(-400))); } catch {} };
+// everything that needs the owner: a chat asking, a decision due, and finished work to look at
+function needRows() {
+  const live = liveNeeds().filter(n => !gotIt.has('t:' + n.id)), asks = live.filter(n => n.kind !== 'todo'), todo = live.filter(n => n.kind === 'todo');
+  for (const a of S.asks || []) if (a.state === 'waiting' && !gotIt.has('t:' + a.id) && !asks.some(n => n.chatId && n.chatId === a.chatId)) asks.push({ id: a.id, chatId: a.chatId, chat: a.chat, title: a.title, at: a.at, kind: 'question', loya: true, text: a.note, link: a.link });
+  const dec = (typeof IB === 'undefined' ? [] : IB).filter(x => x.status === 'open' && x.kind !== 'send' && !gotIt.has('d:' + x.id))
+    .sort((a, b) => /today|now/i.test(b.due || '') - /today|now/i.test(a.due || '') || b.createdAt - a.createdAt);
+  const ready = (S.asks || []).filter(a => a.state === 'done' && !gotIt.has('a:' + a.id));
+  return { asks, todo, dec, ready };
+}
+const needCount = () => { const r = needRows(); return r.asks.length + r.todo.length + r.ready.length; }; // decisions keep their own count on the Decisions button
+const ago2 = t => { const a = ago(t); return a === 'now' ? a : a + ' ago'; };
+// an app-style tile in the emoji's own color, so each chat is easy to spot
+const tints = {};
+function tileTint(e) {
+  if (!e || /^(🧭|📁)/u.test(e)) return '';
+  if (/^[💵💰💸🤑]/u.test(e)) return '--tint:#57b06a';
+  if (tints[e] == null) try {
+    const c = document.createElement('canvas'); c.width = c.height = 24; const g = c.getContext('2d', { willReadFrequently: true }); g.font = '20px "Apple Color Emoji"'; g.textBaseline = 'top'; g.fillText(e, 0, 2);
+    const d = g.getImageData(0, 0, 24, 24).data; let r = 0, q = 0, b = 0, w = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i + 3] > 120) { const sat = Math.max(d[i], d[i + 1], d[i + 2]) - Math.min(d[i], d[i + 1], d[i + 2]); r += d[i] * sat; q += d[i + 1] * sat; b += d[i + 2] * sat; w += sat; }
+    tints[e] = w > 4000 ? `--tint:rgb(${r / w | 0} ${q / w | 0} ${b / w | 0})` : '';
+  } catch { tints[e] = ''; }
+  return tints[e];
+}
+const rowEmoji = x => { const c = S.chats.find(y => y.id === x.chatId); return c ? chatEmoji(c) : splitE(x.title || x.chat || '')[0]; };
+// the choices for a card, so it can be answered right in the Needs you list
+function needOpts(n) {
+  if (n.loya || !n.key) return [];
+  if (n.kind === 'permission') { const P = plainAsk(n), l = [{ label: 'Yes, do it', does: P.yes, rec: P.pick === 'yes', body: { allow: true } }, ...(P.instead ? [{ label: P.instead.label, does: P.instead.does, body: { allow: false, note: P.instead.label } }] : []), { label: 'No, skip it', does: P.no, rec: P.pick === 'no', body: { allow: false } }]; return P.pick === 'no' ? l.reverse() : l; }
+  const q = n.input?.questions; if (n.kind !== 'question' || q?.length !== 1 || q[0].multiSelect || !q[0].options?.length) return [];
+  return q[0].options.map(o => ({ label: o.label.replace(/\s*\(recommended\)/i, ''), does: o.description || '', rec: /\(recommended\)/i.test(o.label), body: { allow: true, answers: { [q[0].question]: o.label } } }));
 }
 function renderNeeds() {
-  const box = $('#needs'), list = liveNeeds();
-  box.innerHTML = `<div class="nh"><span class="nhi">${ICONS.q}</span><h3>Needs you</h3><b>${list.length}</b><button id="tuck" data-tip="Tuck away">›</button></div>`;
-  for (const n of list) {
-    const chat = S.chats.find(c => c.id === n.chatId), s = chat && S.sections.find(x => secProjects(x).includes(chat.project));
-    const col = s ? secColor(s) : 'var(--blue)';
-    const d = document.createElement('div'); d.className = 'ni'; d.style.setProperty('--k', col);
-    const desc = n.kind === 'permission' ? wantsTo(n.tool, n.input) : n.kind === 'question' ? (n.input?.questions?.[0]?.question || 'Has a question for you') : n.text;
-    const what = n.kind === 'permission' ? 'Wants to do something' : n.kind === 'question' ? 'Has a question' : 'Waiting on you';
-    d.innerHTML = `<button class="nx" data-tip="Hide from this list (the chat still has it)">×</button>
-      <div class="m"><span class="ic">${ICONS[s?.icon] || ICONS.grid}</span><div class="mm"><div class="tt"><b>${esc(clean(n.chat))}</b><span>${ago(n.at)} ago</span></div><div class="kk">${what}</div><div class="dd">${esc(desc)}</div></div></div>` +
-      (n.kind === 'permission' ? `<div class="ab"><button class="y">Allow</button><button class="al">Always</button><button class="n">Deny</button></div>` : `<div class="ab"><button class="y">${n.kind === 'question' ? 'Answer' : 'Open'}</button></div>`);
-    d.querySelector('.m').onclick = () => { openChat(n.chatId); box.hidden = true; };
-    d.querySelector('.nx').onclick = e => { e.stopPropagation(); tucked.add(needKey(n)); d.classList.add('gone'); setTimeout(loadNeeds, 180); };
-    const act = async (b, body) => { b.closest('.ab').querySelectorAll('button').forEach(x => x.disabled = true); d.classList.add('gone'); await post('/api/answer', { chatId: n.chatId, key: n.key, ...body }); loadNeeds(); };
-    if (n.kind === 'permission') {
-      d.querySelector('.y').onclick = e => act(e.currentTarget, { allow: true });
-      d.querySelector('.al').onclick = e => act(e.currentTarget, { allow: true, always: true });
-      d.querySelector('.n').onclick = e => act(e.currentTarget, { allow: false });
-    } else d.querySelector('.y').onclick = () => { openChat(n.chatId); box.hidden = true; };
-    box.appendChild(d);
-  }
-  $('#tuck').onclick = () => { box.hidden = true; };
+  const box = $('#needs'), { asks, todo, dec, ready } = needRows(), total = needCount();
+  const ico = x => { const e = rowEmoji(x); return `<span class="ic" style="${tileTint(e)}">${e ? emoEl(e) : ICONS.folder}</span>`; };
+  const cell = (key, icon, title, at, text, acts, alts) => `<div class="ni${alts ? ' has' : ''}" data-key="${esc(key)}"><button class="nx" data-tip="Hide from this list">×</button><button class="m">${icon}<span class="mm"><span class="tt"><b>${esc(title)}</b><em>@${at || 0}</em></span><span class="dd">${esc(text)}</span></span></button>${acts.length ? `<div class="ab">${acts.map(([k, l, c]) => `<button data-do="${k}" class="${c || ''}">${l}</button>`).join('')}</div>` : ''}${alts ? `<div class="nopt">${alts.map((o, j) => `<button data-alt="${j}" class="${o.rec ? 'rec' : ''}"><b>${esc(o.label)}${o.rec ? '<u>My pick</u>' : ''}</b>${o.does ? `<small>${esc(o.does)}</small>` : ''}</button>`).join('')}</div>` : ''}</div>`;
+  const CK = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
+  const sect = (n, name, icon) => `<div class="nsec"><i>${icon}</i><b>${n}</b> ${name}</div>`;
+  let h = `<div class="nh"><h3>Needs you</h3><b>${total}</b><button id="tuck">Tuck away <svg viewBox="0 0 24 24"><path d="M9 6l6 6-6 6"/></svg></button></div>`;
+  const both = asks.length + todo.length && ready.length; // the two headings only when there are two kinds
+  if (asks.length + todo.length) h += (both ? sect(asks.length + todo.length, 'TO DO', ICONS.bolt) : '') + todo.map((t, i) => cell('t' + i, `<span class="ic act">${ICONS.out}</span>`, splitE(t.chat)[1], t.at, t.text, [t.link ? ['link', t.label || 'Open', 'go'] : ['open', 'Open', 'go'], ['hide', CK + 'Done'], ['hide', 'Dismiss']])).join('') + asks.map((n, i) => {
+    const t = n.kind === 'permission' ? plainAsk(n).q + (plainAsk(n).pick ? ` My pick: ${plainAsk(n).pick === 'yes' ? 'Yes' : 'No'}. ${plainAsk(n).pickWhy}` : '') : n.kind === 'question' && !n.loya ? 'Asks: ' + (qWords(n.input?.questions?.[0]?.question) || 'a question') : n.kind === 'blocked' && !/\?$/.test(n.text || '') ? 'Wants you to say: ' + n.text : n.text;
+    const alts = needOpts(n); if (alts.length) return cell('n' + i, ico(n), splitE(n.chat)[1], n.at, n.kind === 'permission' ? [plainAsk(n).q, plainAsk(n).note].filter(Boolean).join(' ') : qWords(n.input.questions[0].question), [], alts, n);
+    return cell('n' + i, ico(n), splitE(n.chat)[1], n.at, t, n.kind === 'permission' ? [['allow', 'Yes', 'go'], ['deny', 'No'], ['open', 'Open']] : [['open', n.kind === 'question' && !n.loya || n.kind === 'blocked' ? 'Answer' : 'Open', 'go']]);
+  }).join('');
+  if (ready.length) h += (both ? sect(ready.length, 'READY FOR YOU', CK) : '') + ready.map((a, i) => cell('r' + i, ico(a), splitE(a.chat)[1], a.doneAt || a.at, a.note, [['open', 'Open', 'go'], ['got', CK + 'Got it']])).join('');
+  if (!total) h += '<div class="nempty">All clear. Nothing needs you.</div>';
+  if (box.dataset.h === h && box.childElementCount) return; // unchanged: leave the buttons alone, so a tap is never lost to a redraw
+  box.dataset.h = h; const keep = box.scrollTop; box.innerHTML = h.replace(/(<em>)@(\d+)(<\/em>)/g, (_, a, t, b) => a + ago2(+t) + b); box.scrollTop = keep;
+  const close = tuckNeeds;
+  box.querySelectorAll('.ni').forEach(d => {
+    const k = d.dataset.key, x = { n: asks, t: todo, r: ready }[k[0]][+k.slice(1)];
+    const gone = () => { d.classList.add('gone'); setTimeout(async () => { box.dataset.h = ''; await loadNeeds(); }, 200); };
+    const main = () => { goTo(x); close(); };
+    const hide = () => { if (k[0] === 'n' && !x.loya) { tucked.add(needKey(x)); try { localStorage.setItem('hq.tucked', JSON.stringify([...tucked])); } catch {} } else { saveGot((k[0] === 'r' ? 'a:' : 't:') + x.id); post('/api/asks/hide', { id: x.id }); } gone(); };
+    const say = async body => { d.querySelectorAll('button').forEach(b => b.disabled = true); const r = await post('/api/answer', { chatId: x.chatId, key: x.key, ...body }).catch(() => null); if (!r?.ok) toast(/restarted/.test(r?.error || '') ? 'That chat restarted, so the question is gone. It will ask again if it needs to.' : r?.error ? 'Already answered' : "That didn't go through. Try again.", 4000); gone(); };
+    d.querySelectorAll('[data-alt]').forEach(b => b.onclick = e => { e.stopPropagation(); const o = needOpts(x)[+b.dataset.alt]; if (o) say(o.body); });
+    d.querySelector('.m').onclick = main; d.querySelector('.nx').onclick = hide;
+    d.querySelectorAll('[data-do]').forEach(b => b.onclick = () => ({
+      open: main, hide, got: hide, link: () => { const u = x.link; onMac ? post('/api/openurl', { url: u }) : window.open(u, '_blank', 'noopener'); },
+      allow: () => say({ allow: true }), always: () => say({ allow: true, always: true }), deny: () => say({ allow: false }),
+    })[b.dataset.do]());
+  });
+  box.querySelector('.nmore')?.addEventListener('click', () => { dTab = 'decide'; go('#/decisions'); close(); });
+  $('#tuck').onclick = close;
 }
-$('#needtab').onclick = () => { const b = $('#needs'); b.hidden = !b.hidden; if (!b.hidden) renderNeeds(); };
+// slide back into the corner: the Tuck away button, or a click anywhere else (a page inside HQ takes the click, so its window losing focus counts too)
+function tuckNeeds() { $('#needsdim').classList.remove('on'); const b = $('#needs'); if (b.hidden || b.classList.contains('bye')) return; b.classList.add('bye'); setTimeout(() => { b.hidden = true; b.classList.remove('bye'); }, isPhone() ? 240 : 170); }
+{ // on the phone the list slides over a dimmed page: tap the page, or swipe the list right, to put it away
+  const dim = document.createElement('div'), box = $('#needs'); dim.id = 'needsdim'; box.before(dim); dim.onclick = tuckNeeds;
+  new MutationObserver(() => dim.classList.toggle('on', !box.hidden && !box.classList.contains('bye') && isPhone())).observe(box, { attributes: true, attributeFilter: ['hidden', 'class'] });
+  let x = 0, y = 0, go = 0;
+  box.addEventListener('touchstart', e => { x = e.touches[0].clientX; y = e.touches[0].clientY; go = 0; }, { passive: true });
+  box.addEventListener('touchmove', e => { const dx = e.touches[0].clientX - x, dy = e.touches[0].clientY - y; if (!go && Math.abs(dy) > 10 && Math.abs(dy) > dx) go = -1; if (!go && dx > 12) go = 1; if (go > 0) { e.preventDefault(); box.style.transition = 'none'; box.style.translate = Math.max(0, dx) + 'px 0'; } }, { passive: false });
+  const end = e => { if (go > 0) { const dx = e.changedTouches[0].clientX - x; box.style.transition = 'translate .2s'; box.style.translate = ''; if (dx > 70) tuckNeeds(); } go = 0; };
+  box.addEventListener('touchend', end); box.addEventListener('touchcancel', end);
+}
+document.addEventListener('pointerdown', e => { if (!$('#needs').hidden && !e.target.closest('#needs, #pdrawer, #needtab, #asksbar, #mneed, #toast')) tuckNeeds(); }, true);
+addEventListener('blur', () => { if (document.activeElement?.tagName === 'IFRAME') tuckNeeds(); });
+$('#needtab').onclick = () => { const b = $('#needs'); if (!b.hidden) return tuckNeeds(); b.hidden = false; renderNeeds(); };
+
+// above the CEO's text box: who else is waiting, one tap each
+let cnOpen = false;
+function renderCneeds() {
+  const el = $('#cneeds'); if (!el) return; const on = view === 'chats' && S.current && S.current.id === ceoChat()?.id, l = on ? needRows().asks.filter((x, i, a) => x.chatId && x.chatId !== S.current.id && a.findIndex(y => y.chatId === x.chatId) === i) : [];
+  el.hidden = !l.length; if (!l.length) return;
+  // phone (the owner 12-13): the stack of chips covered the chat, so it's one small pill; tap it to see who
+  const fold = isPhone() && !cnOpen, chips = l.slice(0, 4).map((x, i) => { const [e, n] = splitE(x.title || x.chat || ''); return `<button data-i="${i}"><i>${e ? emoEl(e) : esc((n[0] || '?').toUpperCase())}</i>${esc(short(n, 30))}<u></u></button>`; }).join('');
+  el.classList.toggle('cnfold', isPhone()); el.classList.toggle('open', isPhone() && cnOpen);
+  el.innerHTML = isPhone() ? `<button class="cnp"><u></u>${l.length} need${l.length === 1 ? 's' : ''} you<em>${cnOpen ? '⌄' : '›'}</em></button>${fold ? '' : `<div class="cnl">${chips}</div>`}` : `<span>${l.length} NEED${l.length === 1 ? 'S' : ''} YOU</span>` + chips;
+  el.querySelector('.cnp')?.addEventListener('click', () => { cnOpen = !cnOpen; renderCneeds(); });
+  el.querySelectorAll('button[data-i]').forEach(b => b.onclick = () => { cnOpen = false; openChat(l[+b.dataset.i].chatId); });
+}
 
 // ---------- last word + nudge ----------
 const NUDGE = "Where does this stand? If you need me, ask me on a question card. If you're waiting on something, say what and set a timer to check back. If it's finished, say done.";
@@ -475,7 +1052,7 @@ function renderLastWord() {
 }
 
 // ---------- transcript ----------
-const CLAUDE_MARK = '<svg viewBox="0 0 24 24" class="cmark"><path d="M12 2.5v6M12 15.5v6M2.5 12h6M15.5 12h6M5.3 5.3l4.2 4.2M14.5 14.5l4.2 4.2M5.3 18.7l4.2-4.2M14.5 9.5l4.2-4.2"/></svg>';
+const CLAUDE_MARK = '<svg viewBox="0 0 24 24" class="cmark"><path d="M12 12L21.5 12M12 12L20.2 16.75M12 12L16.75 20.2M12 12L12 21.5M12 12L7.25 20.2M12 12L3.8 16.75M12 12L2.5 12M12 12L3.8 7.25M12 12L7.25 3.8M12 12L12 2.5M12 12L16.75 3.8M12 12L20.2 7.25"/></svg>'; // LOYA's blue star: 12 solid rays (the owner 12-11)
 const COPY_ICON = '<svg viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/></svg>';
 // messages that came from another chat or from HQ itself, folded to one grey line
 const RELAY_RE = /^(Another Claude session sent|\[From |\[HQ |From .{1,80}?\((local_|uds:)|DECISION from |APPROVAL from |📬 )/;
@@ -489,35 +1066,103 @@ function memoryCounts(t) {
 function relayEl(it) {
   const d = document.createElement('details'); d.className = 'relay';
   const first = it.text.replace(/\s+/g, ' ').replace(/^Another Claude session sent a message:\s*/i, '').replace(/<[^>]+>/g, ' ').trim();
-  d.innerHTML = `<summary>Received message from <u>another chat</u> <span>${esc(short(first, 140))}</span><em>›</em></summary><div class="rbody">${esc(it.text)}</div>`;
+  const m = first.match(/^\[(?:HQ )?(?:message|job|note)? ?from ([^\],]+)[^\]]*\]\s*(.*)$/i), who = m ? m[1].replace(/^your routine /, '') : 'another chat', say = m ? m[2] : first;
+  d.innerHTML = `<summary>Message from <u>${esc(who)}</u> <span>${esc(short(say, 140))}</span><em>›</em></summary><div class="rbody">${esc(it.text)}</div>`;
   return d;
 }
 function memoryEl(it) {
   const w = document.createElement('div'); w.className = 'memwrap';
   const n = memoryCounts(it.text), bits = [n.msgs && `${n.msgs} of your messages`, n.todo && `${n.todo} thing${n.todo === 1 ? '' : 's'} still to do`].filter(Boolean);
-  w.innerHTML = `<div class="memline"><span>The chat got long, so it wrote itself a note and started fresh</span></div>
+  w.innerHTML = `<div class="freshdiv"><span>Wrote itself a note and started fresh</span></div>
     <div class="memcard"><span class="mi"><svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg></span><div class="mt"><b>What the chat remembers</b><span>${bits.length ? bits.join(' and ') + '.' : 'Its notes on everything so far.'}</span></div><button class="mread">Read it <em>›</em></button></div>`;
-  w.querySelector('.mread').onclick = () => modal(`<h3>What the chat remembers</h3><div class="memtext">${md(it.text.replace(/^[\s\S]*?\bSummary:\s*\n/, '').replace(/^This session is being continued[^\n]*\n+/, ''))}</div><div class="mbtns"><button class="mbtn p" data-close>Close</button></div>`, 'wide').querySelector('[data-close]').onclick = closeModal;
+  // like LOYA (the owner 12-11): opens right here, and any line can be fixed; the fix goes to the chat
+  w.querySelector('.mread').onclick = () => {
+    let full = w.querySelector('.memfull'); const open = !full || full.hidden;
+    w.querySelector('.mread').innerHTML = open ? 'Close <em>⌃</em>' : 'Read it <em>›</em>';
+    if (full) { full.hidden = !open; return; }
+    full = document.createElement('div'); full.className = 'memfull';
+    full.innerHTML = `<div class="memtip">Tap any line to fix it</div><div class="memtext">${md(it.text.replace(/^[\s\S]*?\bSummary:\s*\n/, '').replace(/^This session is being continued[^\n]*\n+/, ''))}</div>`;
+    full.querySelectorAll('.memtext li, .memtext p').forEach(li => {
+      if (li.closest('li') !== li && li.tagName === 'P' && li.closest('li')) return;
+      li.classList.add('memline'); const pen = document.createElement('button'); pen.className = 'mempen'; pen.title = 'Fix this line'; pen.innerHTML = EDIT_ICON; li.appendChild(pen);
+      li.onclick = e => {
+        if (li.classList.contains('fixing') || e.target.closest('.memfix')) return;
+        const old = li.innerText.trim(); li.classList.add('fixing');
+        const fx = document.createElement('div'); fx.className = 'memfix';
+        fx.innerHTML = `<textarea rows="4"></textarea><div class="memfb"><button class="mbtn p">↑ Send fix to the chat</button><button class="mbtn">Cancel</button></div><span>The chat reads your fix and uses it from now on.</span>`;
+        const ta = fx.querySelector('textarea'); ta.value = old; li.after(fx); ta.focus();
+        const done = () => { fx.remove(); li.classList.remove('fixing'); };
+        fx.querySelectorAll('button')[1].onclick = done;
+        fx.querySelectorAll('button')[0].onclick = async () => {
+          const nw = ta.value.trim(); if (!nw || nw === old || !S.current) return done();
+          await post('/api/send', { chatId: S.current.id, text: `Fix to your notes (from your memory card): this line is wrong.\nWas: ${old}\nShould be: ${nw}\nUse the fixed version from now on. No need to reply beyond "Fixed".` });
+          li.innerHTML = esc(nw); li.classList.add('fixed'); done(); toast('Fix sent to the chat');
+        };
+      };
+    });
+    w.appendChild(full);
+  };
   return w;
 }
 function footEl(it) {
   const f = document.createElement('div'); f.className = 'mfoot';
-  f.innerHTML = `${CLAUDE_MARK}<button class="mcopy" title="Copy">${COPY_ICON}</button><span>${clock(it.at)}</span>`;
-  f.querySelector('.mcopy').onclick = async e => { try { await navigator.clipboard.writeText(it.text); } catch {} e.currentTarget.classList.add('ok'); setTimeout(() => f.querySelector('.mcopy')?.classList.remove('ok'), 1200); };
+  const ran = it.ran && it.ran.ms > 20000 ? `<span class="mran" title="How long this job took, and what it would cost on the API (your plan covers it)">${it.ran.ms >= 3600e3 ? (it.ran.ms / 3600e3).toFixed(1) + ' hr' : Math.max(1, Math.round(it.ran.ms / 60e3)) + ' min'}${it.ran.usd >= 0.01 ? ' · $' + it.ran.usd.toFixed(2) : ''}</span>` : '';
+  f.innerHTML = `${CLAUDE_MARK}<button class="mcopy" title="Copy">${COPY_ICON}</button><span>${clock(it.at)}</span>${ran}`;
+  f.querySelector('.mcopy').onclick = async e => { const b = e.currentTarget; if (!(await hqCopy(it.text))) return toast('Could not copy'); b.classList.add('ok'); setTimeout(() => f.querySelector('.mcopy')?.classList.remove('ok'), 1200); };
   return f;
+}
+// under your own message, like LOYA: copy, edit (puts it back in the box), send again, and the time
+const EDIT_ICON = '<svg viewBox="0 0 24 24"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>', AGAIN_ICON = '<svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.3-5.7M4 4v5h5"/></svg>';
+function userFoot(it) {
+  const cut = (it.text || '').search(/\n\n\[HQ (?:message|note|job) from /), text = cut > 0 ? it.text.slice(0, cut) : it.text || '';
+  const f = document.createElement('div'); f.className = 'ufoot';
+  f.innerHTML = `<button class="ucopy" title="Copy">${COPY_ICON}</button><button class="uedit" title="Edit">${EDIT_ICON}</button><button class="uagain" title="Send again">${AGAIN_ICON}</button><span>${clock(it.at)}</span>`;
+  f.querySelector('.ucopy').onclick = async e => { const b = e.currentTarget; if (!(await hqCopy(text))) return toast('Could not copy'); b.classList.add('ok'); setTimeout(() => b.classList.remove('ok'), 1200); };
+  f.querySelector('.uedit').onclick = () => { input.value = text; input.dispatchEvent(new Event('input')); input.focus(); input.setSelectionRange(text.length, text.length); };
+  f.querySelector('.uagain').onclick = async e => { if (!S.current) return; e.currentTarget.disabled = true; if (S.current.done) post('/api/done', { chatId: S.current.id, done: false }); await post('/api/send', { chatId: S.current.id, text }); toast('Sent again'); };
+  return f;
+}
+// the top of a long chat: one button brings in the messages above it
+function olderEl(it) {
+  const d = document.createElement('div'); d.className = 'olderm'; d.innerHTML = '<button>Show earlier messages</button>';
+  d.firstChild.onclick = async e => {
+    const id = S.current?.id, b = e.currentTarget; b.disabled = true; b.textContent = 'Loading…';
+    const r = await fetch(`/api/chat/${id}?before=${it.before}`).then(r => r.json()).catch(() => null);
+    if (S.current?.id !== id) return;
+    if (!r?.items) { b.disabled = false; b.textContent = 'Show earlier messages'; return; }
+    const sc = $('#scroll'), was = sc.scrollHeight - sc.scrollTop, have = new Set(S.items.map(x => x.key)); have.delete('older');
+    S.items = r.items.filter(x => !have.has(x.key)).concat(S.items.filter(x => x.kind !== 'older')); renderLog(); sc.scrollTop = sc.scrollHeight - was;
+  };
+  return d;
+}
+// the open chat moved on somewhere else (the Claude app, LOYA): bring in what's new without losing your place
+let freshT = 0;
+async function freshen(id) {
+  if (Date.now() - freshT < 4000 || document.hidden) return; freshT = Date.now();
+  const r = await fetch('/api/chat/' + id).then(r => r.json()).catch(() => null);
+  if (!r?.chat || S.current?.id !== id || S.status !== 'idle' || S.live) return;
+  const last = x => x.filter(i => i.kind !== 'older').at(-1), a = last(S.items), b = last(r.items); if (!b || (a && a.key === b.key && a.result === b.result)) return;
+  const first = r.items.findIndex(i => S.items.some(x => x.key === i.key && i.kind !== 'older')), at = first < 0 ? -1 : S.items.findIndex(x => x.key === r.items[first].key);
+  S.items = at > 0 ? S.items.slice(0, at).concat(r.items.slice(first)) : r.items; S.lastWord = r.lastWord; renderLog(); renderLastWord();
 }
 function itemEl(it) {
   const d = document.createElement('div');
   if (it.kind === 'user' && RELAY_RE.test(it.text)) return relayEl(it);
   if (it.kind === 'memory') return memoryEl(it);
-  if (it.kind === 'user') { d.className = 'msg user'; d.textContent = it.text; }
-  else if (it.kind === 'assistant') { d.className = 'msg assistant'; d.innerHTML = md(it.text); if (PR.replies !== 'words') enhance(d); }
+  if (it.kind === 'older') return olderEl(it);
+  if (it.kind === 'user' && it.img) { d.className = 'msg user pic'; d.innerHTML = `<img src="${esc(it.img)}" loading="lazy" alt="Picture you sent">`; d.firstChild.onclick = () => window.PicView.open(it.img); }
+  else if (it.kind === 'user') {
+    // notes from other chats ride along with your message: show yours, and fold theirs under it
+    const cut = it.text.search(/\n\n\[HQ (?:message|note|job) from /); d.className = 'msg user'; d.textContent = cut > 0 ? it.text.slice(0, cut) : it.text; Reply.bubble(d, it.key || it.at);
+    if (cut > 0) { const w = document.createElement('div'); w.className = 'withnotes'; w.append(d, relayEl({ text: it.text.slice(cut).trim() })); return w; }
+  }
+  else if (it.kind === 'assistant') { d.className = 'msg assistant'; d.innerHTML = md(it.text); Reply.cards(d); if (PR.replies !== 'words') enhance(d); Reply.tidy(d, it.key || it.at); }
   else if (it.kind === 'auto') { d.className = 'autoy'; d.innerHTML = `<b>✓ Auto yes</b> · ${esc(it.text)}`; }
   else if (it.kind === 'thinking') { const t = document.createElement('details'); t.className = 'think'; t.innerHTML = `<summary>Thinking</summary><div>${esc(it.text)}</div>`; return t; }
   else if (it.kind === 'system') { d.className = 'msg system'; d.textContent = it.text; }
   else if (it.kind === 'tool') {
     if (it.name === 'AskUserQuestion') return null;
-    const det = document.createElement('details'); det.className = 'tool' + (it.isError ? ' err' : '');
+    const det = document.createElement('details'); det.className = 'tool' + (it.isError ? ' err' : ''); if (it.key) det.dataset.key = it.key;
     det.innerHTML = `<summary>${esc((it.isError ? "✕ Didn't work: " : '') + toolLabel(it.name, it.input))}</summary><pre>${esc(JSON.stringify(it.input, null, 2))}</pre>${it.result != null ? `<pre>${esc(it.result)}</pre>` : ''}`;
     return det;
   }
@@ -527,106 +1172,282 @@ function itemEl(it) {
 function askEl(it) {
   const d = document.createElement('div');
   if (it.answered) {
+    if (it.tool === 'AskUserQuestion') return askedEl(it);
     d.className = 'card done';
-    const q = it.tool === 'AskUserQuestion' ? (it.input?.questions?.[0]?.question || 'Question') : askTitle(it.tool, it.input);
+    const q = it.tool === 'AskUserQuestion' ? (qWords(it.input?.questions?.[0]?.question) || 'Question') : plainAsk(it).q;
     d.innerHTML = `<div class="ans">${esc(short(q, 90))} <b>· ${esc(it.answer === 'expired' ? 'expired' : 'You: ' + it.answer)}</b></div>`;
     return d;
   }
   d.className = 'card';
-  if (it.tool === 'AskUserQuestion') {
-    const qs = it.input?.questions || [], picks = {};
-    d.innerHTML = `<div class="who">${esc(S.current ? clean(S.current.title) : 'Claude')} is asking</div>`;
-    qs.forEach(q => {
-      const wrap = document.createElement('div');
-      wrap.innerHTML = `<div class="q">${esc(q.question)}</div><div class="opts"></div>`;
-      const opts = wrap.querySelector('.opts');
-      (q.options || []).forEach(o => {
-        const b = document.createElement('button'); b.className = 'opt';
-        b.innerHTML = `${esc(o.label)}${o.description ? `<small>${esc(o.description)}</small>` : ''}`;
-        b.onclick = () => {
-          if (q.multiSelect) { b.classList.toggle('pick'); picks[q.question] = [...opts.querySelectorAll('.pick')].map(x => x.firstChild.textContent).join(', '); }
-          else { opts.querySelectorAll('.opt').forEach(x => x.classList.remove('pick')); b.classList.add('pick'); picks[q.question] = o.label; if (qs.length === 1) submit(); }
-        };
-        opts.appendChild(b);
-      });
-      d.appendChild(wrap);
-    });
-    const btns = document.createElement('div'); btns.className = 'btns';
-    btns.innerHTML = `<input placeholder="Or type your own answer"><button class="yes">Send</button>`;
-    d.appendChild(btns);
-    const own = btns.querySelector('input');
-    const submit = () => {
-      if (own.value.trim()) for (const q of qs) picks[q.question] = own.value.trim();
-      if (!qs.every(q => picks[q.question])) { own.focus(); return; }
-      post('/api/answer', { chatId: S.current.id, key: it.key, allow: true, answers: picks });
-    };
-    btns.querySelector('.yes').onclick = submit;
-    own.onkeydown = e => { if (e.key === 'Enter') submit(); };
-    return d;
-  }
+  if (it.tool === 'AskUserQuestion') return questionEl(it);
   d.className = 'card perm';
-  const detail = it.tool === 'Bash' ? it.input?.command : (it.input?.file_path || JSON.stringify(it.input, null, 2));
-  d.innerHTML = `<div class="who">Needs your OK</div>${it.stop ? `<div class="stopw">${esc(it.reason)}</div>` : ''}<div class="q">${esc(askTitle(it.tool, it.input))}</div>${detail ? `<pre>${esc(detail)}</pre>` : ''}
-    <div class="btns"><button class="yes">Allow</button><button class="no al">Always</button><input placeholder="No, because…"><button class="no dn">Don't allow</button></div>`;
-  d.querySelector('.yes').onclick = () => post('/api/answer', { chatId: S.current.id, key: it.key, allow: true });
-  d.querySelector('.al').onclick = () => post('/api/answer', { chatId: S.current.id, key: it.key, allow: true, always: true });
-  const note = d.querySelector('input');
-  const deny = () => post('/api/answer', { chatId: S.current.id, key: it.key, allow: false, note: note.value.trim() });
-  d.querySelector('.dn').onclick = deny;
-  note.onkeydown = e => { if (e.key === 'Enter') deny(); };
+  const detail = it.tool === 'Bash' ? it.input?.command : JSON.stringify(it.input, null, 2), P = plainAsk(it), cid = S.current.id;
+  const opts = [['yes', 'Yes, do it', P.yes], ...(P.instead ? [['alt', P.instead.label, P.instead.does]] : []), ['no', 'No, skip it', P.no]];
+  if (P.pick === 'no') opts.reverse();
+  d.innerHTML = `<div class="who">Needs your OK</div><div class="q">${esc(P.q)}</div>${P.note ? `<p class="pmn">${esc(P.note)}</p>` : ''}${P.why ? `<div class="stopw">${esc(P.why)}</div>` : ''}
+    ${P.pick ? `<div class="mypick"><b>My pick: ${P.pick === 'yes' ? 'Yes' : 'No'}</b>${P.pickWhy ? `<span>${esc(P.pickWhy)}</span>` : ''}</div>` : P.thinking ? '<div class="mypick wait"><span>Working out my pick…</span></div>' : ''}
+    <div class="pops">${opts.map(([k, l, t]) => `<button class="pop ${P.pick === k ? 'rec' : ''}" data-a="${k}"><b>${esc(l)}${P.pick === k ? '<u>Recommended</u>' : ''}</b>${t ? `<small>${esc(t)}</small>` : ''}</button>`).join('')}
+      <div class="pop own"><input placeholder="Something else: tell it what to do"></div></div>
+    <details class="pmx"><summary>Technical details</summary>${detail ? `<pre>${esc(detail)}</pre>` : ''}<button class="no al">Always say yes to this kind of step in this chat</button></details><div class="pkeys"><kbd>Esc</kbd> skip it · <kbd>⌘</kbd><kbd>↵</kbd> yes, do it</div>`;
+  const say = b => { permDraft.delete(it.key); return post('/api/answer', { chatId: cid, key: it.key, ...b }); }, note = d.querySelector('input');
+  d.querySelectorAll('[data-a]').forEach(b => b.onclick = () => { d.querySelectorAll('button').forEach(x => x.disabled = true); say(b.dataset.a === 'yes' ? { allow: true } : { allow: false, note: b.dataset.a === 'alt' ? P.instead.label : note.value.trim() }); });
+  d.querySelector('.al').onclick = () => say({ allow: true, always: true });
+  note.value = permDraft.get(it.key) || ''; note.oninput = () => permDraft.set(it.key, note.value);
+  note.onkeydown = e => { if (e.key === 'Enter' && note.value.trim()) say({ allow: false, note: note.value.trim() }); };
   return d;
+}
+const permDraft = new Map(); // what you were typing on a card, kept when the card redraws
+// keys for the newest approval card: Esc skips it, cmd-enter says yes (not while you type in a box with words in it)
+document.addEventListener('keydown', e => {
+  if (view !== 'chats' || !(e.key === 'Escape' || (e.key === 'Enter' && (e.metaKey || e.ctrlKey)))) return;
+  const cards = [...document.querySelectorAll('#log .card.perm')].filter(x => x.querySelector('[data-a]:not(:disabled)')), card = cards.at(-1); if (!card) return;
+  const a = document.activeElement; if (a && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.value.trim() && !card.contains(a)) return;
+  if (e.key === 'Escape' && $('#modal') && !$('#modal').hidden) return;
+  e.preventDefault(); e.stopPropagation(); card.querySelector(e.key === 'Escape' ? '[data-a="no"]' : '[data-a="yes"]')?.click();
+}, true);
+
+// ---------- live-call view (LOYA style): what it is doing, who it started or told, what it checked ----------
+// "Check the page" -> "Checking the page", for the live line
+const ingWord = w => { const l = w.toLowerCase(); if (/ing$/.test(l)) return w; if (/^(run|stop|get|set|put|cut|shut|plan|ship|drop|tap|swap|log|map|pin|trim|grab|scan)$/.test(l)) return w + w.slice(-1) + 'ing'; if (/[^aeiou]e$/.test(l) && !/(ee|ye|oe)$/.test(l)) return w.slice(0, -1) + 'ing'; return w + 'ing'; };
+function doingText(t) {
+  if (t.name === 'Bash' && t.input?.description) { const d = String(t.input.description).trim(), m = d.match(/^([A-Za-z]+)\b(.*)$/); return m ? ingWord(m[1]) + m[2] : d; }
+  return toolLabel(t.name, t.input).replace(/^Ran /, 'Running ').replace(/^Read /, 'Reading ').replace(/^Edited /, 'Editing ').replace(/^Wrote /, 'Writing ').replace(/^Searched /, 'Searching ').replace(/^Looked /, 'Looking ').replace(/^Used /, 'Using ').replace(/^Sent /, 'Sending ');
+}
+const secsFmt = ms => { const s = Math.max(0, Math.round(ms / 1000)); return s < 60 ? s + 's' : `${Math.floor(s / 60)}m ${s % 60}s`; };
+setInterval(() => { for (const el of $$('[data-tick]')) el.textContent = secsFmt(Date.now() - +el.dataset.tick); }, 1000);
+const kidNames = c => [c.name, c.fullName, clean(c.title || '')].filter(Boolean).map(x => x.toLowerCase());
+const kidsOf = c => c ? S.chats.filter(x => x.id !== c.id && x.reportsTo && kidNames(c).includes(String(x.reportsTo).toLowerCase())) : [];
+function chatByName(n) {
+  const k = String(n || '').toLowerCase().replace(/^["']|["']$/g, '').trim(); if (!k) return null;
+  return S.chats.find(x => x.id === k) || S.chats.find(x => [x.name, x.fullName, clean(x.title || '')].some(y => y && y.toLowerCase() === k)) || S.chats.find(x => clean(x.title || '').toLowerCase().includes(k));
+}
+const kidState = x => x.done ? 'done' : (x.waiting || isWaiting(x)) ? 'wait' : ['working', 'thinking', 'starting'].includes(x.status) ? 'work' : x.status === 'queued' ? 'queue' : 'idle';
+// what a turn's steps did, read from its tools
+function turnTags(steps) {
+  const T = { started: new Map(), sent: new Map(), shots: 0, checks: 0, failed: 0 };
+  const arg = (cmd, verb) => { const m = String(cmd || '').match(new RegExp(`\\bhq\\s+${verb}\\s+(?:"([^"]+)"|'([^']+)'|(\\S+))`)); return m ? m[1] || m[2] || m[3] : null; };
+  for (const t of steps) {
+    if (t.kind !== 'tool') continue; const n = t.name || '', i = t.input || {}, res = String(t.result || '');
+    if (n === 'Bash') {
+      const st = arg(i.command, 'start'), tl = arg(i.command, 'tell');
+      if (st) { const m = res.match(/Started "(.+?)" \(([^)]+)\)/); T.started.set(m ? m[2] : st, { name: m ? m[1] : st, id: m?.[2] }); }
+      if (tl && !t.isError) T.sent.set(tl.toLowerCase(), { name: tl, ok: t.result != null && !t.isError });
+      if (/\b(curl|node --check|npm (run )?test|pytest|xcodebuild test)\b/.test(i.command || '') && !st && !tl) { T.checks++; if (t.isError) T.failed++; }
+    } else if (/hq_team__tell$/.test(n) && i.to) T.sent.set(String(i.to).toLowerCase(), { name: i.to, ok: t.result != null && !t.isError });
+    else if (/hq_team__start$/.test(n) && i.title) { const m = res.match(/"id"\s*:\s*"([^"]+)"|\(([\w-]+)\)/); T.started.set(i.title, { name: i.title, id: m?.[1] || m?.[2] }); }
+    else if (/screenshot/i.test(n) || (/computer$/.test(n) && /screenshot|zoom/.test(i.action || '')) || (n === 'Read' && /\.(png|jpe?g|webp|gif)$/i.test(i.file_path || ''))) T.shots++;
+  }
+  return T;
+}
+function tagRow(T) {
+  const bits = [];
+  const chipFor = (label, v) => { const c = (v.id && S.chats.find(x => x.id === v.id)) || chatByName(v.name), st = c ? kidState(c) : 'idle', nm = c ? clean(c.title) : v.name;
+    return `<button class="tchip" ${c ? `data-open="${c.id}"` : 'disabled'}><span class="tk">${label}</span><i class="av">${esc((splitE(nm)[1] || nm || '?').trim()[0]?.toUpperCase() || '?')}</i><b>${esc(short(splitE(nm)[1] || nm, 34))}</b><em class="ts ${label === 'SENT TO' ? (v.ok ? 'done' : 'idle') : st}"></em></button>`; };
+  for (const v of T.started.values()) bits.push(chipFor('STARTED', v));
+  for (const v of T.sent.values()) bits.push(chipFor('SENT TO', v));
+  if (T.shots || T.checks) { const parts = [T.shots && `${T.shots} shot${T.shots === 1 ? '' : 's'}`, T.checks && `${T.checks} check${T.checks === 1 ? '' : 's'}`, T.failed && `${T.failed} failed`].filter(Boolean); bits.push(`<span class="tchip chk${T.failed ? ' bad' : ''}"><em>${T.failed ? '!' : '✓'}</em>Checked <u>${parts.join(' · ')}</u></span>`); }
+  if (!bits.length) return null;
+  const d = document.createElement('div'); d.className = 'tagrow'; d.innerHTML = bits.join('');
+  d.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openChat(b.dataset.open)); return d;
+}
+// messages from other chats: one box, a line each
+function relayParts(text) {
+  const first = String(text).replace(/\s+/g, ' ').replace(/^Another Claude session sent a message:\s*/i, '').replace(/<[^>]+>/g, ' ').trim();
+  const m = first.match(/^\[(?:HQ )?(?:message|job|note)? ?from ([^\],(]+)[^\]]*\]\s*(.*)$/i) || first.match(/^From (.{1,80}?) \((?:local_|uds:)[^)]*\),?\s*(?:not \w+\.?)?\s*(.*)$/i);
+  return { who: m ? m[1].replace(/^your routine /, '').trim() : 'another chat', say: m ? m[2] : first };
+}
+function relayGroup(list) {
+  const d = document.createElement('div'); d.className = 'rgroup';
+  const P = list.map(it => ({ it, ...relayParts(it.text) })), who = [...new Set(P.map(x => x.who))];
+  const head = who.length === 1 ? `${who[0]} answered ${list.length === 2 ? 'twice' : list.length + ' times'}` : `${who.length} chats answered`;
+  d.innerHTML = `<div class="rgh">${esc(head)}</div>` + P.map((x, j) => `<details class="rgr"><summary><em>✓</em><b>${esc(x.who)}</b><span>${esc(short(x.say, 120))}</span><i>›</i></summary><div class="rbody">${esc(x.it.text)}</div></details>`).join('');
+  return d;
+}
+// the top bar: the chats this one started, and where its plan is
+function planOf(items) {
+  for (let i = items.length - 1, seen = 0; i >= 0 && seen < 6; i--) {
+    const it = items[i]; if (it.kind !== 'assistant') continue; seen++;
+    const t = it.text || '', rows = [];
+    for (const m of t.matchAll(/^\s*(?:[-*]\s*)?\[( |x|X|>)\]\s+(.+)$/gm)) rows.push({ done: /x/i.test(m[1]), now: m[1] === '>', text: m[2].replace(/[*_`]/g, '').trim() });
+    if (rows.length >= 2) return rows;
+  }
+  return null;
+}
+function topStatus(c) {
+  const kids = kidsOf(c), bits = [];
+  if (kids.length) {
+    const n = k => kids.filter(x => kidState(x) === k).length, work = n('work') + n('queue'), wait = n('wait'), done = n('done');
+    bits.push(`<button class="hkids" title="Chats this one started"><i class="${work ? 'spin' : 'dot'}"></i>Chats${work ? ` <u>${work} working</u>` : ''}${wait ? ` <u class="w">${wait} waiting</u>` : ''}${done ? ` <u class="d">${done} done</u>` : ''}${!work && !wait && !done ? ` <u>${kids.length}</u>` : ''}</button>`);
+  }
+  const plan = planOf(S.items || []);
+  if (plan && (plan.some(x => !x.done) || S.status !== 'idle')) {
+    const d = plan.filter(x => x.done).length, cur = plan.find(x => x.now) || plan.find(x => !x.done);
+    bits.push(`<span class="hplan"><span class="seg">${plan.map(x => `<i class="${x.done ? 'd' : x === cur ? 'n' : ''}"></i>`).join('')}</span><b>${d}/${plan.length}</b>${cur ? `<span>${esc(short(cur.text, 60))}</span>` : ''}</span>`);
+  }
+  // like LOYA, the line under the name always says something: "Chats · nothing needs you", or what it's doing
+  if (!bits.length) bits.push(`<span class="hnone"><i class="${S.status !== 'idle' ? 'spin' : 'dot'}"></i>${S.status !== 'idle' ? 'Working' : 'Nothing needs you'}</span>`);
+  else if (bits.length === 1 && kids.length && !kids.some(x => kidState(x) === 'wait')) bits.push('<span class="hnone2">· nothing needs you</span>');
+  return bits.join('');
+}
+function kidMenu(btn, c) {
+  const old = $('#kidmenu'); if (old) { old.remove(); return; }
+  const m = document.createElement('div'); m.id = 'kidmenu'; const r = btn.getBoundingClientRect();
+  const lbl = { done: 'Done', wait: 'Needs you', work: 'Working', queue: 'In line', idle: 'Quiet' };
+  m.innerHTML = kidsOf(c).sort((a, b) => b.updatedAt - a.updatedAt).map(x => `<button data-id="${x.id}"><em class="ts ${kidState(x)}"></em><b>${esc(short(clean(x.title), 44))}</b><span>${lbl[kidState(x)]} · ${ago(x.updatedAt) || 'now'}</span></button>`).join('');
+  m.style.left = Math.max(8, Math.min(innerWidth - 330, r.left)) + 'px'; m.style.top = r.bottom + 6 + 'px'; document.body.append(m);
+  m.querySelectorAll('[data-id]').forEach(b => b.onclick = () => { m.remove(); openChat(b.dataset.id); });
+  // chats it started that were put away: bring one back
+  const names = kidNames(c);
+  fetch('/api/archived').then(r => r.json()).then(a => {
+    const gone = (a.chats || []).filter(x => x.reportsTo && names.includes(String(x.reportsTo).toLowerCase())).slice(0, 8); if (!gone.length || !m.isConnected) return;
+    m.insertAdjacentHTML('beforeend', `<div class="kmh">PUT AWAY</div>` + gone.map(x => `<div class="kmo"><b>${esc(short(clean(x.title), 36))}</b><button data-back="${x.id}">Bring back</button></div>`).join(''));
+    m.querySelectorAll('[data-back]').forEach(b => b.onclick = async () => { b.disabled = true; b.textContent = 'Bringing back…'; await post('/api/unarchive', { chatId: b.dataset.back }); m.remove(); setTimeout(() => openChat(b.dataset.back), 400); });
+  }).catch(() => {});
+  setTimeout(() => document.addEventListener('pointerdown', function off(e) { if (!e.target.closest('#kidmenu')) { m.remove(); document.removeEventListener('pointerdown', off, true); } }, true));
+}
+// a question from a chat this one started shows here too, with where it came from
+const kidTucked = new Set();
+function kidAsks(c) {
+  const ids = new Set(kidsOf(c).map(x => x.id)), out = [];
+  for (const n of liveNeeds()) {
+    if (!ids.has(n.chatId) || n.kind !== 'question' || !n.input?.questions?.length || kidTucked.has(n.chatId + ':' + n.key)) continue;
+    const kid = S.chats.find(x => x.id === n.chatId), w = document.createElement('div'); w.className = 'kidask';
+    w.innerHTML = `<div class="kah"><span>From</span><b>${esc(short(clean(kid?.title || 'a chat'), 50))}</b><button class="kao">Open ›</button><button class="kax" title="Hide here (it stays in its own chat and Needs you)">✕</button></div>`;
+    w.append(questionEl(n, n.chatId));
+    w.querySelector('.kao').onclick = () => openChat(n.chatId);
+    w.querySelector('.kax').onclick = () => { kidTucked.add(n.chatId + ':' + n.key); w.remove(); };
+    out.push(w);
+  }
+  return out;
 }
 function renderLog() {
   const log = $('#log'), sc = $('#scroll');
   const atBottom = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 80;
+  const typing = document.activeElement?.closest?.('#log .askq') ? document.activeElement : null, caret = typing?.selectionStart;
   log.innerHTML = '';
-  let run = [], prevAt = 0;
+  let run = [], prevAt = 0; const NOW = Date.now() + .5;
   const flush = endAt => {
     if (run.length) {
       const d = document.createElement('details'); d.className = 'tool steps';
-      const errs = run.filter(i => i.isError).length;
+      const live = !endAt ? false : endAt === NOW; d.classList.toggle('going', live);
+      const errs = run.filter(i => i.isError).length, n = run.filter(i => i.kind === 'tool').length || run.length;
       const start = prevAt || run[0].at, end = endAt || run.at(-1).at, ms = start && end > start ? end - start : 0;
-      d.innerHTML = `<summary>${dashes(ms)}${ms ? `Worked for ${took(ms)}` : 'Worked'}<span class="sn"> · ${run.length} step${run.length === 1 ? '' : 's'}${errs ? ` (${errs} didn't work)` : ''}</span> <em>›</em></summary>`;
+      const lastT = [...run].reverse().find(x => x.kind === 'tool'), doing = live && lastT ? doingText(lastT) : '';
+      d.innerHTML = live
+        ? `<summary><span class="spark">${CLAUDE_MARK}</span><span class="doing">${esc(short(doing || 'Working', 80))}</span><span class="sn"> · ${n} step${n === 1 ? '' : 's'} · <span data-tick="${start || Date.now()}">${secsFmt(Date.now() - (start || Date.now()))}</span>${errs ? ` (${errs} didn't work)` : ''}</span> <em>›</em></summary>`
+        : `<summary>${dashes(ms)}${ms ? `Worked for ${took(ms)}` : 'Worked'}<span class="sn"> · ${n} step${n === 1 ? '' : 's'}${errs ? ` (${errs} didn't work)` : ''}</span> <em>›</em></summary>`;
       for (const t of run) d.appendChild(itemEl(t));
       log.appendChild(d);
     }
     run = [];
   };
-  const shown = view === 'chats' ? S.items.filter(it => !(it.kind === 'tool' && HIDDEN_TOOLS.test(it.name))) : [];
+  const shown = view === 'chats' ? S.items.filter(it => !(it.kind === 'tool' && HIDDEN_TOOLS.test(it.name)) && !(it.kind === 'assistant' && Reply.nothing(it.text))) : [];
   const busy = S.current && (S.status !== 'idle' || S.live);
+  const turnPg = new Map(); // pages this turn made or linked: shown as cards under its last reply
+  let turnSteps = [], rgroup = null, turnAt = 0, updFrom = null; const turnMedia = new Set();
+  const pgScan = t => { for (const p of pagesIn(t)) turnPg.set(p.id, p); };
   shown.forEach((it, i) => {
+    if (it.kind === 'user' && !RELAY_RE.test(it.text || '')) { turnPg.clear(); turnSteps = []; turnMedia.clear(); turnAt = it.at || turnAt; updFrom = null; }
+    if (it.kind === 'user' && RELAY_RE.test(it.text || '')) updFrom = relayParts(it.text).who;
+    if (it.kind === 'tool') turnSteps.push(it);
+    // other chats' messages in a row: one box
+    if (it.kind === 'user' && !it.img && RELAY_RE.test(it.text || '')) {
+      flush(it.at);
+      if (rgroup && rgroup.end === i - 1) { rgroup.list.push(it); const g = relayGroup(rgroup.list); rgroup.el.replaceWith(g); rgroup.el = g; }
+      else { const el = relayEl(it); log.appendChild(el); rgroup = { list: [it], el }; }
+      rgroup.end = i; if (it.at) prevAt = it.at; return;
+    }
+    if (it.kind === 'tool' && /^(Write|Edit|MultiEdit)$/.test(it.name || '')) pgScan(it.input?.file_path || '');
+    if (it.kind === 'assistant') { pgScan(it.text || ''); for (const f of mediaIn(it.text)) turnMedia.add(f); }
+    if (it.kind === 'tool' && it.name === 'Skill' && it.input?.skill) { flush(it.at); const k = document.createElement('div'); k.className = 'skillcard'; k.innerHTML = `<span class="ski"><svg viewBox="0 0 24 24"><path d="M12 3l2.4 5.6L20 9.3l-4.3 3.9 1.2 5.8L12 16.1 7.1 19l1.2-5.8L4 9.3l5.6-.7z"/></svg></span><div><em>Used a skill</em><b>${esc(String(it.input.skill).replace(/^[\w-]+:/, '').replace(/[-_]/g, ' '))}</b></div>${it.input.args ? `<span class="ska">${esc(short(it.input.args, 60))}</span>` : ''}`; log.appendChild(k); return; }
     if (it.kind === 'tool' && it.name !== 'AskUserQuestion') { run.push(it); return; }
+    if (it.kind === 'auto') { run.push(it); return; }
+    if (it.kind === 'tool') { // a question's own step: its card says it all
+      if (it.result == null || shown.some(x => x.kind === 'ask' && JSON.stringify(x.input?.questions) === JSON.stringify(it.input?.questions))) return;
+      const ks = (it.input?.questions || []).map(q => qnorm(q.question));
+      if (shown.slice(i + 1).some(x => x.kind === 'user' && ANSMSG.test(x.text || '') && answeredParts(x.text).some(y => ks.some(k => k && (qnorm(y.q).startsWith(k) || k.startsWith(qnorm(y.q))))))) return; // answered further down
+      flush(it.at); log.appendChild(askedEl(askedFrom(it))); return;
+    }
     flush(it.at);
-    const el = itemEl(it); if (!el) return;
+    const el = (it.kind === 'user' && !it.img && ANSMSG.test(it.text || '') && answeredEl(it, shown.slice(0, i))) || itemEl(it); if (!el) return;
     // 1. the last reply of a turn gets the Claude mark, a copy button and the time
     if (it.kind === 'assistant') {
       const next = shown.slice(i + 1).find(x => !(x.kind === 'tool' && x.name !== 'AskUserQuestion') && x.kind !== 'thinking');
-      if (next ? ['user', 'memory'].includes(next.kind) : !busy) el.appendChild(footEl(it));
+      if (next ? ['user', 'memory'].includes(next.kind) : !busy) { if (turnMedia.size) el.appendChild(mediaCards([...turnMedia])); turnMedia.clear(); const tg = tagRow(turnTags(turnSteps)); if (tg) el.appendChild(tg); turnSteps = []; if (turnPg.size) el.appendChild(pageCards([...turnPg.values()])); turnPg.clear(); el.appendChild(footEl(it)); }
     }
+    // a reply another chat set off, not you: say so above it
+    if (it.kind === 'assistant' && updFrom) { const u = document.createElement('div'); u.className = 'updfrom'; u.innerHTML = `An update from <b>${esc(short(updFrom, 40).toUpperCase())}</b>`; log.appendChild(u); updFrom = null; }
     log.appendChild(el);
+    if (it.kind === 'user' && !it.img && el.classList.contains('msg') && !RELAY_RE.test(it.text || '')) log.appendChild(userFoot(it));
     if (it.at && it.kind !== 'memory') prevAt = it.at;
   });
-  flush(busy ? Date.now() : 0);
-  if (S.live && view === 'chats' && PR.liveWords !== false) { const l = document.createElement('div'); l.className = 'msg assistant live'; l.innerHTML = md(S.live); log.appendChild(l); }
+  Reply.latest(log);
+  // only the newest reply wears the blue star, like LOYA
+  { const mf = log.querySelectorAll('.mfoot'); mf.forEach((f, i) => f.classList.toggle('last', i === mf.length - 1)); }
+  const working = busy && S.status !== 'waiting' && view === 'chats', hadRun = run.length;
+  flush(working ? (S.live ? Date.now() : NOW) : 0);
+  if (S.loading && view === 'chats' && !shown.length) log.innerHTML = '<div class="cshim"><i style="width:38%;margin-left:auto"></i><i style="width:82%"></i><i style="width:64%"></i><i style="width:71%"></i><i style="width:30%;margin-left:auto"></i><i style="width:76%"></i></div>';
+  // what it is doing right now, as the last line of the chat
+  if (working && !S.live && !hadRun) { const w = document.createElement('div'); w.className = 'nowline'; w.innerHTML = `<span class="spark">${CLAUDE_MARK}</span><span class="doing">${{ thinking: 'Thinking', starting: 'Starting', queued: 'Waiting in line' }[S.status] || 'Working'}</span>${turnAt ? ` · <span data-tick="${turnAt}">${secsFmt(Date.now() - turnAt)}</span>` : ''}`; log.appendChild(w); }
+  if (view === 'chats' && S.current) for (const k of kidAsks(S.current)) log.appendChild(k);
+  if (S.live && view === 'chats' && PR.liveWords !== false) { const l = document.createElement('div'); l.className = 'msg assistant live'; l.innerHTML = md(S.live); Reply.cards(l); log.appendChild(l); }
   $('#empty').hidden = !!S.current || view !== 'chats';
-  $('#team').hidden = view !== 'team';
+  renderHome();
+  menuIcon(); document.documentElement.classList.toggle('sone', !!setOne());
+  $('#team').hidden = view !== 'team'; $('#seat').hidden = view !== 'seat';
+  $('#network').hidden = view !== 'network';
   $('#pages').hidden = view !== 'pages';
   $('#composer').hidden = view !== 'chats';
-  $('#side').hidden = ['pages', 'skills', 'apps', 'tools', 'settings', 'decisions'].includes(view);
+  $('#side').hidden = ['pages', 'skills', 'apps', 'tools', 'settings', 'decisions', 'network', 'team', 'seat'].includes(view);
   $('#decisions').hidden = view !== 'decisions';
   $('#skills').hidden = view !== 'skills';
   $('#tools').hidden = view !== 'tools';
   $('#apps').hidden = view !== 'apps';
-  $('#settings').hidden = view !== 'settings';
+  $('#settings').hidden = view !== 'settings'; $('#main').classList.toggle('setv', view === 'settings');
   $('#pageside').hidden = view !== 'pages';
-  if (atBottom) sc.scrollTop = sc.scrollHeight;
+  const sig = (S.current?.id || '') + ':' + shown.length + ':' + (shown.at(-1)?.key || '');
+  if (atBottom) { sc.scrollTop = sc.scrollHeight; newReply.hidden = true; }
+  else if (view === 'chats' && lastSig.startsWith((S.current?.id || '') + ':') && sig !== lastSig && shown.at(-1)?.kind === 'assistant') newReply.hidden = false;
+  lastSig = sig; jumpShow();
+  if (typing?.isConnected) { typing.focus({ preventScroll: true }); if (caret != null) try { typing.setSelectionRange(caret, caret); } catch {} }
+  showNeedUp(); setTimeout(autoOlder, 300);
+}
+// nothing open: what needs the owner in this section, up front, and the week report when a new one is in
+const homeWhy = c => { const n = liveNeeds().find(x => x.chatId === c.id), a = (S.asks || []).find(x => x.chatId === c.id && x.state === 'waiting'); return short(n?.kind === 'question' ? qWords(n.input?.questions?.[0]?.question) || String(n.text || '').replace(/^Asks: /, '') || 'Has a question for you' : n?.kind === 'permission' ? plainAsk(n).q : n?.text || a?.note || c.why || c.blocked || (c.waiting ? 'Has a question for you' : 'Stopped, and needs your answer'), 110); };
+function renderHome() {
+  const el = $('#empty'); if (el.hidden) return; const s = secOf(sec); if (!s) return;
+  let box = $('#home'); if (!box) { box = document.createElement('div'); box.id = 'home'; el.appendChild(box); }
+  const list = S.chats.filter(c => secProjects(s).includes(c.project) && isWaiting(c) && !c.done).sort((a, b) => (isUnread(b) ? 1 : 0) - (isUnread(a) ? 1 : 0) || b.updatedAt - a.updatedAt);
+  const wk = S.pages.filter(p => p.id.startsWith('week:') && !p.hidden).sort((a, b) => b.at - a.at)[0], fresh = wk && !pseen[wk.id] && Date.now() - wk.at < 7 * 864e5;
+  el.classList.toggle('has', !!list.length);
+  const html = (list.length ? `<div class="hmn"><b>${list.length}</b>${list.length === 1 ? 'NEEDS YOU' : 'NEED YOU'}</div><div class="hmg">${list.slice(0, 6).map(c => { const n = S.needs.find(x => x.chatId === c.id && x.key && x.kind === 'permission'), e = chatEmoji(c); return `<div class="hmc" data-id="${c.id}"><div class="hmt">${e ? emoEl(e) : ICONS.folder}<span>${esc(splitE(c.title)[1])}</span>${isUnread(c) ? "<i></i>" : ""}<em>${ago(c.updatedAt)}</em></div><p>${esc(homeWhy(c))}</p><div class="hmb">${n ? '<button class="y">Yes</button><button class="n">No</button>' : ''}<button class="o">Open <svg viewBox="0 0 24 24"><path d="M4 12h15M13 6l6 6-6 6"/></svg></button></div></div>`; }).join('')}</div>${list.length > 6 ? `<p class="hmx">and ${list.length - 6} more in the list on the left</p>` : ''}` : '')
+    + (fresh ? `<button class="hmw">${KINDS[0].icon}<span><b>Your week is in</b> · ${esc(wk.title.replace('Your week, ', ''))}${wk.saved ? ` · <i class="wks">$${wk.saved} saved</i>` : ''}</span><u>Open →</u></button>` : '');
+  if (box._h === html) return; box._h = html; box.innerHTML = html;
+  box.querySelectorAll('.hmc').forEach(d => { const id = d.dataset.id, n = S.needs.find(x => x.chatId === id && x.key && x.kind === 'permission'); d.onclick = () => openChat(id);
+    const say = allow => async e => { e.stopPropagation(); d.querySelectorAll('button').forEach(b => b.disabled = true); await post('/api/answer', { chatId: id, key: n.key, allow }); loadNeeds(); };
+    if (n) { d.querySelector('.y').onclick = say(true); d.querySelector('.n').onclick = say(false); } });
+  const w = box.querySelector('.hmw'); if (w) w.onclick = () => { go('#/pages'); setTimeout(() => openPage(wk), 60); };
 }
 function renderHead() {
   const c = S.current, s = secOf(sec);
+  { const ph = isPhone() && view === 'chats' && !!c, tm = $('#tmenu'); document.documentElement.classList.toggle('phchat', ph); // phone chat header like LOYA
+    if (ph && tm.parentNode !== $('#top')) $('#top').appendChild(tm); else if (!ph && tm.parentNode === $('#top')) $('#top .tline').appendChild(tm); }
   $('#tmenu').hidden = $('#tfolder').hidden = !(view === 'chats' && S.current);
-  $('#title').textContent = view === 'decisions' ? 'Decisions' : view === 'skills' ? 'Skills' : view === 'tools' ? 'Tools' : view === 'apps' ? 'Apps' : view === 'settings' ? 'Settings' : view === 'team' ? 'Team' : view === 'pages' ? 'Pages' : c ? clean(c.title) : 'New chat';
+  $('#fpanel').hidden = !(view === 'chats' && S.current && store.get('hq.files')); $('#tfolder').classList.toggle('on', !$('#fpanel').hidden);
+  if (!$('#fpanel').hidden && fp.chat !== S.current.id) loadFiles(true);
+  $('#title').textContent = view === 'decisions' ? 'Decisions' : view === 'skills' ? 'Skills' : view === 'tools' ? 'Tools' : view === 'seat' ? 'Details' : view === 'apps' ? 'Apps' : view === 'settings' ? (isPhone() && setOne() ? PANES.flatMap(p => p[1]).find(p => p[0] === setOne())?.[1] || 'Settings' : 'Settings') : view === 'team' ? 'Team' : view === 'network' ? 'Network' : view === 'pages' ? 'Pages' : c ? clean(c.title) : 'New chat';
+  if (isPhone() && view === 'tools') $('#title').textContent = 'System'; toolDrop(); // like LOYA: System, with a Tools ⌄ pill (the owner 12-11)
   const p = c && S.projects.find(x => x.id === c.project);
   $('#sub').textContent = view !== 'chats' ? '' : c ? [p?.name, c.id === ceoChat()?.id ? 'CEO' : c.kind === 'ceo' ? 'Manager' : c.seat ? null : 'HQ chat', c.reportsTo && c.reportsTo !== (S.home?.owner || '') ? `reports to ${c.reportsTo}` : null].filter(Boolean).join(' · ') : `New chat in ${s?.name || ''}`;
+  if (view === 'chats' && c) {
+    const [em, nm] = splitE(c.title), nd = liveNeeds().find(n => n.chatId === c.id);
+    $('#title').innerHTML = `${em || c.kind === 'ceo' ? `<span class="hemo">${c.project === 'ceo' ? '👑' : em || '🧭'}</span>` : ''}${esc(nm)}`;
+    $('#sub').textContent = '';
+    if (nd || isWaiting(c)) $('#sub').innerHTML = `<b class="ny">Need you</b> · ${esc(short(nd?.kind === 'question' ? qWords(nd.input?.questions?.[0]?.question) || 'a question for you' : c.blocked || 'a question for you', 90))}`;
+    else { const h = topStatus(c); $('#sub').innerHTML = h; const kb = $('#sub .hkids'); if (kb) kb.onclick = e => { e.stopPropagation(); kidMenu(kb, c); }; }
+  }
+  input.placeholder = view === 'chats' && c && c.id === ceoChat()?.id ? `Tell your CEO anything` : 'Type a message'; renderCneeds();
+  renderTopBits();
   $('#model').value = c?.model || store.get('hq.model') || S.models[0]?.id;
   $('#model').hidden = view !== 'chats';
   const folders = s?.folders || [];
@@ -634,14 +1455,16 @@ function renderHead() {
   $('#project').hidden = !!c;
   if (!c) { const last = store.get('hq.project'); $('#project').value = folders.some(f => f.project === last) ? last : folders[0]?.project; }
   const st = S.status, busy = st !== 'idle';
-  $('#state').textContent = { working: 'Working…', thinking: 'Thinking…', starting: 'Starting Claude…', waiting: 'Waiting on you', queued: 'Waiting in line…' }[st] || '';
+  $('#state').textContent = ''; // what it is doing shows in the chat, never inside the text box
   $('#effort').value = c?.effort || ''; $('#effort').hidden = !c || view !== 'chats';
-  $('#pin').hidden = !c || view !== 'chats'; $('#pin').classList.toggle('on', !!c?.pinned); $('#pin').title = c?.pinned ? 'Unpin' : 'Pin (pinned chats stay on top and are never archived)';
-  $('#stop').hidden = !(busy && st !== 'waiting');
+  $('#pin').hidden = true; // pinning lives in the chat's menu $('#pin').classList.toggle('on', !!c?.pinned); $('#pin').title = c?.pinned ? 'Unpin' : 'Pin (pinned chats stay on top and are never archived)';
+  $('#stop').hidden = true; // stop lives in the send button while it works
+  $('#composer .box').classList.toggle('working', !!c && view === 'chats' && busy && st !== 'waiting');
+  sendHint();
   const app = PR.appName || 'HQ'; document.title = c ? `${clean(c.title)} · ${app}` : app;
   renderLastWord(); renderCbar();
 }
-function render() { renderRail(); renderSide(); renderHead(); renderLog(); if (view === 'team') renderTeam(); if (view === 'pages') renderPages(); }
+function render() { mapTurn(); renderRail(); renderSide(); renderHead(); renderLog(); if (view === 'team') renderTeam(); if (view === 'pages') renderPages(); }
 
 // ---------- routing ----------
 const go = h => { if ((location.hash || '') === h) route(); else location.hash = h; };
@@ -649,23 +1472,45 @@ function openChat(id) { go('#/c/' + id); $('#app').classList.remove('menu'); }
 async function open(id) {
   if (location.hash !== '#/pages' && pageOpen) { pageOpen = null; renderPageView(); }
   if (location.hash === '#/team') { view = 'team'; render(); return; }
+  if (location.hash === '#/network') { view = 'network'; render(); loadNetwork(); return; }
   if (location.hash === '#/pages') { view = 'pages'; loadPages(); render(); return; }
   if (location.hash === '#/decisions') { view = 'decisions'; render(); loadInbox(); return; }
   if (location.hash === '#/skills') { view = 'skills'; render(); loadSkills(); return; }
-  if (location.hash === '#/tools') { view = 'tools'; render(); loadTools(); return; }
+  if (location.hash.startsWith('#/tools')) { view = 'tools'; toolTab = ['keys', 'connections'].includes(location.hash.split('/')[2]) ? location.hash.split('/')[2] : 'tools'; render(); loadTools(); return; }
+  if (location.hash.startsWith('#/seat/')) { view = 'seat'; render(); loadSeat(location.hash.split('/')[2]); return; }
   if (location.hash === '#/apps') { view = 'apps'; render(); loadApps(); return; }
   if (location.hash.startsWith('#/settings')) { view = 'settings'; setPane = location.hash.split('/')[2] || setPane; render(); loadSettings(); return; }
-  view = 'chats';
+  view = 'chats'; syncDraft(id);
   if (!id) { S.current = null; S.items = []; S.live = null; S.status = 'idle'; S.lastWord = null; if (isPhone() && !phoneNew) $('#app').classList.add('menu'); phoneNew = false; render(); if (!isPhone()) $('#input').focus(); return; }
   $('#app').classList.remove('menu');
-  const r = await fetch('/api/chat/' + id).then(r => r.json()).catch(() => null);
+  // show it right away: what HQ remembers of it, or its name over a soft placeholder, and never the chat you were in before
+  const turn = ++openTurn, known = S.chats.find(c => c.id === id), had = chatMem.get(id), quick = known && S.current?.id !== id;
+  if (quick) {
+    S.current = { ...known }; S.items = had?.items || []; S.live = null; S.status = known.status || 'idle'; S.lastWord = had?.lastWord || null; lwOpen = false; S.loading = !had;
+    render(); $('#scroll').scrollTop = 1e9;
+  }
+  const r = await getChat(id);
+  if (turn !== openTurn) return; S.loading = false;
   if (!r?.chat) { location.hash = ''; return; }
+  const same = quick && had && $('#log').childElementCount && had.items.length === r.items.length && JSON.stringify(had.items.at(-1)) === JSON.stringify(r.items.at(-1)) && !r.live && S.status === r.status;
+  const sc0 = $('#scroll'), low = sc0.scrollHeight - sc0.scrollTop - sc0.clientHeight < 80;
   S.current = { ...r.chat, ...(S.chats.find(c => c.id === id) || {}) }; S.items = r.items; S.live = r.live; S.status = r.status; S.lastWord = r.lastWord; lwOpen = false;
   seen[id] = Date.now(); saveSeen(); post('/api/opened', { chatId: id });
   const owner = S.current.id === ceoChat()?.id ? null : secOfProject(S.current.project);
   if (owner && owner.id !== sec) { sec = owner.id; store.set('hq.sec', sec); }
-  render(); $('#scroll').scrollTop = 1e9; $('#input').focus();
+  if (same) { renderHead(); renderSide(); } else render();
+  if (!quick || !had || low) $('#scroll').scrollTop = 1e9;
+  if (!isPhone()) $('#input').focus();
 }
+// the last chats opened stay ready, and touching a row starts its fetch before the finger lifts
+const chatMem = new Map(), getting = new Map(); let openTurn = 0;
+function getChat(id) {
+  if (getting.has(id)) return getting.get(id);
+  const p = fetch('/api/chat/' + id).then(r => r.json()).then(r => { if (r?.chat) { chatMem.delete(id); chatMem.set(id, { items: r.items, lastWord: r.lastWord }); if (chatMem.size > 10) chatMem.delete(chatMem.keys().next().value); } return r; }).catch(() => null).finally(() => getting.delete(id));
+  getting.set(id, p); return p;
+}
+let warmT = 0; const warm = e => { const id = e.target.closest?.('[data-chat]')?.dataset.chat; clearTimeout(warmT); if (id && id !== S.current?.id) warmT = setTimeout(() => getChat(id), 70); };
+document.addEventListener('pointerdown', warm, true); for (const g of ['pointercancel', 'scroll']) document.addEventListener(g, () => clearTimeout(warmT), true);
 let phoneNew = false;
 const route = () => open((location.hash.match(/^#\/c\/([\w-]+)/) || [])[1]);
 window.addEventListener('hashchange', route);
@@ -691,12 +1536,21 @@ function connect() {
       const o = PR.openOnLaunch, last = store.get('hq.last');
       if (!location.hash) { if (o === 'ceo' && ceoChat()) location.hash = '#/c/' + ceoChat().id; else if (o === 'decisions') location.hash = '#/decisions'; else if (o === 'last' && last) location.hash = last; }
     }
-    route(); loadNeeds(); loadPages();
+    route(); loadNeeds(); loadPages(); loadAsks();
   });
+  // a page was saved again: refresh the list, and the open page if it is that one
+  es.addEventListener('shot', e => { try { gotShot(JSON.parse(e.data)); } catch {} });
+  es.addEventListener('pages', async () => {
+    const was = pageOpen && !pageOpen.link && pageOpen.id.startsWith('f:') ? pageOpen : null;
+    await loadPages(); if (view === 'chats') render();
+    const now = was && (S.pages || []).find(x => x.id === was.id);
+    if (now && pageOpen?.id === was.id && Math.round(now.at) !== Math.round(was.at)) { pageOpen = now; renderPageView(); toast('Page updated'); }
+  });
+  es.addEventListener('asks', e => { S.asks = JSON.parse(e.data); renderAsks(); clearTimeout(window._nt); window._nt = setTimeout(loadNeeds, 300); });
   es.addEventListener('sections', e => { S.sections = JSON.parse(e.data); renderRail(); renderSide(); });
   es.addEventListener('chats', e => {
     S.chats = norm(JSON.parse(e.data));
-    if (S.current) { const c = S.chats.find(x => x.id === S.current.id); if (c) { S.current = { ...S.current, ...c }; seen[c.id] = Date.now(); } }
+    if (S.current) { const c = S.chats.find(x => x.id === S.current.id); if (c) { const moved = c.updatedAt > (S.current.updatedAt || 0) || c.l === 'work'; S.current = { ...S.current, ...c }; seen[c.id] = Date.now(); if (moved && S.status === 'idle' && view === 'chats') freshen(c.id); } }
     renderRail(); renderSide(); renderHead(); if (view === 'team') renderTeam();
     clearTimeout(window._nt); window._nt = setTimeout(loadNeeds, 300);
     clearTimeout(window._na); window._na = setTimeout(loadArchived, 800);
@@ -709,28 +1563,43 @@ function connect() {
     renderLog();
   });
   es.addEventListener('delta', e => { const { chatId, text } = JSON.parse(e.data); if (chatId !== S.current?.id) return; S.live = text; renderLog(); renderLastWord(); });
-  es.addEventListener('status', e => { const { chatId, status } = JSON.parse(e.data); if (chatId !== S.current?.id) return; S.status = status; renderHead(); });
+  es.addEventListener('status', e => { const { chatId, status } = JSON.parse(e.data); if (chatId !== S.current?.id) return; const was = S.status; S.status = status; renderHead(); if (was !== status) renderLog(); });
   es.addEventListener('inbox', () => { clearTimeout(window._ib); window._ib = setTimeout(loadInbox, 200); });
+  es.addEventListener('power', e => { PWR = JSON.parse(e.data); renderPower(); if (PWR.ask) askPower(); });
   es.addEventListener('auth', e => { const on = JSON.parse(e.data).signedIn; $('#auth').hidden = on; hqSetup.onAuth(on); });
   es.addEventListener('signin', e => hqSetup.onSignin(JSON.parse(e.data).url));
   es.addEventListener('prefs', e => { PR = JSON.parse(e.data); if (ST) ST.settings = PR; applyLook(); render(); });
   es.addEventListener('thumb', () => { clearTimeout(window._th); window._th = setTimeout(loadPages, 800); });
+  es.addEventListener('rules', async () => { const r = await fetch('/api/rules').then(x => x.json()).catch(() => null); if (!r || !ST) return; ST.rules = r; if (view === 'settings' && !document.activeElement?.closest?.('#settings input, #settings textarea')) renderSettings(); });
   es.addEventListener('notice', e => toast(JSON.parse(e.data).text, 6000));
   es.addEventListener('usage', e => setRing(JSON.parse(e.data)));
 }
 setInterval(loadNeeds, 15000);
+setInterval(() => { if (S.current && view === 'chats' && S.current.l === 'work') freshen(S.current.id); }, 8000);
 setInterval(() => view === 'pages' || loadPages(), 120000);
 
 // ---------- composer ----------
 const input = $('#input');
+// each chat keeps its own unsent words (typed or spoken) until you send or delete them, also over a reload (the owner 12-13)
+let draftFor = null, draftT = 0; const DRAFTS = jget('hq.drafts', {});
+const saveDrafts = () => { clearTimeout(draftT); draftT = setTimeout(() => store.set('hq.drafts', JSON.stringify(DRAFTS)), 300); };
+const boxGet = ch => ch === draftFor ? input.value : (DRAFTS[ch] || '');
+function boxSet(ch, v) { if (ch === draftFor) { input.value = v; grow(); input.scrollTop = 1e9; try { sendState(); } catch {} } if (v.trim()) DRAFTS[ch] = v; else delete DRAFTS[ch]; saveDrafts(); }
+function syncDraft(id) {
+  id = id || ''; if (draftFor === id) return;
+  if (draftFor !== null) { if (dict) { if (dict.native) micDown(); else stopTake(); } if (input.value.trim()) DRAFTS[draftFor] = input.value; else delete DRAFTS[draftFor]; saveDrafts(); }
+  draftFor = id; input.value = DRAFTS[id] || ''; try { grow(); sendState(); } catch {}
+}
+input.addEventListener('input', () => { if (draftFor === null) return; if (input.value.trim()) DRAFTS[draftFor] = input.value; else delete DRAFTS[draftFor]; saveDrafts(); });
 const grow = () => { input.style.height = 'auto'; input.style.height = input.scrollHeight + 'px'; };
 input.addEventListener('input', grow);
 const sendState = () => $('#composer .box').classList.toggle('empty', !input.value.trim() && !$('#files').children.length);
 input.addEventListener('input', sendState); new MutationObserver(sendState).observe($('#files'), { childList: true }); setInterval(sendState, 400);
 input.addEventListener('keydown', e => {
   if (e.key !== 'Enter' || e.isComposing) return;
+  const now = PR.sendKey !== 'cmd' && (e.metaKey || e.ctrlKey) && $('#composer .box').classList.contains('working');
   const go = PR.sendKey === 'cmd' ? (e.metaKey || e.ctrlKey) : (!e.shiftKey && !e.metaKey && !e.ctrlKey);
-  if (go) { e.preventDefault(); sendNow(); }
+  if (now) { e.preventDefault(); sendNow(true); } else if (go) { e.preventDefault(); sendNow(); }
 });
 // 1, 2, 3 answer the open card (Sidebar & keys)
 document.addEventListener('keydown', e => {
@@ -740,11 +1609,166 @@ document.addEventListener('keydown', e => {
   const btn = card.classList.contains('perm') ? [card.querySelector('.yes'), card.querySelector('.al'), card.querySelector('.dn')][+e.key - 1] : card.querySelectorAll('.opt')[+e.key - 1];
   if (btn) { e.preventDefault(); btn.click(); }
 });
-async function sendNow() {
+// ---------- questions: one at a time, numbered answers, Skip and Submit ----------
+const SKIPPED = 'Skipped for now';
+const qcards = new Map(); // what is picked so far, kept while the chat redraws around it
+function questionEl(it, forChat) {
+  const cid = forChat || S.current?.id, k = `${cid}:${it.key}`; let c = qcards.get(k);
+  if (!c) {
+    c = { it, chatId: cid, i: 0, a: (it.input?.questions || []).map(() => ({ picks: [], own: '', other: false, done: false, skip: false })), el: document.createElement('div') };
+    c.el.className = 'askq'; qcards.set(k, c); drawQ(c);
+    if (!isPhone() && document.activeElement === input && !input.value) input.blur(); // so the number keys answer it
+  }
+  return c.el;
+}
+const qReady = a => !!a.picks.length || (a.other && !!a.own.trim());
+// a question can carry visual lines after its text, as LOYA's did ("num: $35 | a day || $245 | a week"): the text stays words, the lines draw as tiles
+const QVIZ = /^\s*(vs|num|table|row|chart|check|flow|callout|pic|pair|link|look):\s/;
+function qSplit(t) { const L = String(t || '').split('\n'), i = L.findIndex(l => QVIZ.test(l)); return i < 0 ? { text: String(t || ''), viz: '' } : { text: L.slice(0, i).join('\n').trim(), viz: L.slice(i).join('\n') }; }
+const qWords = t => qSplit(t).text.split(/ (?=(?:vs|num|chips|bar|list): )/)[0];
+function drawQ(c, focusOwn) {
+  const qs = c.it.input?.questions || [], q = qs[c.i], a = c.a[c.i], el = c.el; if (!q) return;
+  const left = c.a.filter(x => !x.done).length, opts = q.options || [], last = c.a.every((x, j) => j === c.i || x.done);
+  const { text: qt, viz } = qSplit(q.question), vz = viz && window.Reply?.card?.(viz);
+  el.innerHTML = `<button class="aqn"${c.shut ? '' : ' hidden'} title="Open the questions">${left === 1 ? '1 question' : `${left} questions`} waiting on you</button>
+    <div class="aqc"${c.shut ? ' hidden' : ''}>
+      <div class="aqtop"><span class="aqh">${esc(q.header || (qs.length > 1 ? `Question ${c.i + 1}` : 'Question'))}</span>
+        ${qs.length > 1 ? `<span class="aqnav"><button class="aqp" data-step="-1"${c.i ? '' : ' disabled'} title="Back">‹</button><em>${c.i + 1} of ${qs.length}</em><button class="aqp" data-step="1"${c.i < qs.length - 1 ? '' : ' disabled'} title="Next">›</button></span>` : ''}
+        <button class="aqx" title="Fold away">✕</button></div>
+      <div class="aqq">${esc(qt)}</div><div class="aqviz"></div>${q.multiSelect ? '<div class="aqm">Pick as many as you like.</div>' : ''}
+      <div class="aqo">${opts.map((o, j) => `<button class="aqr${a.picks.includes(o.label) ? ' on' : ''}${c.a[c.i].done && a.picks.includes(o.label) ? ' ok' : ''}" data-o="${j}"><i>${j + 1}</i><span><b>${esc(o.label)}</b>${o.description ? `<small>${esc(o.description)}</small>` : ''}</span></button>`).join('')}
+        <div class="aqr own${a.other ? ' on' : ''}"><i>${opts.length + 1}</i><span><b>Other</b><textarea rows="1" placeholder="Type something else"></textarea></span><button class="aqclip" title="Add a file"><svg viewBox="0 0 24 24"><path d="M20 11.5l-8.2 8.2a5 5 0 01-7-7L13 4.5a3.3 3.3 0 014.7 4.7l-8.3 8.3a1.7 1.7 0 01-2.4-2.4l7.6-7.6"/></svg></button></div></div>
+      <div class="aqf"><span class="aqk"><kbd>↑</kbd><kbd>↓</kbd> move${PR.numKeysAnswer ? ` · <kbd>1</kbd> to <kbd>${opts.length + 1}</kbd> pick` : ''}</span><em class="aqe"></em><button class="aqs">Skip</button><button class="aqgo"${qReady(a) ? '' : ' disabled'}>${last ? 'Submit' : 'Next'}</button></div></div>`;
+  if (vz) el.querySelector('.aqviz').append(vz); else el.querySelector('.aqviz').remove();
+  el.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { const n = c.i + +b.dataset.step; if (n >= 0 && n < qs.length) { c.i = n; drawQ(c); } });
+  const own = el.querySelector('.own textarea'), goB = el.querySelector('.aqgo');
+  own.value = a.own;
+  const fit = () => { own.style.height = 'auto'; own.style.height = own.scrollHeight + 'px'; };
+  const fold = () => { c.shut = !c.shut; drawQ(c); };
+  el.querySelector('.aqn').onclick = fold; el.querySelector('.aqx').onclick = fold;
+  el.querySelectorAll('[data-o]').forEach(b => b.onclick = () => pickQ(c, +b.dataset.o));
+  el.querySelector('.own').onclick = e => { if (e.target !== own) own.focus(); };
+  own.onfocus = () => { a.other = true; if (!q.multiSelect) a.picks = []; el.querySelectorAll('.aqr').forEach((r, j) => r.classList.toggle('on', r === own.closest('.aqr') || a.picks.includes(opts[j]?.label))); goB.disabled = !qReady(a); };
+  own.oninput = () => { a.own = own.value; goB.disabled = !qReady(a); fit(); };
+  // a file for the "Other" answer: saved on the Mac, its path goes in the answer
+  el.querySelector('.aqclip').onclick = e => {
+    e.stopPropagation(); const pk = document.createElement('input'); pk.type = 'file';
+    pk.onchange = async () => { const f = pk.files[0]; if (!f) return; const r = await fetch('/api/upload?name=' + encodeURIComponent(f.name), { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/octet-stream' }, body: f }).then(x => x.json()).catch(() => ({}));
+      if (!r.path) return toast(r.error || 'That file did not upload'); a.other = true; a.own = (a.own.trim() ? a.own.trim() + '\n' : '') + 'File: ' + r.path; own.value = a.own; el.querySelector('.own').classList.add('on'); goB.disabled = !qReady(a); fit(); };
+    pk.click();
+  };
+  own.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (qReady(a)) nextQ(c); } else if (e.key === 'Escape') { e.stopPropagation(); own.blur(); } };
+  el.querySelector('.aqs').onclick = () => nextQ(c, true);
+  goB.onclick = () => nextQ(c);
+  if (a.own) requestAnimationFrame(fit);
+  if (focusOwn) own.focus();
+}
+function pickQ(c, j) {
+  const q = c.it.input.questions[c.i], a = c.a[c.i], o = (q.options || [])[j];
+  if (!o) return drawQ(c, true); // the last row: type something else
+  if (q.multiSelect) a.picks = a.picks.includes(o.label) ? a.picks.filter(x => x !== o.label) : [...a.picks, o.label];
+  else { a.picks = [o.label]; a.other = false; }
+  drawQ(c);
+}
+async function nextQ(c, skip) {
+  const a = c.a[c.i]; if (c.busy || (!skip && !qReady(a))) return;
+  a.skip = !!skip; a.done = true;
+  const nx = c.a.findIndex((x, j) => j > c.i && !x.done), n2 = nx >= 0 ? nx : c.a.findIndex(x => !x.done);
+  if (n2 >= 0) { c.i = n2; return drawQ(c); }
+  const qs = c.it.input.questions, answers = {};
+  qs.forEach((q, j) => { const x = c.a[j]; answers[q.question] = x.skip ? SKIPPED : [...x.picks, ...(x.other && x.own.trim() ? [x.own.trim()] : [])].join(', '); });
+  c.busy = true;
+  // a few seconds to take it back, like LOYA: your answer shows as sending, with Undo
+  const said = qs.map((q, j) => c.a[j].skip ? 'Skipped' : answers[q.question]).filter(Boolean).join(' · ');
+  const hold = document.createElement('div'); hold.className = 'aqhold'; hold.innerHTML = `<div class="msg user">${esc(said)}</div><div class="aqhs"><span><i></i>Sending</span><button>Undo</button></div>`;
+  const kids = [...c.el.children]; kids.forEach(x => x.hidden = true); c.el.append(hold);
+  const undone = await new Promise(res => { const t = setTimeout(() => res(false), 4000); hold.querySelector('button').onclick = () => { clearTimeout(t); res(true); }; });
+  hold.remove(); kids.forEach(x => x.hidden = false);
+  if (undone) { c.busy = false; qs.forEach((q, j) => { c.a[j].done = false; c.a[j].skip = false; }); c.i = 0; return drawQ(c); }
+  const b = c.el.querySelector('.aqgo'); if (b) { b.disabled = true; b.textContent = 'Sending…'; }
+  const r = await post('/api/answer', { chatId: c.chatId, key: c.it.key, ...(c.a.every(x => x.skip) ? { allow: false, note: 'skipped this for now. Carry on without it, and do not ask again unless it blocks you' } : { allow: true, answers }) }).catch(() => null);
+  c.busy = false;
+  if (r?.ok) return;
+  a.done = false; drawQ(c); c.el.querySelector('.aqe').textContent = /restarted/.test(r?.error || '') ? 'This chat restarted. Type your answer below instead.' : /already/.test(r?.error || '') ? 'Already answered.' : "That didn't send. Try again.";
+}
+// a question you answered sits on your side like a message; one you never answered stays as a quiet list
+function askedEl(it) {
+  const qs = it.input?.questions || [], d = document.createElement('div'), no = it.answer === 'expired', typed = !!it.typed, skip = /^no\b/.test(it.answer || '') && !it.answers;
+  const said = q => it.answers?.[q.question] ?? (qs.length === 1 ? it.answer : (q.options || []).filter(o => String(it.answer || '').includes(o.label)).map(o => o.label).join(', '));
+  if (no || typed || skip) {
+    d.className = 'asked';
+    d.innerHTML = `<div class="adh"><i>?</i>ASKED ${qs.length === 1 ? 'A QUESTION' : qs.length + ' QUESTIONS'}<em>${no ? 'No answer' : typed ? 'You typed a reply' : 'Skipped'}</em></div>` + qs.map(q => `<div class="adq">${q.header ? `<u>${esc(q.header)}</u>` : ''}<span>${esc(qWords(q.question))}</span><div>${(q.options || []).map(o => `<s>${esc(o.label)}</s>`).join('')}</div></div>`).join('');
+    return d;
+  }
+  d.className = 'ansd';
+  d.innerHTML = `<div class="ansc"><div class="ansh">✓ Answered</div>${qs.map(q => {
+    const v = String(said(q) || ''), opts = q.options || [], on = opts.filter(o => v === o.label || (q.multiSelect && v.split(', ').includes(o.label))), off = opts.filter(o => !on.includes(o)), own = on.length ? '' : v;
+    const line = (o, yes) => `<div class="ansr${yes ? ' on' : ''}"><i>${yes ? '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' : ''}</i><span><b>${esc(o.label)}</b>${o.description ? `<small>${esc(o.description)}</small>` : ''}</span></div>`;
+    return `<div class="ansq"><p>${esc(qWords(q.question))}</p>${on.map(o => line(o, true)).join('')}${own ? line({ label: own }, own !== SKIPPED) : ''}${off.length ? `<details><summary>${off.length} other option${off.length === 1 ? '' : 's'} <em>›</em></summary>${off.map(o => line(o)).join('')}</details>` : ''}</div>`; }).join('')}</div>${it.at ? `<div class="anst">${clock(it.at)}</div>` : ''}`;
+  return d;
+}
+// answers that came back as a message ("the owner answered your question card: - question → answer") become the same card
+const qnorm = t => String(t || '').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 60);
+const ANSMSG = /^\S+ answered your question cards?:\s*\n/;
+function answeredParts(t) { return t.replace(ANSMSG, '').split(/\n(?=- )/).map(x => { const c = x.replace(/^- /, ''), i = c.lastIndexOf('→'); return i < 0 ? null : { q: c.slice(0, i).trim(), a: c.slice(i + 1).trim() }; }).filter(Boolean); }
+function answeredEl(it, past) {
+  const parts = answeredParts(it.text), answers = {}; if (!parts.length) return null;
+  const questions = parts.map(x => { const k = qnorm(x.q); let hit;
+    for (const t of past) if (t.name === 'AskUserQuestion' || t.kind === 'ask') for (const q of t.input?.questions || []) { const n = qnorm(q.question); if (n && (k.startsWith(n) || n.startsWith(k))) hit = q; }
+    const q = hit ? { ...hit, question: x.q.split(/ (?=(?:vs|num|chips|bar|list): )/)[0] } : { question: x.q, options: [] }; answers[q.question] = x.a; return q; });
+  return askedEl({ input: { questions }, answers, answer: parts.map(x => x.a).join(', '), at: it.at });
+}
+// the same thing read back from the chat's saved history
+function askedFrom(t) {
+  const qs = t.input?.questions || [], r = String(t.result || ''), answers = {};
+  for (const q of qs) { const k = `"${q.question}"="`, i = r.indexOf(k); if (i < 0) continue; const rest = r.slice(i + k.length), m = rest.match(/"(?=[,.]? ?(?:"|You can|selected|notes|user notes|$)|\.)/); answers[q.question] = rest.slice(0, m ? m.index : 200); }
+  return Object.keys(answers).length ? { input: t.input, answers, answer: Object.values(answers).join(', '), at: t.at } : { input: t.input, answer: 'expired' };
+}
+// arrows, numbers and Enter answer the open question
+const openQ = () => { const it = view === 'chats' && S.items.findLast?.(x => x.kind === 'ask' && !x.answered); return it && it.tool === 'AskUserQuestion' ? qcards.get(`${S.current?.id}:${it.key}`) : null; };
+document.addEventListener('keydown', e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.isComposing || e.defaultPrevented && e.key !== 'Enter' || $('#modal')) return;
+  const f = document.activeElement; if (f && f !== document.body && !(f === input && !input.value) && !(f.closest('.askq') && f.tagName === 'BUTTON')) return;
+  const c = openQ(); if (!c || c.shut || !c.el.isConnected) return;
+  const q = c.it.input.questions[c.i], a = c.a[c.i], n = (q.options || []).length;
+  if (/^[1-9]$/.test(e.key) && PR.numKeysAnswer && +e.key <= n + 1) { e.preventDefault(); if (f === input) input.blur(); pickQ(c, +e.key - 1); }
+  else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && !q.multiSelect) { const at = q.options.findIndex(o => a.picks.includes(o.label)), to = e.key === 'ArrowDown' ? (at < 0 ? 0 : Math.min(n - 1, at + 1)) : (at < 0 ? n - 1 : Math.max(0, at - 1)); e.preventDefault(); pickQ(c, to); }
+  else if (e.key === 'Enter' && f?.tagName !== 'BUTTON' && qReady(a)) { e.preventDefault(); nextQ(c); }
+});
+// scrolled away from what it needs: a small button takes you back
+const needUp = document.createElement('button'); needUp.id = 'needup'; needUp.innerHTML = '<i></i>Needs your input'; needUp.hidden = true; $('#composer').prepend(needUp);
+const openCard = () => view === 'chats' ? [...$$('#log .askq, #log .card.perm')].pop() : null;
+function showNeedUp() { const el = openCard(), sc = $('#scroll'); if (!el) { needUp.hidden = true; return; } const r = el.getBoundingClientRect(), v = sc.getBoundingClientRect(); needUp.hidden = r.top < v.bottom - 60 && r.bottom > v.top + 60; }
+needUp.onclick = () => openCard()?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+$('#scroll').addEventListener('scroll', showNeedUp, { passive: true });
+// scrolled up: a round arrow takes you down, and a pill says a new reply came in
+let lastSig = '';
+const jumpDown = document.createElement('button'); jumpDown.id = 'jumpdown'; jumpDown.title = 'Jump to the latest'; jumpDown.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>'; jumpDown.hidden = true; $('#composer').prepend(jumpDown);
+const newReply = document.createElement('button'); newReply.id = 'newreply'; newReply.innerHTML = '<i></i>New reply <b>↓</b>'; newReply.hidden = true; $('#composer').prepend(newReply);
+const toBottom = () => { const sc = $('#scroll'); sc.scrollTo({ top: sc.scrollHeight, behavior: 'smooth' }); newReply.hidden = true; };
+jumpDown.onclick = newReply.onclick = toBottom;
+function jumpShow() { const sc = $('#scroll'), far = sc.scrollHeight - sc.scrollTop - sc.clientHeight; jumpDown.hidden = view !== 'chats' || far < 320 || !newReply.hidden; if (far < 80) newReply.hidden = true; }
+$('#scroll').addEventListener('scroll', jumpShow, { passive: true });
+// while it works: what Enter does, and the stop button sits where send was
+function sendHint() {
+  let h = $('#sendhint'); if (!h) { h = document.createElement('span'); h.id = 'sendhint'; $('#cbar').insertBefore(h, $('#cbar .gap')?.nextSibling || null); }
+  const on = $('#composer .box').classList.contains('working') && PR.sendKey !== 'cmd';
+  h.hidden = !on; if (on) h.innerHTML = PR.msgWhileWorking === 'now' ? '<kbd>↵</kbd> goes in now' : '<kbd>↵</kbd> after this turn · <kbd>⌘↵</kbd> send now';
+}
+// scrolling up brings the older messages in by itself (the button stays as a backup)
+let olderBusy = 0;
+function autoOlder() {
+  const sc = $('#scroll'), b = view === 'chats' && $('#log .olderm button'); if (!b || b.disabled || sc.scrollTop > Math.max(900, sc.clientHeight) || Date.now() < olderBusy) return;
+  olderBusy = Date.now() + 1200; b.click(); setTimeout(autoOlder, 1300);
+}
+$('#scroll').addEventListener('scroll', autoOlder, { passive: true });
+async function sendNow(now) {
+  if (dict?.native) { const d = dict; micDown(); for (let i = 0; i < 100 && dict === d; i++) await sleep(50); } else if (dict) stopTake();
+  while (voiceWait) await voiceWait; // the last words you said go in before it sends
   let text = input.value.trim(); if (!text && !attached.length) return;
   if (attached.length) { text = (text || 'Look at these files.') + '\n\nFiles I attached:\n' + attached.map(f => '- ' + f.path).join('\n'); attached = []; renderFiles(); }
-  input.value = ''; grow();
-  if (S.current) { if (S.current.done) post('/api/done', { chatId: S.current.id, done: false }); await post('/api/send', { chatId: S.current.id, text }); }
+  input.value = ''; grow(); store.set('hq.take', ''); delete DRAFTS[draftFor ?? '']; store.set('hq.drafts', JSON.stringify(DRAFTS));
+  if (S.current) { if (S.current.done) post('/api/done', { chatId: S.current.id, done: false }); await post('/api/send', { chatId: S.current.id, text, ...(now === true ? { now: true } : {}) }); }
   else {
     const r = await post('/api/new', { project: $('#project').value, model: $('#model').value, text });
     if (r.chat) openChat(r.chat.id);
@@ -777,7 +1801,7 @@ document.addEventListener('scroll', hideTip, true);
 const GLINT = '.row1, .tile, .rb, .me, .card, .dcard, .box, .srow, .sk, .secbox, .pcard, .ni, .lwpill, .lwbox, .sbtn, #side, #pageside, .mcard';
 let glintRaf = 0, gx = 0, gy = 0, glinting = [];
 document.addEventListener('mousemove', e => {
-  gx = e.clientX; gy = e.clientY; if (glintRaf) return;
+  gx = e.clientX; gy = e.clientY; if (glintRaf || isPhone()) return;
   glintRaf = requestAnimationFrame(() => {
     glintRaf = 0; if (document.documentElement.dataset.bg !== 'glass') return;
     const t = document.elementFromPoint(gx, gy), els = [];
@@ -1045,7 +2069,7 @@ function suWire(el) {
   }
   el.querySelectorAll('[data-known]').forEach(b => b.onclick = () => { const K = SU.known; K[b.dataset.known] = !K[b.dataset.known]; K.touched = true; K.error = ''; suShow(); });
   if (q('#supaste')) q('#supaste').oninput = e => { SU.known.text = e.target.value; };
-  if (q('#sucopy')) q('#sucopy').onclick = async () => { try { await navigator.clipboard.writeText(SU.scan?.copyPrompt || ''); } catch { const t = document.createElement('textarea'); t.value = SU.scan?.copyPrompt || ''; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); } SU.copied = true; suShow(); };
+  if (q('#sucopy')) q('#sucopy').onclick = async () => { await hqCopy(SU.scan?.copyPrompt || ''); SU.copied = true; suShow(); };
   if (q('#suexp')) q('#suexp').onchange = e => { SU.known.file = e.target.files[0] || null; suShow(); };
   if (q('#suknowgo')) q('#suknowgo').onclick = async () => {
     const K = SU.known, paste = K.paste ? K.text.trim() : '';
@@ -1079,12 +2103,12 @@ function suWireBtns(el) { el.querySelectorAll('[data-next]').forEach(b => b.oncl
 let attached = [], USE = null;
 function renderFiles() {
   const box = $('#files'); box.hidden = !attached.length;
-  box.innerHTML = attached.map((f, i) => `<span class="fchip${f.up ? ' up' : ''}">${/^image\//.test(f.type) && f.url ? `<img src="${f.url}">` : '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/></svg>'}<b>${esc(f.name)}</b><button data-rmf="${i}" title="Remove">×</button></span>`).join('');
+  box.innerHTML = attached.map((f, i) => `<span class="fchip${f.up ? ' up' : ''}">${/^image\//.test(f.type) && f.url ? `<img src="${f.url}">` : '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/></svg>'}<b>${esc(f.name)}</b>${f.size ? `<em class="fsz">${fsize(f.size)}</em>` : ''}<button data-rmf="${i}" title="Remove">×</button></span>`).join('');
   box.querySelectorAll('[data-rmf]').forEach(b => b.onclick = () => { attached.splice(+b.dataset.rmf, 1); renderFiles(); });
 }
 async function addFiles(list) {
   for (const file of list) {
-    const f = { name: file.name, type: file.type, up: true, url: /^image\//.test(file.type) ? URL.createObjectURL(file) : '' };
+    const f = { name: file.name, type: file.type, size: file.size, up: true, url: /^image\//.test(file.type) ? URL.createObjectURL(file) : '' };
     attached.push(f); renderFiles();
     try {
       const r = await fetch('/api/upload?name=' + encodeURIComponent(file.name), { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/octet-stream' }, body: file }).then(x => x.json());
@@ -1095,9 +2119,24 @@ async function addFiles(list) {
 }
 $('#plus').onclick = () => $('#filepick').click();
 $('#filepick').onchange = e => { addFiles([...e.target.files]); e.target.value = ''; };
-$('#composer').addEventListener('dragover', e => { if (e.dataTransfer?.types?.includes('Files')) { e.preventDefault(); $('#composer').classList.add('drop'); } });
-$('#composer').addEventListener('dragleave', () => $('#composer').classList.remove('drop'));
-$('#composer').addEventListener('drop', e => { $('#composer').classList.remove('drop'); if (e.dataTransfer?.files?.length) { e.preventDefault(); addFiles([...e.dataTransfer.files]); } });
+// drop a file anywhere on the chat: the chat glows and says where it goes
+const dropPill = document.createElement('div'); dropPill.id = 'droppill'; dropPill.hidden = true; document.body.append(dropPill);
+let dropT = 0;
+const dropOff = () => { $('#main').classList.remove('dropping'); dropPill.hidden = true; };
+$('#main').addEventListener('dragover', e => {
+  if (view !== 'chats' || !e.dataTransfer?.types?.includes('Files')) return; e.preventDefault(); clearTimeout(dropT); dropT = setTimeout(dropOff, 250);
+  if (dropPill.hidden) { const r = $('#main').getBoundingClientRect(); dropPill.innerHTML = `<b>Drop it in</b><span>Let go to add it to ${esc(S.current ? clean(S.current.title) : 'a new chat')}</span>`; dropPill.style.left = r.left + r.width / 2 + 'px'; dropPill.style.top = r.top + 18 + 'px'; dropPill.hidden = false; $('#main').classList.add('dropping'); }
+});
+$('#main').addEventListener('drop', e => { dropOff(); if (view === 'chats' && e.dataTransfer?.files?.length) { e.preventDefault(); addFiles([...e.dataTransfer.files]); input.focus(); } });
+// a screenshot you just took on this Mac goes into the open chat's box (you can take it out with its x)
+const shotPill = document.createElement('div'); shotPill.id = 'shotpill'; shotPill.hidden = true; document.body.append(shotPill);
+function gotShot(d) {
+  if (isPhone() || document.visibilityState !== 'visible' || view !== 'chats' || !d?.path || attached.some(f => f.path === d.path)) return;
+  attached.push({ name: base(d.path), type: 'image/png', path: d.path, url: mediaUrl(d.path) }); renderFiles();
+  const r = $('#main').getBoundingClientRect(); shotPill.innerHTML = `<img src="${esc(mediaUrl(d.path))}" alt=""><span><b>Added</b> · 1 photo</span><i>✓</i>`;
+  shotPill.style.left = r.left + r.width / 2 + 'px'; shotPill.style.top = r.top + 18 + 'px'; shotPill.hidden = false; shotPill.classList.remove('bye');
+  clearTimeout(gotShot.t); gotShot.t = setTimeout(() => { shotPill.classList.add('bye'); setTimeout(() => { shotPill.hidden = true; }, 300); }, 2600);
+}
 input.addEventListener('paste', e => { const fs2 = [...(e.clipboardData?.files || [])]; if (fs2.length) { e.preventDefault(); addFiles(fs2); } });
 function renderCbar() {
   const c = S.current, pid = c ? c.project : $('#project').value, p = S.projects.find(x => x.id === pid);
@@ -1110,6 +2149,19 @@ function renderCbar() {
   const u = USE || ST?.usage, w = pct(u?.week), h = pct(u?.fiveHour);
   $('#cring').style.setProperty('--p', w); $('#cring').classList.toggle('hot', w >= 80);
   $('#cring').dataset.tip = u ? `This week ${w}% · 5-hour ${h}%` : 'Usage shows after your next message';
+  $('#cpct').textContent = u ? w + '%' : '';
+  phoneBox();
+}
+// Phone message box like LOYA (the owner 12-11): one rounded box, words on top, and + / model / effort / usage / mic inside it.
+// On a wide screen the model, effort and usage go back under the box.
+// the phone box stays one line (+, words, usage %, mic) until you tap in or there is something in it
+function boxCompact() { const bx = $('#composer .box'); if (bx) bx.classList.toggle('compact', isPhone() && document.activeElement !== input && !input.value && !attached.length); }
+input.addEventListener('focus', () => boxCompact()); input.addEventListener('blur', () => setTimeout(boxCompact, 150)); input.addEventListener('input', () => boxCompact());
+function phoneBox() {
+  boxCompact();
+  const row = $('#composer .box .row'), bar = $('#cbar'), ph = isPhone(), parts = [$('#cmodel'), $('#ceffort'), $('#cring'), $('#cpct')];
+  if (ph && $('#cmodel').parentNode !== row) { const at = $('#plus').nextSibling; parts.forEach(p => row.insertBefore(p, at)); }
+  if (!ph && $('#cmodel').parentNode !== bar) parts.forEach(p => bar.appendChild(p));
 }
 $('#cmodel').onchange = e => { $('#model').value = e.target.value; $('#model').dispatchEvent(new Event('change')); };
 $('#ceffort').onchange = e => { $('#effort').value = e.target.value; $('#effort').dispatchEvent(new Event('change')); };
@@ -1146,109 +2198,153 @@ for (const [id, title] of [['#cmodel', 'Model'], ['#ceffort', 'Effort']]) {
 }
 $('#project').addEventListener('change', () => renderCbar());
 
-// ---------- voice in (live dictation in the Mac app, whisper elsewhere; Haiku tidies take-backs) ----------
-let dict = null, recClock = 0;
-let lastBar = 3;
-function bar(v) { const bars = $('#bars'), i = document.createElement('i'); lastBar = lastBar * .45 + Math.max(3, Math.min(22, v)) * .55; i.style.height = lastBar.toFixed(1) + 'px'; bars.appendChild(i); while (bars.children.length > 90) bars.firstChild.remove(); }
+// ---------- voice in: every bit of sound goes to the Mac as you talk, is kept there, and turns into words sentence by sentence (server/voice.mjs) ----------
+let dict = null, recClock = 0, voiceWait = null;
+// LOYA-style: a short row of thin bars on the right; quiet moments are dots. Newest on the right.
+const NBARS = 22; let levels = [];
+function bar(v) {
+  const bars = $('#bars'); if (!bars) return;
+  if (bars.children.length !== NBARS) bars.innerHTML = '<i></i>'.repeat(NBARS);
+  levels.push(Math.max(0, Math.min(1, (v - 2) / 18))); if (levels.length > NBARS) levels.shift();
+  const pad = NBARS - levels.length;
+  [...bars.children].forEach((el, i) => { const l = i < pad ? 0 : levels[i - pad]; el.style.height = l < 0.08 ? '2px' : (4 + l * 16).toFixed(1) + 'px'; el.classList.toggle('q', l < 0.08); });
+}
 function recUI(on) {
   $('#rec').hidden = !on; $('#mic').classList.toggle('rec', on);
+  $('#composer .box').classList.toggle('recording', on); input.classList.toggle('hearing', on);
   clearInterval(recClock); recClock = 0;
-  if (on) { $('#bars').innerHTML = ''; lastBar = 3; }
+  if (on) { levels = []; bar(0); levels = []; }
 }
-async function tidy(prefix, raw) {
-  if (!raw.trim()) return;
-  input.value = prefix + raw; grow();
-  if (ST?.settings?.tidyDictation === false) { input.focus(); return; }
-  const shown = input.value;
-  $('#mic').classList.add('busy'); $('#state').textContent = 'Tidying what you said…';
-  try { const r = await post('/api/cleanup', { text: raw }); if (r.text && input.value === shown) { input.value = prefix + r.text; grow(); } }
-  finally { $('#mic').classList.remove('busy'); renderHead(); input.focus(); }
+// the x: stop and leave the box as it was (the recording itself is still kept 14 days in Settings > Phone & voice)
+$('#reccancel').onclick = e => { e.preventDefault(); const t = dict; if (!t) return; t.cancel = true; boxSet(t.chat ?? draftFor ?? '', t.prefix ? t.prefix.trimEnd() : ''); sendState?.(); if (t.native) { t.asked = true; window.webkit.messageHandlers.hq.postMessage({ cmd: 'dictStop' }); } else stopTake(); };
+const dictWords = () => [...new Set([S.home?.owner, ...(S.home?.words || []), 'HQ', 'Claude', 'Loya', ...S.projects.map(p => p.name), ...S.sections.map(x => x.name), ...S.chats.filter(c => c.seat).map(c => clean(c.title))])].slice(0, 100);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const vpost = (p, body) => fetch('/api/voice/' + p, { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/octet-stream' }, body, signal: AbortSignal.timeout(120000) }).then(r => r.json());
+function newTake(kind) {
+  const id = 't' + Date.now().toString(36) + [...crypto.getRandomValues(new Uint8Array(6))].map(x => x.toString(16).padStart(2, '0')).join('');
+  const t = { kind, id, chat: draftFor ?? '', prefix: input.value.trim() ? input.value.trimEnd() + ' ' : '', shown: input.value, blob: new Blob([]), have: 0, heard: Date.now() };
+  store.set('hq.take', JSON.stringify({ id, prefix: t.prefix, chat: t.chat }));
+  post('/api/voice/begin', { id, words: dictWords() }).catch(() => {});
+  t.timer = setInterval(() => { feed(t); if (t.kind === 'mic' && dict === t && Date.now() - t.heard > 3000) t.kick?.(); }, 350);
+  return t;
 }
-const dictWords = () => [...new Set([S.home?.owner, ...(S.home?.words || []), 'HQ', 'Claude', ...S.projects.map(p => p.name), ...S.sections.map(x => x.name), ...S.chats.filter(c => c.seat).map(c => clean(c.title))])].slice(0, 100);
-window.hqDict = {
-  started() {},
-  // live words as he speaks; if Apple's engine restarts after a pause, keep what came before
-  recfile(f) { if (!dict) return; dict.file = f; clearInterval(recClock); recClock = setInterval(liveWhisper, 900); },
-  partial(t) {
-    if (!dict) return;
-    if (dict.wtext) { dict.last = t; return; }
-    const last = dict.last || '';
-    if (last && t.length < last.length * 0.5 && !t.startsWith(last.slice(0, 12))) dict.base = (dict.base || '') + last + ' ';
-    dict.last = t; input.value = dict.prefix + (dict.base || '') + t; grow(); input.scrollTop = 1e9;
-  },
-  level(v) { if (dict) bar(v * 60); },
-  recorded(file) { if (dict) dict.file = file; },
-  // the final text comes from whisper on the saved audio (more accurate); Apple's words are the fallback
-  async final(t) {
-    const d = dict; dict = null; recUI(false); if (!d) return;
-    let text = d.wtext || (d.base || '') + (t || d.last || '');
-    input.value = d.prefix + text; grow();
-    if (d.file) {
-      $('#mic').classList.add('busy'); $('#state').textContent = 'Getting every word…';
-      while (d.wbusy) await new Promise(r => setTimeout(r, 50));
-      try { const r = await post('/api/transcribe-file', { file: d.file, words: dictWords() }); if (r.text) text = r.text; } catch {}
-    }
-    $('#mic').classList.remove('busy'); tidy(d.prefix, text);
-  },
-  error(msg) { const d = dict; dict = null; recUI(false); $('#mic').classList.remove('busy'); if (d) input.value = d.prefix.trimEnd(); if (msg) alert(msg); },
-};
-async function liveWhisper() {
-  const d = dict; if (!d?.native || !d.file || d.wbusy) return;
-  d.wbusy = true;
-  try {
-    const r = await post('/api/transcribe-file', { file: d.file, live: 1, words: dictWords() });
-    if (dict === d && r.text) { d.wtext = r.text; input.value = d.prefix + r.text; grow(); input.scrollTop = 1e9; }
-  } catch {} finally { d.wbusy = false; }
+// words into the box. Anything you type after them stays; if you changed the words themselves, your version wins
+function showWords(t, text) {
+  if (!text || t.cancel) return; const want = t.prefix + text, ch = t.chat ?? draftFor ?? '', cur = boxGet(ch); let v;
+  if (cur === t.shown) v = want;
+  else if (t.shown && cur.startsWith(t.shown)) v = want + cur.slice(t.shown.length);
+  else { t.apart = true; return; }
+  t.apart = false; t.shown = want; boxSet(ch, v); // into the chat you were talking to, even if you've opened another one since
 }
-let rec = null;
+function gotSound(t, c) {
+  t.blob = new Blob([t.blob, c]); t.heard = Date.now();
+  const v = new Int16Array(c.buffer, c.byteOffset, c.byteLength >> 1), step = 1600;
+  if (dict === t) for (let i = 0; i < v.length; i += step) { let p = 0; for (let k = i; k < Math.min(i + step, v.length); k++) p = Math.max(p, Math.abs(v[k])); bar(p / 560); }
+}
+// the Mac says how much it has; everything past that is sent again until it lands
+async function feed(t) {
+  if (t.sending || t.have >= t.blob.size) return true; t.sending = true;
+  try { const r = await vpost(`chunk?id=${t.id}&at=${t.have}`, t.blob.slice(t.have, t.have + 2e6)); if (typeof r.have === 'number') { t.have = r.have; t.misses = 0; } if (r.error) t.misses = 99; if (dict === t) showWords(t, r.text); return true; }
+  catch { t.misses = (t.misses || 0) + 1; return false; } finally { t.sending = false; }
+}
+async function endTake(t) {
+  for (let i = 0; i < 400 && (t.have < t.blob.size || t.sending); i++) { const ok = await feed(t); if (t.misses >= 99) break; if (!ok || t.sending) await sleep(ok ? 30 : Math.min(3000, 300 * t.misses)); }
+  clearInterval(t.timer);
+  let r = null;
+  for (let i = 0; i < 5; i++) { try { r = await vpost(`finish?id=${t.id}&len=${t.blob.size}`, ''); if (typeof r.have === 'number') { t.have = r.have; for (let k = 0; k < 20 && t.have < t.blob.size; k++) await feed(t); continue; } if (!r.error) break; } catch { r = null; } await sleep(500 * (i + 1)); }
+  if (r?.text) showWords(t, r.text);
+  if (r && !r.error) { store.set('hq.take', ''); if (t.apart && r.text) toast('All your words are saved in Settings > Phone & voice', 5000); }
+  else toast('Your recording is safe on the Mac. Get it back in Settings > Phone & voice.', 7000);
+}
+async function stopTake(why) {
+  const t = dict; if (!t) return; dict = null; recUI(false); if (why) toast(why, 5000); input.focus();
+  let done; const me = voiceWait = new Promise(r => done = r);
+  try { await t.halt?.(); await endTake(t); } finally { done(); if (voiceWait === me) voiceWait = null; }
+}
+// HQ closed or reloaded while you were talking: finish that recording and put the words back
+setTimeout(async () => {
+  const x = jget('hq.take', null); if (!x?.id || dict) return;
+  try { const r = await vpost(`finish?id=${x.id}&len=0`, ''); if (r.error && !r.kept) { store.set('hq.take', ''); return; } if (r.text && !dict) { store.set('hq.take', ''); const ch = x.chat ?? draftFor ?? '', cur = boxGet(ch); if (!cur.includes(r.text)) { boxSet(ch, (cur.trim() ? cur.trimEnd() + ' ' : x.prefix || '') + r.text); toast('Got your last recording back', 4000); } } else if (!r.error) store.set('hq.take', ''); } catch {}
+}, 2500);
 function micDown() {
   window.speechSynthesis?.cancel();
-  if (dict) {
-    if (dict.native) { window.webkit.messageHandlers.hq.postMessage({ cmd: 'dictStop' }); $('#mic').classList.add('busy'); } else stopRec();
-    return;
-  }
-  if (native) { dict = { native: true, prefix: input.value.trim() ? input.value.trimEnd() + ' ' : '' }; recUI(true); window.webkit.messageHandlers.hq.postMessage({ cmd: 'dictStart', words: dictWords() }); }
-  else startRec();
+  if (dict) { if (dict.native) { dict.asked = true; window.webkit.messageHandlers.hq.postMessage({ cmd: 'dictStop' }); } else stopTake(); return; }
+  if (phoneMic || macMic) startPhone(); else startMic();
 }
-async function startRec() {
-  dict = { native: false, prefix: input.value.trim() ? input.value.trimEnd() + ' ' : '' };
-  let stream;
-  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } }); }
-  catch { dict = null; alert('HQ needs microphone access. Allow it in System Settings > Privacy & Security > Microphone.'); return; }
-  const mime = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm'].find(m => window.MediaRecorder?.isTypeSupported?.(m)) || '';
-  const mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-  const chunks = []; mr.ondataavailable = e => e.data.size && chunks.push(e.data);
-  const ctx = new AudioContext(), an = ctx.createAnalyser(); an.fftSize = 512;
-  ctx.createMediaStreamSource(stream).connect(an);
-  const buf = new Uint8Array(an.fftSize);
-  rec = { mr, stream, ctx, chunks, raf: 0 };
-  recUI(true);
-  const tick = () => { an.getByteTimeDomainData(buf); let p = 0; for (const v of buf) p = Math.max(p, Math.abs(v - 128)); bar(p / 2.2); rec && (rec.raf = requestAnimationFrame(tick)); };
-  tick(); mr.start(250);
-  // live words: every 2.5s whisper reads what has been said so far (no tidy), shown in the box
-  rec.live = setInterval(async () => {
-    if (!rec || rec.liveBusy || !rec.chunks.length) return;
-    rec.liveBusy = true; const me = rec;
-    try {
-      const blob = new Blob(me.chunks, { type: me.mr.mimeType || 'audio/webm' });
-      const r = await fetch('/api/transcribe?quick=1', { method: 'POST', headers: { 'x-hq': '1', 'content-type': blob.type }, body: blob }).then(x => x.json());
-      if (rec === me && dict && r.text) { input.value = dict.prefix + r.text; grow(); input.scrollTop = 1e9; }
-    } catch {} finally { me.liveBusy = false; }
-  }, 2500);
-}
-async function stopRec() {
-  const r = rec, d = dict; rec = null; dict = null; if (!r) return;
-  cancelAnimationFrame(r.raf); clearInterval(r.live);
-  await new Promise(res => { r.mr.onstop = res; r.mr.stop(); });
-  r.stream.getTracks().forEach(t => t.stop()); r.ctx.close();
-  recUI(false); $('#mic').classList.add('busy');
+async function startMic() {
+  const t = dict = newTake('mic'); recUI(true);
+  let stream, ctx;
+  const inTime = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('slow'); })]);
   try {
-    const blob = new Blob(r.chunks, { type: r.mr.mimeType || 'audio/webm' });
-    const res = await fetch('/api/transcribe', { method: 'POST', headers: { 'x-hq': '1', 'content-type': blob.type }, body: blob }).then(x => x.json());
-    if (res.error) { alert(res.error); if (d) input.value = d.prefix.trimEnd(); } else if (res.text) { input.value = (d?.prefix || '') + res.text; grow(); input.focus(); }
-  } finally { $('#mic').classList.remove('busy'); }
+    ctx = new AudioContext(); ctx.resume().catch(() => {}); // made inside the tap, so it is allowed to run
+    const ask = navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: true, autoGainControl: true } });
+    ask.then(x => { if (!stream) { stream = x; if (dict !== t) x.getTracks().forEach(k => k.stop()); } }, () => {});
+    stream = native ? await inTime(ask, 6000) : await ask;
+    await inTime(ctx.audioWorklet.addModule('/mic.js'), 4000); ctx.resume().catch(() => {});
+    const node = new AudioWorkletNode(ctx, 'hq-mic'), mute = ctx.createGain(); mute.gain.value = 0;
+    ctx.createMediaStreamSource(stream).connect(node); node.connect(mute).connect(ctx.destination);
+    let ended; const last = new Promise(r => ended = r);
+    node.port.onmessage = e => { if (e.data === 'end') ended(); else gotSound(t, e.data); };
+    t.halt = async () => { node.port.postMessage('end'); await Promise.race([last, sleep(400)]); stream.getTracks().forEach(x => x.stop()); ctx.close().catch(() => {}); };
+    t.kick = () => { ctx.resume().catch(() => {}); if (dict === t && Date.now() - t.heard > 8000) stopTake('The microphone went quiet, so HQ stopped. Everything up to here is kept.'); };
+    stream.getTracks()[0].onended = () => { if (dict === t) stopTake('The microphone was cut off. Everything up to here is kept.'); };
+    t.heard = Date.now();
+    if (dict !== t) t.halt();
+  } catch (e) {
+    stream?.getTracks().forEach(x => x.stop()); ctx?.close?.().catch(() => {}); clearInterval(t.timer); store.set('hq.take', '');
+    if (dict !== t) return;
+    if (native) return startNative(t.prefix);
+    dict = null; recUI(false); alert(micHelp(e));
+  }
 }
+// The iPhone app records with the iPhone's own mic: iOS gives web pages the mic only over https, and HQ reaches the phone over http.
+// The app answers by calling window.hqMic with 16 kHz sound as it comes in.
+// The Mac app does the same: its web view's own mic sent only silence.
+const hqApp = !!window.webkit?.messageHandlers?.hqp, phoneMic = hqApp && !!window.hqPhoneMic, macMic = native && !!window.hqMacMic;
+const tellPhone = cmd => (hqApp ? window.webkit.messageHandlers.hqp : window.webkit.messageHandlers.hq).postMessage({ cmd });
+let phoneTake = null, phoneEnd = null;
+function startPhone() { dict = phoneTake = newTake('phone'); tellPhone('micStart'); }
+window.hqMic = {
+  started() { const t = phoneTake; if (!t || dict !== t) return; recUI(true); t.halt = () => new Promise(res => { phoneEnd = res; tellPhone('micStop'); setTimeout(res, 2000); }); },
+  chunk(b64) { if (phoneTake) gotSound(phoneTake, Uint8Array.from(atob(b64), x => x.charCodeAt(0))); },
+  // the app has sent everything: either we asked it to stop, or a call or leaving HQ ended it
+  ended() { if (phoneEnd) { phoneEnd(); phoneEnd = null; } else if (dict && dict === phoneTake) { dict.halt = null; stopTake(); } },
+  failed(msg) { const t = phoneTake; phoneTake = null; if (t && t.blob.size) { t.halt = null; if (dict === t) stopTake(); } else if (dict === t) { dict = null; recUI(false); if (t) clearInterval(t.timer); store.set('hq.take', ''); } if (msg) alert(msg); },
+};
+function micHelp(e) {
+  if (hqApp) return "Talking needs the newest HQ app on this phone. Until it is on, tap the mic on the iPhone's own keyboard.";
+  if (/iPhone|iPad/.test(navigator.userAgent)) return window.isSecureContext ? 'The microphone is off here. Turn it on in the iPhone Settings for this browser.' : "The mic works in the HQ iPhone app, not in the browser. Here, tap the mic on the iPhone's own keyboard.";
+  if (e?.name === 'NotFoundError') return 'No microphone found. Plug one in and tap the mic again.';
+  if (!window.isSecureContext) return 'The mic does not work on this address. Open HQ on your Mac to talk.';
+  return 'HQ needs microphone access. Allow it in System Settings > Privacy & Security > Microphone.';
+}
+// the Mac app's older way, used only if the window can't open the mic itself. It never throws away words
+function startNative(prefix) { dict = { native: true, prefix, chat: draftFor ?? '' }; recUI(true); window.webkit.messageHandlers.hq.postMessage({ cmd: 'dictStart', words: dictWords() }); }
+window.hqDict = {
+  started() {}, recfile(f) { if (dict?.native) dict.file = f; }, recorded(f) { if (dict?.native) dict.file = f; },
+  partial(t) {
+    if (!dict?.native || dict.cancel) return; const last = dict.last || '';
+    if (last && t.length < last.length * 0.5 && !t.startsWith(last.slice(0, 12))) dict.base = (dict.base || '') + last + ' ';
+    dict.last = t; boxSet(dict.chat ?? draftFor ?? '', dict.prefix + (dict.base || '') + t);
+  },
+  level(v) { if (dict?.native) bar(v * 60); },
+  async final(t) {
+    const d = dict; if (!d?.native) return; dict = null; recUI(false);
+    const ch = d.chat ?? draftFor ?? '';
+    if (d.cancel) { boxSet(ch, d.prefix ? d.prefix.trimEnd() : ''); return; }
+    const before = d.prefix + (d.base || '') + (t || d.last || ''); boxSet(ch, before);
+    if (d.file) try { const r = await post('/api/transcribe-file', { file: d.file, words: dictWords() }); if (r.text && boxGet(ch) === before) boxSet(ch, d.prefix + r.text); } catch {}
+    if (!d.asked) toast('The microphone stopped. Everything up to here is kept.', 5000);
+  },
+  error(msg) { const d = dict; if (!d?.native) return; if (d.file || d.last) return this.final(''); dict = null; recUI(false); if (msg) alert(msg); },
+};
 $('#mic').onclick = micDown;
+async function recordings(box) {
+  const l = await fetch('/api/voice').then(r => r.json()).catch(() => []); if (!box.isConnected) return;
+  box.innerHTML = l.length ? l.slice(0, 12).map(x => `<div class="vrec"><div><b>${new Date(x.at).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit', hour12: H12() })} · ${x.secs < 60 ? x.secs + ' sec' : Math.round(x.secs / 60) + ' min'}</b><p>${esc(x.text ? short(x.text, 220) : 'Not written down yet')}</p></div><button class="sbtn" data-vc="${x.id}">Copy</button><button class="sbtn" data-vr="${x.id}">Write it again</button></div>`).join('') : '<p class="sub2">Nothing yet. Each time you talk, the recording and its words are kept here for 14 days.</p>';
+  box.querySelectorAll('[data-vc]').forEach(b => b.onclick = async () => { toast((await hqCopy(l.find(x => x.id === b.dataset.vc)?.text || '')) ? 'Copied' : 'Could not copy'); });
+  box.querySelectorAll('[data-vr]').forEach(b => b.onclick = async () => { b.disabled = true; b.textContent = 'Writing…'; const r = await post('/api/voice/redo', { id: b.dataset.vr }); toast(r.error || 'Done', 2500); recordings(box); });
+}
 
 // ---------- voice out ----------
 let speakOn = false;
@@ -1266,7 +2362,7 @@ setSpeak(speakOn, true);
 // ---------- wiring ----------
 const newChat = () => { if (PR.newChatSection && PR.newChatSection !== 'current' && S.sections.some(x => x.id === PR.newChatSection)) { sec = PR.newChatSection; store.set('hq.sec', sec); } go(''); $('#app').classList.remove('menu'); };
 $('#new2').onclick = newChat;
-$('#send').onclick = sendNow;
+$('#send').onclick = () => { const b = $('#composer .box'); if (b.classList.contains('working') && b.classList.contains('empty') && S.current) post('/api/stop', { chatId: S.current.id }); else sendNow(); };
 $('#stop').onclick = () => S.current && post('/api/stop', { chatId: S.current.id });
 $('#menu').onclick = () => $('#app').classList.toggle('menu');
 $('#project').onchange = e => store.set('hq.project', e.target.value);
@@ -1275,12 +2371,28 @@ $('#pin').onclick = () => S.current && post('/api/pin', { chatId: S.current.id, 
 $('#model').onchange = e => { store.set('hq.model', e.target.value); if (S.current) post('/api/model', { chatId: S.current.id, model: e.target.value }); };
 $('#search').oninput = e => { search = e.target.value.trim(); renderSide(); };
 $('#psearch').oninput = e => { psearch = e.target.value.trim(); renderPages(); };
-$('#searchbtn').onclick = () => { const s = $('#search'); s.hidden = !s.hidden; if (!s.hidden) s.focus(); else { s.value = ''; search = ''; renderSide(); } };
+$('#searchbtn').onclick = () => openSearch();
 $('#ceobtn').onclick = () => { const c = ceoChat(); if (c) openChat(c.id); };
 $('#readall').onclick = () => { const s = secOf(sec); for (const c of S.chats) if (secProjects(s).includes(c.project) || c === ceoChat()) seen[c.id] = Date.now(); saveSeen(); renderSide(); };
-$('#secname').onclick = () => { const i = S.sections.findIndex(s => s.id === sec); sec = S.sections[(i + 1) % S.sections.length].id; store.set('hq.sec', sec); render(); };
+$$('#cseg button').forEach(b => b.onclick = () => { sideTab = b.dataset.t; $$('#cseg button').forEach(x => x.classList.toggle('on', x === b)); if (sideTab === 'routines') loadRoutines(); $('#list').scrollTop = 0; renderSide(); });
+$('#new3').onclick = () => $('#new2').click();
+loadRoutines(); setInterval(loadRoutines, 5 * 6e4);
+// the section name opens the list of sections (the phone has its own drawer)
+let secOpen = false;
+$('#secname').addEventListener('pointerdown', () => { secOpen = !!$('#pick.secm'); });
+$('#secname').onclick = e => {
+  if (isPhone()) return openDrawer();
+  e.stopPropagation(); if (secOpen) { secOpen = false; return closePick(); }
+  closePick(); hideTip(); const here = secOf(sec), r = e.currentTarget.getBoundingClientRect(), m = document.createElement('div'); m.id = 'pick'; m.className = 'down secm';
+  m.innerHTML = `<div class="smh">Sections</div>` + S.sections.map((x, i) => {
+    const n = S.chats.filter(c => secProjects(x).includes(c.project) && isWaiting(c) && !c.done).length;
+    return `<button class="pki" data-s="${esc(x.id)}"><i>${ICONS[x.icon] || ICONS.grid}</i><span><b>${esc(x.name)}</b>${i < 9 ? `<small>⌃${i + 1}</small>` : ''}</span>${x.id === sec ? CHECK : n ? `<u>${n}</u>` : ''}</button>`; }).join('')
+    + `<div class="smh">${esc(here.name)}</div><button class="pki" data-k="skills"><i>${$('#rail .rb[data-view=skills] svg').outerHTML}</i><span><b>Skills</b><small>Every skill its chats can use</small></span></button>`;
+  document.body.appendChild(m); m.style.left = Math.max(8, r.left - 4) + 'px'; m.style.top = (r.bottom + 4) + 'px';
+  requestAnimationFrame(() => m.classList.add('show'));
+  m.onclick = ev => { const b = ev.target.closest('.pki'); if (!b) return; closePick(); if (b.dataset.k) return go('#/skills'); sec = b.dataset.s; store.set('hq.sec', sec); go(''); render(); };
+};
 $('#prod').onclick = openProduct;
-$('#tdec').onclick = () => go('#/decisions');
 $('#archall').onclick = () => {
   const s = secOf(sec), done = S.chats.filter(c => s && secProjects(s).includes(c.project) && c.done && c !== ceoChat());
   if (!done.length) return;
@@ -1289,8 +2401,52 @@ $('#archall').onclick = () => {
 };
 $$('#rail .rb[data-view]').forEach(b => b.onclick = () => (pageOpen?.id === 'product' && (pageOpen = null, renderPageView()), go(b.dataset.view === 'chats' ? (S.current ? '#/c/' + S.current.id : '') : '#/' + b.dataset.view)));
 $('#tmenu').onclick = e => { e.stopPropagation(); if (S.current) chatMenu(e.currentTarget); };
-$('#tfolder').onclick = () => S.current && post('/api/reveal', { what: 'folder', chatId: S.current.id });
+$('#tfolder').onclick = () => S.current && toggleFiles();
+// ---------- files panel: the chat's folder, shown inside HQ ----------
+function fget(u) { return fetch(u).then(r => r.json()); }
+function kb(n) { return n < 1024 ? n + ' B' : n < 1048576 ? Math.round(n / 1024) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+function toggleFiles(force) {
+  const show = force ?? $('#fpanel').hidden;
+  $('#fpanel').hidden = !show; $('#tfolder').classList.toggle('on', show); store.set('hq.files', show ? '1' : '');
+  if (show) loadFiles(true);
+}
+async function loadDir(rel) { const r = await fget(`/api/files?chat=${encodeURIComponent(fp.chat)}&rel=${encodeURIComponent(rel)}`); fp.cache[rel] = r; return r; }
+async function loadFiles(fresh) {
+  if ($('#fpanel').hidden || !S.current) return;
+  if (fp.chat !== S.current.id) fp = { chat: S.current.id, open: new Set(), cache: {}, file: null };
+  if (fresh) { fp.cache = {}; await Promise.all(['', ...fp.open].map(loadDir)); }
+  else if (!fp.cache['']) await loadDir('');
+  renderFP();
+}
+function renderFP() {
+  const top = fp.cache[''] || {}, body = $('#fpbody');
+  $('#fproot').textContent = (top.shown || top.root || '').replace(/^\/Users\/[^/]+/, '~');
+  if (fp.file) {
+    const f = fp.file;
+    body.innerHTML = `<div class="fpv"><div class="fpvh"><button class="fpback" title="Back">‹</button><b>${esc(f.name || '')}</b><span>${f.size != null ? kb(f.size) : ''}</span>${isPhone() ? '' : '<button class="sbtn fpfind">Show in Finder</button>'}</div>${f.error ? `<p class="fpe">${esc(f.error)}</p>` : f.binary ? '<p class="fpe">This file is not text. Show in Finder opens it.</p>' : `<pre>${esc(f.text)}${f.cut ? '\n\n… (only the first 400 KB shown)' : ''}</pre>`}</div>`;
+    body.querySelector('.fpback').onclick = () => { fp.file = null; renderFP(); };
+    if (body.querySelector('.fpfind')) body.querySelector('.fpfind').onclick = () => post('/api/reveal', { what: 'file', chatId: fp.chat, rel: f.rel });
+    return;
+  }
+  if (top.error) { body.innerHTML = `<p class="fpe">${esc(top.error)}</p>`; return; }
+  const name = (top.shown || top.root || '').split('/').pop();
+  const tree = (rel, depth) => {
+    const d = fp.cache[rel]; if (!d) return '<div class="fpl" style="--d:' + depth + '">…</div>';
+    if (d.error) return `<div class="fpl fpe" style="--d:${depth}">${esc(d.error)}</div>`;
+    return d.items.map(it => { const r = rel ? rel + '/' + it.name : it.name, op = fp.open.has(r);
+      return `<button class="fpi${it.dir ? ' dir' : ''}${op ? ' op' : ''}" data-r="${esc(r)}" data-d="${it.dir ? 1 : ''}" style="--d:${depth}" title="${esc(it.name)}${it.dir ? '' : ' · ' + kb(it.size)}">${it.dir ? '<i class="car">›</i>' + ICONS.folder : '<i class="car"></i><svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/></svg>'}<span>${esc(it.name)}</span></button>` + (it.dir && op ? tree(r, depth + 1) : ''); }).join('') + (d.more ? `<div class="fpl" style="--d:${depth}">and ${d.more} more</div>` : '') + (!d.items.length ? `<div class="fpl" style="--d:${depth}">Empty</div>` : '');
+  };
+  body.innerHTML = `<div class="fpsec">${esc((name || '').toUpperCase())}</div>` + tree('', 0);
+  body.querySelectorAll('.fpi').forEach(b => b.onclick = async () => {
+    const r = b.dataset.r;
+    if (b.dataset.d) { if (fp.open.has(r)) fp.open.delete(r); else { fp.open.add(r); if (!fp.cache[r]) { renderFP(); await loadDir(r); } } renderFP(); return; }
+    const f = await fget(`/api/file?chat=${encodeURIComponent(fp.chat)}&rel=${encodeURIComponent(r)}`); fp.file = { ...f, rel: r, name: f.name || r.split('/').pop() }; renderFP();
+  });
+}
+$('#fpx').onclick = () => toggleFiles(false);
+$('#fpref').onclick = () => loadFiles(true);
 function chatMenu(btn) {
+  if (isPhone() && S.current) return chatSheet(S.chats.find(x => x.id === S.current.id) || S.current);
   if (S.current) { const r = btn.getBoundingClientRect(); return chatCtx(S.chats.find(x => x.id === S.current.id) || S.current, r.left, r.bottom + 6); }
   closePick(); const c = S.current, r = btn.getBoundingClientRect(), m = document.createElement('div'); m.id = 'pick'; m.className = 'down';
   const items = [['rename', 'Rename'], ['pin', c.pinned ? 'Unpin' : 'Pin to the top'], ['done', c.done ? 'Undo done' : 'Mark done'], ['folder', 'Open its folder'], ['archive', 'Archive']];
@@ -1301,7 +2457,7 @@ function chatMenu(btn) {
     if (k === 'rename') $('#title').ondblclick();
     if (k === 'pin') post('/api/pin', { chatId: c.id, pinned: !c.pinned });
     if (k === 'done') post('/api/done', { chatId: c.id, done: !c.done });
-    if (k === 'folder') post('/api/reveal', { what: 'folder', chatId: c.id });
+    if (k === 'folder') { if (S.current?.id !== c.id) openChat(c.id); setTimeout(() => toggleFiles(true), 50); }
     if (k === 'archive') post('/api/archive', { chatId: c.id }).then(() => go(''));
   };
 }
@@ -1355,10 +2511,83 @@ function chatCtx(c, x, y) {
     if (k === 'pin') post('/api/pin', { chatId: c.id, pinned: !c.pinned });
     if (k === 'done') post('/api/done', { chatId: c.id, done: !c.done });
     if (k === 'unread') { seen[c.id] = 0; saveSeen(); if (S.current?.id === c.id) go(''); renderSide(); }
-    if (k === 'folder') post('/api/reveal', { what: 'folder', chatId: c.id });
+    if (k === 'folder') { if (S.current?.id !== c.id) openChat(c.id); setTimeout(() => toggleFiles(true), 50); }
     if (k === 'archive') { await post('/api/archive', { chatId: c.id }); if (S.current?.id === c.id) go(''); }
   };
 }
+// ---------- phone: the chat's sheet, like LOYA (the owner 12-11). The name pill and ••• both open it. ----------
+function chatSheet(c) {
+  closeSheet(); const pr = S.projects.find(x => x.id === c.project), [em, nm] = splitE(c.title), me = S.current?.id === c.id;
+  const I = d => `<svg viewBox="0 0 24 24">${d}</svg>`;
+  const IC = { exp: I('<path d="M12 15V3M8 7l4-4 4 4"/><path d="M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/>'), spark: I('<path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z"/>'), send: I('<path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/>'),
+    fb: I('<path d="M4 5h16v11H9l-5 4z"/>'), pen: I('<path d="M4 20h4L19 9l-4-4L4 16z"/>'), folder: I('<path d="M3 7h6l2 2h10v10H3z"/>'), grid: I('<rect x="4" y="4" width="6" height="6" rx="1.5"/><rect x="14" y="4" width="6" height="6" rx="1.5"/><rect x="4" y="14" width="6" height="6" rx="1.5"/><rect x="14" y="14" width="6" height="6" rx="1.5"/>'),
+    dot: '<i class="csdot"></i>', eye: I('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'), page: I('<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/>'), link: I('<path d="M10 14l4-4M8 12l-2 2a3 3 0 0 0 4 4l2-2M16 12l2-2a3 3 0 0 0-4-4l-2 2"/>'),
+    check: I('<path d="M5 12.5l4.5 4.5L19 7.5"/>'), stop: I('<circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/>'), arch: I('<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9M10 13h4"/>'), pin: PINI };
+  const row = (k, icon, label, sub = '', cls = '') => `<button class="csr ${cls}" data-k="${k}">${icon}<span>${esc(label)}${sub ? `<em> · ${esc(sub)}</em>` : ''}</span></button>`;
+  const pages = me ? chatPages().slice(0, 6) : [], kids = kidsOf(c).slice(0, 8), boss = c.reportsTo && S.chats.find(x => x.id !== c.id && namesOf(x).includes(String(c.reportsTo).toLowerCase()));
+  const working = ['working', 'thinking', 'starting'].includes(c.status) || (me && ['working', 'thinking', 'starting'].includes(S.status)), waiting = isWaiting(c) || c.blocked;
+  const skills = me && $('#tskill') && !$('#tskill').hidden ? (($('#tskill').textContent || '').match(/\d+/) || [''])[0] : '';
+  const dir = (pr?.dir || '').replace(/^\/Users\/[^/]+/, '~');
+  const lead = c.kind === 'ceo', note = (working ? 'Working right now.' : waiting ? 'Needs you: ' + short(c.blocked || 'a question for you', 90) : c.done ? 'Done.' : 'Ready for work.')
+    + (lead ? ' A team lead. It waits for new work and wakes up when a message comes in.' : c.reportsTo ? ` A job chat for ${c.reportsTo}.` : '');
+  const mk = c.done ? 'done' : c.mark || ''; // like LOYA: nothing lit until you pick a mark
+  const tile = (k, ico, label) => `<button class="csm${mk === k ? ' on' : ''}" data-m="${k}">${ico}<span>${label}</span></button>`;
+  const w = document.createElement('div'); w.id = 'csheet';
+  w.innerHTML = `<div class="csbg"></div><div class="cspan"><i class="cshandle"></i>
+    <div class="csh"><span class="csi">${IC.fb}</span><div class="cst"><b>${em ? emoEl(em) : ''}<u>${esc(nm || chatName(c))}</u></b><span>${esc(dir || pr?.name || 'Chat')}</span></div><button class="csx" aria-label="Close">${I('<path d="M6 6l12 12M18 6L6 18"/>')}</button></div>
+    <p class="csnote">${esc(note)}</p>
+    <div class="csmarks">${tile('urgent', '<i class="mk u"></i>', 'Urgent')}${tile('normal', '<i class="mk n"></i>', 'Normal')}${tile('low', '<i class="mk l"></i>', 'Low')}${tile('done', I('<path d="M5 12.5l4.5 4.5L19 7.5"/>'), 'Done')}</div>
+    <div class="csl">
+    ${row('export', IC.exp, 'Export chat')}
+    ${pages.map((g, i) => row('page:' + i, IC.page, g.title || 'Page', 'page')).join('')}
+    ${boss ? row('boss', IC.link, 'Started by: ' + chatName(boss)) : ''}
+    ${kids.map((x, i) => row('kid:' + i, IC.link, chatName(x), { done: 'done', wait: 'needs you', work: 'working', queue: 'in line' }[kidState(x)] || '')).join('')}
+    ${skills ? row('skills', IC.spark, 'Skills used', skills) : ''}
+    ${row('sendhq', IC.send, 'Send this chat to HQ')}${row('feedback', IC.fb, 'Feedback')}
+    ${row('rename', IC.pen, 'Rename')}${row('move', IC.folder, 'Move to group')}${row('every', IC.grid, c.everywhere ? 'Remove from every section' : 'Show in every section')}
+    ${row('pin', IC.pin, c.pinned ? 'Unpin' : 'Pin to the top')}${row('unread', IC.dot, 'Mark as unread')}${row('info', IC.eye, lead ? 'Seat details' : 'Chat details')}
+    ${waiting ? row('complete', IC.check, 'Mark as completed') : ''}${working ? row('stop', IC.stop, 'Stop') : ''}${row('archive', IC.arch, 'Archive', '', 'danger')}
+    </div></div>`;
+  document.body.appendChild(w); requestAnimationFrame(() => w.classList.add('in'));
+  w.querySelector('.csbg').onclick = w.querySelector('.csx').onclick = closeSheet;
+  w.querySelector('.csmarks').onclick = async e => {
+    const b = e.target.closest('.csm'); if (!b) return; const m = b.dataset.m; w.querySelectorAll('.csm').forEach(x => x.classList.toggle('on', x === b));
+    if (m === 'done') { if (!c.done) await post('/api/done', { chatId: c.id, done: true }); }
+    else { if (c.done) await post('/api/done', { chatId: c.id, done: false }); await post('/api/mark', { chatId: c.id, mark: m === 'normal' ? null : m }); }
+    setTimeout(closeSheet, 180);
+  };
+  const ask = (title, body, btns) => { const box = w.querySelector('.csl'); box.innerHTML = `<div class="cslbl">${esc(title)}</div>${body}`; return box; };
+  w.querySelector('.csl').onclick = async e => {
+    const b = e.target.closest('.csr'); if (!b) return; const k = b.dataset.k;
+    if (k === 'move') { const shown = new Set(); ask('MOVE TO GROUP', S.sections.map(sx => sx.folders.filter(f => !shown.has(f.project) && (shown.add(f.project), true)).map(f => row('to:' + f.project, IC.folder, f.name, c.project === f.project ? '✓' : '')).join('')).join('')); return; }
+    if (k === 'sendhq' || k === 'feedback') {
+      const box = ask(k === 'sendhq' ? 'SEND THIS CHAT TO HQ' : 'FEEDBACK', `${k === 'sendhq' ? `<div class="csrate">${['Bad', 'Fine', 'Good'].map(r => `<button data-r="${r}">${r}</button>`).join('')}</div>` : ''}<textarea class="csta" rows="4" placeholder="${k === 'sendhq' ? 'What went wrong or right? (optional)' : 'What should work better in HQ?'}"></textarea><div class="csgo"><button class="mbtn p">Send</button></div><span class="csfine">HQ's nightly checkup reads this and works on it.</span>`);
+      let rate = ''; box.querySelectorAll('[data-r]').forEach(x => x.onclick = () => { rate = x.dataset.r; box.querySelectorAll('[data-r]').forEach(y => y.classList.toggle('on', y === x)); });
+      box.querySelector('.mbtn').onclick = async () => { const t = box.querySelector('.csta').value.trim(); if (!t && !rate) return; await post('/api/nightly/note', { chatId: c.id, rating: rate, text: (k === 'feedback' ? '[Feedback] ' : '') + t }); closeSheet(); toast('Sent. The nightly checkup will look at it.'); };
+      return;
+    }
+    closeSheet();
+    if (k.startsWith('to:')) { const pj = k.slice(3); if (pj !== c.project) { const r = await post('/api/move', { chatId: c.id, project: pj }); if (r?.error) alert(r.error); } }
+    if (k === 'export') { const t = await fetch(`/api/chat/${c.id}/export`).then(r => r.text()).catch(() => ''); if (!t) return toast('Could not export');
+      const f = new File([t], (clean(c.title).replace(/[^\w .-]+/g, '').trim().slice(0, 60) || 'chat') + '.md', { type: 'text/markdown' });
+      try { if (navigator.canShare?.({ files: [f] })) return await navigator.share({ files: [f], title: f.name }); } catch (er) { if (er?.name === 'AbortError') return; }
+      toast((await hqCopy(t)) ? 'Copied the chat as text' : 'Could not export'); }
+    if (k.startsWith('page:')) openPage(pages[+k.slice(5)]);
+    if (k.startsWith('kid:')) openChat(kids[+k.slice(4)].id);
+    if (k === 'boss') openChat(boss.id);
+    if (k === 'skills') $('#tskill').click();
+    if (k === 'rename') { const t = prompt('Rename chat', clean(c.title)); if (t && t.trim()) post('/api/rename', { chatId: c.id, title: t.trim() }); }
+    if (k === 'every') { await post('/api/everywhere', { chatId: c.id, on: !c.everywhere }); toast(c.everywhere ? 'Back in its own section' : 'Now in every section'); }
+    if (k === 'pin') post('/api/pin', { chatId: c.id, pinned: !c.pinned });
+    if (k === 'unread') { seen[c.id] = 0; saveSeen(); go(''); renderSide(); }
+    if (k === 'info') chatDetails(c.id);
+    if (k === 'complete') post('/api/done', { chatId: c.id, done: true });
+    if (k === 'stop') post('/api/stop', { chatId: c.id });
+    if (k === 'archive') { await post('/api/archive', { chatId: c.id }); go(''); }
+  };
+}
+function closeSheet() { const w = $('#csheet'); if (!w) return; w.classList.remove('in'); setTimeout(() => w.remove(), 260); }
+$('#top .ttl').addEventListener('click', e => { if (isPhone() && view === 'chats' && S.current && !e.target.closest('.hkids')) chatMenu($('#tmenu')); });
 function ctxSub(c, btn) {
   $('#ctx2')?.remove();
   const m = document.createElement('div'); m.id = 'ctx2'; m.className = 'ctxm sub';
@@ -1401,25 +2630,33 @@ document.addEventListener('contextmenu', e => {
 // ---------- chat details (like a seat page) ----------
 const fmtK = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n || 0);
 const fullDate = t => t ? new Date(t).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: H12() }) : '';
-async function chatDetails(id) {
-  const d = await post('/api/chatinfo', { chatId: id }); if (!d || d.error) return;
-  const c = S.chats.find(x => x.id === id) || d;
-  const look = FOLDER_LOOK[d.project] || [];
-  const row2 = (icon, label, sub, right, attrs = '') => `<div class="cdr"${attrs}><span class="cdi">${icon}</span><div class="cdt"><b>${label}</b>${sub ? `<span>${sub}</span>` : ''}</div><span class="cdv">${right || ''}</span></div>`;
-  const now = d.waiting ? 'Waiting on you' : d.status !== 'idle' ? (d.status === 'queued' ? 'Queued' : 'Working') : d.done ? 'Done' : 'Idle';
-  const html = `<div class="cdhead"><span class="cdav" style="--fc:${look[1] || '#8c96a0'}">${ICONS[look[0]] || MI.chat}</span>
-      <div><h2>${esc(chatName(c).toUpperCase())}</h2><p>${d.reportsTo ? 'reports to ' + esc(d.reportsTo) : 'top of ' + esc(d.folderName)}${d.role ? ' · ' + esc(d.role) : ''}</p></div>
+// a page of its own: #/seat/<chat>
+let SEAT = null, seatFrom = '';
+function chatDetails(id) { seatFrom = location.hash.startsWith('#/seat/') ? seatFrom : location.hash; go('#/seat/' + id); }
+async function loadSeat(id) { if (SEAT?.id !== id) { SEAT = null; renderSeat(); } const d = await post('/api/chatinfo', { chatId: id }); if (view !== 'seat' || location.hash !== '#/seat/' + id) return; SEAT = d && !d.error ? d : { gone: true }; renderSeat(); $('#scroll').scrollTop = 0; }
+function renderSeat() {
+  const el = $('#seat'), d = SEAT; if (!d) { el.innerHTML = '<p class="sub2">Loading…</p>'; return; }
+  if (d.gone) { el.innerHTML = '<p class="sub2">That chat is gone.</p>'; return; }
+  const id = d.id, c = S.chats.find(x => x.id === id) || d, isCeo = id === ceoChat()?.id, [em0, nm] = splitE(c.title), em = isCeo ? '👑' : em0 || (c.kind === 'ceo' ? '🧭' : '');
+  const tilde = f => esc(String(f).replace(/^\/Users\/[^/]+/, '~'));
+  const row2 = (icon, label, sub, right, attrs = '') => `<div class="cdr"${attrs}><span class="cdi">${icon}</span><div class="cdt"><b>${label}</b>${sub ? `<span>${sub}</span>` : ''}</div><span class="cdv">${right ?? ''}${attrs ? '<u>›</u>' : ''}</span></div>`;
+  const now = d.waiting || isWaiting(c) ? 'Waiting on you' : d.status !== 'idle' ? (d.status === 'queued' ? 'Queued' : 'Working') : d.done ? 'Done' : 'Idle';
+  const rt = d.rules.reduce((a, r) => a + r.tokens, 0), f = d.first;
+  const jobs = (d.jobs || []).filter(x => !S.chats.find(y => y.id === x.id)?.done);
+  el.innerHTML = `<div class="cdet"><div class="cdhead"><button class="cdback" title="Back">‹</button><span class="cdav">${em ? emoEl(em) : MI.chat}</span>
+      <div><h2>${esc((isCeo ? 'CEO' : nm).toUpperCase())}</h2><p>${isCeo ? 'reports to you' : d.reportsTo ? 'reports to ' + esc(d.reportsTo) : c.kind === 'ceo' ? 'reports to CEO' : 'in ' + esc(d.folderName)}</p></div>
       <button class="sbtn p" data-a="open">Open chat</button></div>
-    ${d.lastWord ? `<p class="cdlast">${esc(d.lastWord)}</p>` : ''}
-    <h3>NOW</h3><div class="cdg">${row2(MI.chat, now, d.blocked ? esc(d.blocked) : '', ago(d.updatedAt) + ' ago')}${row2(MI.folder, esc(d.folderName), esc(d.cwd.replace(/^\/Users\/[^/]+/, '~')), '›', ' data-a="folder"')}</div>
-    ${d.team.length ? `<h3>REPORTS TO IT</h3><div class="cdg">${d.team.map(x => row2(MI.under, esc(clean(x.title)), '', '›', ` data-open="${esc(x.id)}"`)).join('')}</div>` : ''}
-    <h3>RULES IT FOLLOWS <em>top to bottom · lower ones win</em></h3><div class="cdg">${d.rules.length ? d.rules.map((r, i) => row2(MI.info, esc(r.scope), esc(r.file.replace(/^\/Users\/[^/]+/, '~')), `${r.lines} lines ›`, ` data-rule="${i}"`)).join('') : '<div class="cdr"><div class="cdt"><span>No instruction files found.</span></div></div>'}</div>
-    <h3>MORE</h3><div class="cdg">${row2(MI.open, 'Model', '', esc((d.model || '').replace(/^claude-/, '')) + (d.effort ? ' · ' + esc(d.effort) : ''))}${d.lastUsage ? row2(MI.info, 'Size of its last turn', 'what it reads before your next word', fmtK(d.lastUsage.in) + ' tokens') : ''}${row2(MI.pin, 'Started', '', fullDate(d.createdAt))}${d.sessionId ? row2(MI.info, 'Session', '', `<code>${esc(d.sessionId.slice(0, 8))}</code>`) : ''}</div>`;
-  const card = modal(html, 'wide cdet');
-  card.querySelector('[data-a=open]').onclick = () => { closeModal(); openChat(id); };
-  card.querySelectorAll('[data-a=folder]').forEach(b => b.onclick = () => post('/api/reveal', { what: 'folder', chatId: id }));
-  card.querySelectorAll('[data-open]').forEach(b => b.onclick = () => { closeModal(); openChat(b.dataset.open); });
-  card.querySelectorAll('[data-rule]').forEach(b => b.onclick = () => post('/api/chatinfo/open', { chatId: id, i: b.dataset.rule }));
+    <p class="cdlast">${esc(d.role || (isCeo ? 'Front door: routes your asks to the right manager' : c.kind === 'ceo' ? `Manages the ${folderWord(d.project)} group: its chats and its jobs` : d.lastWord || ''))}</p>
+    <h3>NOW</h3><div class="cdg">${row2('💬', now, d.blocked ? esc(d.blocked) : '', ago(d.updatedAt) === 'now' ? 'just now' : ago(d.updatedAt) + ' ago')}${row2('⚡', 'Open jobs', '', jobs.length || 'None')}${jobs.map(x => row2('↳', esc(clean(x.title)), '', x.status !== 'idle' ? 'Working' : '', ` data-open="${esc(x.id)}"`)).join('')}</div>
+    <h3>RULES IT FOLLOWS <em>top to bottom · lower ones win · size in tokens</em></h3><div class="cdg">${d.rules.length ? d.rules.map((r, i) => row2(r.scope === 'Everywhere' ? '🌐' : r.others ? '📁' : '🪑', esc(r.scope), r.scope === 'Everywhere' ? 'Every chat' : r.others ? `${esc(isCeo ? 'CEO' : nm)} + ${r.others} more manager${r.others === 1 ? '' : 's'}` : tilde(r.file), `<b>${fmtK(r.tokens)}</b>`, ` data-rule="${i}" title="Open ${tilde(r.file)}"`)).join('') : '<div class="cdr"><div class="cdt"><span>No instruction files found.</span></div></div>'}</div>
+    ${f ? `<h3>BEFORE YOUR FIRST WORD</h3><div class="cdg"><div class="cdr"><span class="cdi">🌑</span><div class="cdt"><b>${fmtK(f.tokens)} tokens</b><span>Its first turn${f.at ? ', ' + new Date(f.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : ''}</span><div class="cdbar" title="Blue: your rules. Gray: Claude's own instructions, tools and your first message."><i style="width:${Math.min(100, rt / f.tokens * 100).toFixed(1)}%"></i></div><span>About ${fmtK(Math.min(rt, f.tokens))} your rules, the rest Claude's own instructions and tools</span></div></div></div>` : ''}
+    <h3>MORE</h3><div class="cdg">${row2('🤖', 'Model', '', esc(S.models?.find(m => m.id === d.model)?.name || (d.model || '').replace(/^claude-/, '')) + (d.effort ? ' · ' + esc(d.effort) : ''))}${row2('🪝', 'Hooks', '', `${d.hooks.own} its own + ${d.hooks.all} every chat`)}${row2('🧰', 'Skills · tools', '', `${d.skills} skills · ${d.tools} tools`, ' data-go="#/tools"')}${d.lastUsage ? row2('📏', 'Size of its last turn', '', fmtK(d.lastUsage.in) + ' tokens') : ''}${row2('📅', 'Started', '', fullDate(d.createdAt))}${row2('📁', 'Folder', '', tilde(d.cwd), onMac ? ' data-a="folder"' : '')}</div></div>`;
+  el.querySelector('.cdback').onclick = () => go(seatFrom || '#/team');
+  el.querySelector('[data-a=open]').onclick = () => openChat(id);
+  el.querySelectorAll('[data-a=folder]').forEach(b => b.onclick = () => post('/api/reveal', { what: 'folder', chatId: id }));
+  el.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openChat(b.dataset.open));
+  el.querySelectorAll('[data-go]').forEach(b => b.onclick = () => go(b.dataset.go));
+  el.querySelectorAll('[data-rule]').forEach(b => b.onclick = async () => { const r = await post('/api/chatinfo/open', { chatId: id, i: b.dataset.rule }); if (!r?.ok) toast('Rule files open on the Mac.', 2200); });
 }
 connect();
 
@@ -1530,7 +2767,9 @@ function renderSkills() {
   const list = SK.skills.filter(x => !q || `${x.name} ${x.description}`.toLowerCase().includes(q));
   let body = '';
   if (skTab === 'skills') {
-    body = list.map(x => `<div class="sk"><div class="skm"><div class="skn">${esc(x.name)} <span class="src">${esc(x.source)}</span></div><div class="skd">${esc(short(x.description, 220))}</div></div><div class="sku">${x.uses ? `${x.uses} use${x.uses > 1 ? 's' : ''}` : 'not used yet'}</div><label class="tg"><input type="checkbox" data-skill="${esc(x.name)}" ${x.on ? 'checked' : ''}><i></i></label></div>`).join('');
+    const top = Math.max(1, ...SK.skills.map(x => x.uses || 0)), groups = [...new Set(list.map(x => x.source))];
+    const nice = n => n.replace(/^.*:/, '').replace(/[-_]/g, ' ').replace(/\b\w/g, c => c.toUpperCase()).replace(/\b(Hq|Ceo|Pdf|Ai|Api)\b/g, w => w.toUpperCase());
+    body = groups.map(g => { const l = list.filter(x => x.source === g); return `<div class="skg">${g === 'yours' ? '🛠️' : g === 'claude.ai' ? '✳️' : '🧩'} ${esc(g.toUpperCase())} <b>${l.length}</b></div>` + l.map(x => `<div class="sk${x.on ? '' : ' off'}"><span class="ski ${g === 'claude.ai' ? 'c' : ''}">${g === 'claude.ai' ? '✳' : '🧩'}</span><div class="skm"><div class="skn">${esc(nice(x.name))}</div><code>/${esc(x.name.replace(/^.*:/, ''))}</code><div class="skd">${esc(short(x.description, 220))}</div><div class="skb"><b>${x.uses || 0}</b><i><s style="width:${x.uses ? Math.max(6, x.uses / top * 100) : 0}%"></s></i></div></div><label class="tg"><input type="checkbox" data-skill="${esc(x.name)}" ${x.on ? 'checked' : ''}><i></i></label></div>`).join(''); }).join('') || '<p class="sub2">No skills found.</p>';
   } else if (skTab === 'activity') {
     const used = list.filter(x => x.uses).sort((a, b) => b.uses - a.uses), max = used[0]?.uses || 1;
     body = `<p class="sub2">Every time a chat used a skill in the last 30 days.</p>` + (used.length ? used.map(x => `<div class="sk act"><div class="skm"><div class="skn">${esc(x.name)}</div><div class="abar"><i style="width:${(x.uses / max) * 100}%"></i></div></div><div class="sku">${x.uses} · last ${x.lastUsed ? dayWord(x.lastUsed) : ''}</div></div>`).join('') : '<p class="sub2">No skill use found yet.</p>');
@@ -1564,20 +2803,20 @@ function renderApps() {
   const hue = s => [...String(s)].reduce((h, c) => (h * 31 + c.charCodeAt(0)) % 360, 7);
   const ini = n => esc(n.replace(/[^A-Za-z0-9 ]/g, '').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '•');
   const meta = a => a.kind === 'local' ? (a.running ? '<span class="apon">● Running</span>' : a.launcher ? '<span class="apoff">○ Not running · opens it</span>' : '<span class="apoff">○ Not running</span>')
-    : a.kind === 'claude' ? `claude.ai${a.at ? ' · ' + dayWord(a.at) : ''}` : esc(String(a.url || '').replace(/^https?:\/\/(www\.)?/, '').split('/')[0]);
+    : a.kind === 'claude' ? `claude.ai${a.at ? ' · ' + dayWord(a.at) : ''}` : a.kind === 'page' ? `Page${a.at ? ' · ' + dayWord(a.at) : ''}` : esc(String(a.url || '').replace(/^https?:\/\/(www\.)?/, '').split('/')[0]);
   const card = a => {
     const th = a.thumb && (a.kind !== 'local' || a.running) ? `<img src="${esc(a.thumb)}" alt="" loading="lazy">` : `<span class="apini" style="--h:${hue(a.name)}">${ini(a.name)}</span>`;
-    return `<button class="pcard apcard" data-apid="${esc(a.id)}" style="--k:hsl(${hue(a.area || a.name)} 60% 55%)"><div class="th">${th}<span class="apkind">${a.kind === 'local' ? 'On this Mac' : a.kind === 'claude' ? 'claude.ai' : 'Link'}</span></div>
+    return `<button class="pcard apcard" data-apid="${esc(a.id)}" style="--k:hsl(${hue(a.area || a.name)} 60% 55%)"><div class="th">${th}<span class="apkind">${a.kind === 'local' ? 'On this Mac' : a.kind === 'claude' ? 'claude.ai' : a.kind === 'page' ? 'Page' : 'Link'}</span></div>
       <div class="bd"><div class="pt">${a.pinned ? '★ ' : ''}${esc(a.name)}</div><div class="pm">${esc(areaName(a.area))} · ${meta(a)}</div></div>
-      ${apFilter === 'hidden' ? '<span class="unhide" data-apa="unhide">Bring back</span>' : `<span class="apacts"><span data-apa="pin" title="${a.pinned ? 'Unpin' : 'Pin to the top'}">${a.pinned ? '★' : '☆'}</span><span data-apa="rename" title="Rename">✎</span>${a.kind === 'local' ? '<span data-apa="folder" title="Open its folder">📁</span>' : ''}<span data-apa="hide" title="Hide">×</span></span>`}</button>`;
+      ${apFilter === 'hidden' ? '<span class="unhide" data-apa="unhide">Bring back</span>' : `<span class="apacts"><span data-apa="pin" title="${a.pinned ? 'Unpin' : 'Pin to the top'}">${a.pinned ? '★' : '☆'}</span><span data-apa="rename" title="Rename">✎</span>${a.kind === 'local' || a.kind === 'page' ? '<span data-apa="folder" title="Open its folder">📁</span>' : ''}<span data-apa="hide" title="Hide">×</span></span>`}</button>`;
   };
   const sec = (name, l, tip) => l.length ? `<h3 class="aph">${name} <span>${l.length}</span>${tip ? `<em>${tip}</em>` : ''}</h3><div class="pgrid">${l.map(card).join('')}</div>` : '';
-  const loc = list.filter(a => a.kind === 'local'), cl = list.filter(a => a.kind === 'claude'), web = list.filter(a => a.kind === 'web');
+  const loc = list.filter(a => a.kind === 'local'), cl = list.filter(a => a.kind === 'claude'), web = list.filter(a => a.kind === 'web'), pg = list.filter(a => a.kind === 'page');
   el.innerHTML = `<div class="skhead"><h2>YOUR APPS<small>Everything you've built, in one place</small></h2><div class="aptop"><input id="apq" placeholder="Search apps" value="${esc(apQ)}" autocomplete="off"><button class="pill" id="apref">Refresh</button></div></div>
     <div class="apfs">${chip('all', 'All', vis.length)}${vis.some(a => a.pinned) ? chip('pinned', '★ Pinned', vis.filter(a => a.pinned).length) : ''}${used.map(id => chip(id || 'other', areaName(id), vis.filter(a => a.area === id).length)).join('')}${hid.length ? chip('hidden', 'Hidden', hid.length) : ''}</div>
-    ${list.length ? sec('ON THIS MAC', loc, 'Apps that run on your Mac. Click one: HQ starts it if it isn\'t running.') + sec('CLAUDE.AI PAGES', cl, 'Artifacts and dashboards. They open in your browser.') + sec('LINKS', web)
+    ${list.length ? sec('ON THIS MAC', loc, 'Apps that run on your Mac. Click one: HQ starts it if it isn\'t running.') + sec('CLAUDE.AI PAGES', cl, 'Artifacts and dashboards. They open in your browser.') + sec('PAGES ON THIS MAC', pg, 'Pages your chats saved on this Mac. They open in your browser.') + sec('LINKS', web)
       : `<div class="tempty"><b>${apFilter === 'hidden' ? 'Nothing hidden.' : q ? 'No apps match.' : 'No apps here yet.'}</b><p>HQ finds claude.ai pages your chats made and apps on your Mac with a "Start …" launcher. Add anything else below.</p></div>`}
-    <div class="tcard apadd"><h4>+ ADD ONE</h4><div class="trow"><input id="apadd" placeholder="Paste a claude.ai link, any link, or a folder path" autocomplete="off"><button class="sbtn" id="apaddb">Add</button></div>
+    <div class="tcard apadd"><h4>+ ADD ONE</h4><div class="trow"><input id="apadd" placeholder="Paste a claude.ai link, any link, a folder or an .html page" autocomplete="off"><button class="sbtn" id="apaddb">Add</button></div>
       <p class="sub2">Pages made in claude.ai chats (not Claude Code) aren't on this Mac, so paste their links here once. Chats add new apps themselves when they build one.</p></div>`;
   const qs = s => el.querySelector(s);
   qs('#apq').oninput = e => { apQ = e.target.value; const pos = e.target.selectionStart; renderApps(); const i = $('#apq'); i.focus(); i.setSelectionRange(pos, pos); };
@@ -1593,6 +2832,7 @@ function renderApps() {
     if (act === 'unhide') { await post('/api/apps', { op: 'hide', id: a.id, on: false }); return loadApps(); }
     if (act === 'rename') { const v = prompt('Name it', a.name); if (v === null) return; await post('/api/apps', { op: 'rename', id: a.id, name: v }); return loadApps(); }
     if (act === 'folder') { await post('/api/apps', { op: 'folder', id: a.id }); return; }
+    if (a.kind === 'page') { if (!onMac) return toast('Pages on the Mac open on the Mac itself.', 2500); const r = await post('/api/apps', { op: 'start', id: a.id }); if (r.error) toast(r.error, 3000); return loadApps(); }
     if (a.kind !== 'local') { post('/api/apps', { op: 'used', id: a.id }); if (onMac) await post('/api/openurl', { url: a.url }); else window.open(a.url, '_blank', 'noopener'); return; }
     if (!onMac) return toast('Mac apps open on the Mac itself.', 2500);
     if (!a.running) toast(a.launcher ? `Starting ${a.name}…` : `${a.name} isn't running. Opening its folder.`, 3000);
@@ -1605,22 +2845,122 @@ function renderApps() {
   if (native) for (const a of list.filter(x => x.needThumb && x.url && (x.kind !== 'local' || x.running))) askThumbs([a]);
 }
 
-// ---------- tools: the apps, sites, folders and files you work in ----------
+// ---------- tools: the apps, sites, folders and files you work in, keys, and connections ----------
+const TNI = { tools: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18"/></svg>', keys: '<svg viewBox="0 0 24 24"><circle cx="15.5" cy="8.5" r="4.5"/><path d="M12 12l-8 8M7 17l2.5 2.5"/></svg>', connections: '<svg viewBox="0 0 24 24"><path d="M9 7V3M15 7V3M6 7h12v4a6 6 0 0 1-12 0zM12 17v4"/></svg>' };
+// the usual starts of keys, so a pasted one names itself
+const KEYLOOK = [[/^sk-ant-/, 'ANTHROPIC_API_KEY'], [/^sk-(proj-|[A-Za-z0-9])/, 'OPENAI_API_KEY'], [/^(ghp_|gho_|github_pat_)/, 'GITHUB_TOKEN'], [/^(sk|rk)_(live|test)_/, 'STRIPE_SECRET_KEY'], [/^AIza/, 'GOOGLE_API_KEY'], [/^xox[abp]-/, 'SLACK_TOKEN'], [/^shp(at|ss|ca)_/, 'SHOPIFY_TOKEN'], [/^re_/, 'RESEND_API_KEY'], [/^EAA/, 'META_ACCESS_TOKEN'], [/^(secret_|ntn_)/, 'NOTION_TOKEN'], [/^hf_/, 'HF_TOKEN'], [/^r8_/, 'REPLICATE_API_TOKEN']];
+const keyNice = k => k.label || k.name.replace(/_(API_KEY|SECRET_KEY|ACCESS_TOKEN|API_TOKEN|TOKEN|KEY|SECRET)$/, '').replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
+function renderKeys(el) {
+  const head = `<div class="skhead"><h2>YOUR KEYS<small>Kept in this Mac's Keychain. Only the last 4 ever show.</small></h2><button class="pill" id="kchk">Check all</button></div>`;
+  if (!KEYS) { el.innerHTML = head + '<p class="sub2">Loading…</p>'; return; }
+  if (KEYS === 'phone') { el.innerHTML = head.replace(/<button.*<\/button>/, '') + '<div class="tempty"><b>Keys stay on the Mac.</b><p>Open HQ there to see or add them.</p></div>'; return; }
+  if (!S.sections.some(x => x.id === keySec)) keySec = secOf(sec)?.id || S.sections[0]?.id || '';
+  const of = sc => KEYS.filter(k => k.scope === sc), G = of('global'), mine = of(keySec), name = S.sections.find(x => x.id === keySec)?.name || '';
+  const word = k => k.works === true ? '<span class="tst ok">● Works</span>' : k.works === false ? `<span class="tst bad">● ${esc(k.note || 'Refused')}</span>` : `<span class="tst">● ${k.checkedAt ? esc(k.note || 'No free check') : 'Not checked'}</span>`;
+  const add = sc => `<form class="kadd" data-sc="${esc(sc)}" autocomplete="off"><input class="kv" type="password" autocomplete="new-password" placeholder="Paste a key for ${sc === 'global' ? 'every chat' : esc(name)}"><input class="kn" placeholder="Name, like OPENAI_API_KEY" autocapitalize="characters" spellcheck="false"><button class="sbtn p">Save</button></form>`;
+  const tbl = l => l.length ? `<div class="ktbl"><div class="kr kh"><span>KEY</span><span>CHATS CALL IT</span><span>ENDS</span><span>WORKS?</span><span>LAST CHECK</span><span></span></div>${l.map(k => `<div class="kr"><span class="kk"><i class="tini">${esc(keyNice(k).slice(0, 2))}</i>${esc(keyNice(k))}</span><code>${esc(k.name)}</code><span>•••• ${esc(k.last4)}</span>${word(k)}<span class="sub2">${k.checkedAt ? (ago(k.checkedAt) === 'now' ? 'Just now' : ago(k.checkedAt) + ' ago') : 'Tried when a chat uses it'}</span><button class="tx" data-kx="${esc(k.name)}" data-ks="${esc(k.scope)}" title="Remove">×</button></div>`).join('')}</div>` : '';
+  if (isPhone()) { const works = KEYS.filter(k => k.works === true).length, ro = !onMac;
+    const chip = k => `<div class="kchip"><i class="tini">${esc(keyNice(k).slice(0, 2))}</i><div><b>${esc(keyNice(k))}</b><span>${esc(k.name)} · •••• ${esc(k.last4)}</span></div>${word(k)}${ro ? '' : `<button class="tx" data-kx="${esc(k.name)}" data-ks="${esc(k.scope)}">×</button>`}</div>`;
+    el.innerHTML = `<div class="ksum"><span><b>${KEYS.length}</b> key${KEYS.length === 1 ? '' : 's'} &nbsp;<b>${works}</b> work</span>${ro ? '' : '<button class="pill" id="kchk">Check all</button>'}</div>
+      <div class="kbox"><h4>🌐 GLOBAL <em>every chat can use these</em></h4><div class="kchips">${G.map(chip).join('') || '<p class="sub2">No global keys yet.</p>'}</div>${ro ? '' : add('global')}</div>
+      <div class="ktabs ph">${S.sections.map(x => `<button data-ks2="${esc(x.id)}" class="${x.id === keySec ? 'on' : ''}">${esc(x.name)} <b>${of(x.id).length}</b></button>`).join('')}</div>
+      <div class="kbox"><h4>${esc(name.toUpperCase())} <em>only ${esc(name)} chats get these</em></h4><div class="kchips">${mine.map(chip).join('') || `<p class="sub2">No ${esc(name)} keys yet.</p>`}</div>${ro ? '<p class="sub2 kro">To add or remove a key, use HQ on the Mac. Keys never travel to the phone.</p>' : add(keySec)}</div>`;
+  } else
+  el.innerHTML = head + `<div class="kbox"><h4>🌐 GLOBAL <em>every chat can use these</em></h4>${add('global')}${tbl(G) || '<p class="sub2">No global keys yet.</p>'}</div>
+    <div class="ktabs">${S.sections.map(x => `<button data-ks2="${esc(x.id)}" class="${x.id === keySec ? 'on' : ''}">${esc(x.name)} <b>${of(x.id).length}</b></button>`).join('')}</div>
+    <div class="kbox"><h4>${esc(name.toUpperCase())} <em>only ${esc(name)} chats get these</em></h4>${add(keySec)}${tbl(mine) || `<p class="sub2">No ${esc(name)} keys yet.</p>`}</div>`;
+  el.querySelectorAll('[data-ks2]').forEach(b => b.onclick = () => { keySec = b.dataset.ks2; renderKeys(el); });
+  el.querySelector('#kchk') && (el.querySelector('#kchk').onclick = async e => { e.target.disabled = true; e.target.textContent = 'Checking…'; const r = await post('/api/keys', { op: 'check' }); if (r.keys) KEYS = r.keys; renderKeys(el); });
+  el.querySelectorAll('.kadd').forEach(fm => { const v = fm.querySelector('.kv'), n = fm.querySelector('.kn');
+    v.oninput = () => { if (!n.value || n.dataset.auto) { const hit = KEYLOOK.find(x => x[0].test(v.value.trim())); n.value = hit ? hit[1] : ''; n.dataset.auto = '1'; } };
+    n.oninput = () => { delete n.dataset.auto; };
+    fm.onsubmit = async e => { e.preventDefault(); if (!v.value.trim()) return toast('Paste the key first.', 2200); if (!n.value.trim()) { n.focus(); return toast('Give it a name, so chats know what it is.', 2600); }
+      const up = n.value.trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_'); if (KEYS.some(k => k.name === up && k.scope === fm.dataset.sc) && !confirm(`Replace the ${up} you already have here?`)) return;
+      const r = await post('/api/keys', { op: 'add', name: n.value, value: v.value, scope: fm.dataset.sc }); v.value = ''; if (r.error) return toast(r.error, 3200); KEYS = r.keys; toast('Saved to the Keychain. Chats get it the next time they start.', 2600); renderKeys(el); }; });
+  el.querySelectorAll('[data-kx]').forEach(b => b.onclick = async () => { if (!confirm(`Remove ${b.dataset.kx} from the Keychain? Chats that use it stop working with it.`)) return; const r = await post('/api/keys', { op: 'remove', name: b.dataset.kx, scope: b.dataset.ks }); if (r.error) return toast(r.error, 3000); KEYS = r.keys; renderKeys(el); });
+}
+async function loadConn(fresh) { const r = await fetch('/api/connect' + (fresh ? '?fresh=1' : '')).then(x => x.json()).catch(() => ({ error: 'Could not reach Claude. Try Refresh.', connectors: [], plugins: [], servers: [] })); CXN = r; if (view === 'tools' && toolTab === 'connections') renderTools(); if (view === 'settings' && setPane === 'permissions') renderSettings(); }
+async function connOp(body, busy, ok) { if (cxBusy) return; cxBusy = busy; renderTools(); const r = await post('/api/connect', body); cxBusy = ''; if (r.error) toast(r.error, 4200); else { CXN = r; if (ok) toast(ok, 2800); } renderTools(); }
+function renderConn(el) {
+  const head = `<div class="skhead"><h2>CONNECTIONS<small>What your chats can reach: accounts, plugins and your own servers</small></h2><button class="pill" id="cref">${CXN ? 'Refresh' : 'Checking…'}</button></div>`;
+  if (!CXN) { el.innerHTML = isPhone() ? '<div class="cxskel"><i></i><b></b><b></b><b></b><b></b></div>' : head + '<p class="sub2">Asking Claude what is connected. This takes a few seconds.</p>'; return; }
+  const ph = !onMac, C = CXN.connectors, P = CXN.plugins, M = CXN.servers;
+  const SW = { on: '<span class="tst ok">● Connected</span>', signin: '<span class="tst ask need">● Needs sign-in</span>', bad: '<span class="tst bad">● Not answering</span>' };
+  const r = (ic, n, sub, right) => `<div class="tool"><span class="tini">${ic}</span><div class="tmain"><div class="tname">${esc(n)}</div><div class="tnote">${sub}</div></div>${right}</div>`;
+  const web = `<button class="pill" data-cweb>Open claude.ai</button>`;
+  const LG = n => { const h = [...n].reduce((a, c) => a * 31 + c.charCodeAt(0) >>> 0, 7); return `<span class="cxlogo" style="--h:${h % 360}">${esc(n.replace(/[^A-Za-z0-9]/g, '').slice(0, 1).toUpperCase())}</span>`; };
+  const SL = { on: '<span class="cxs ok">Connected</span>', signin: '<span class="cxs ask">Needs sign-in</span>', bad: '<span class="cxs bad">Not answering</span>' };
+  const cat = (CXN.catalog || []).map(x => r(LG(x.name), x.name, '<span class="cxs">Not added</span>', cxBusy === x.id ? '<span class="sub2">Adding…</span>' : `<button class="sbtn p cxgo" data-cadd="${esc(x.id)}">Connect</button>`)).join('');
+  const body = cxTab === 'connectors' ? (isPhone() ? C.map(x => r(LG(x.name), x.name, SL[x.status] || '', '')).join('') + cat
+      : (C.map(x => r('🔗', x.name, 'From your Claude account', SW[x.status] + (x.status === 'on' ? '' : `<button class="pill" data-cweb>Sign in</button>`))).join('') || '<p class="sub2">No connectors found on your Claude account.</p>') + (cat ? `<h3 class="cxsub">MORE YOU CAN CONNECT</h3>${cat}` : ''))
+    : cxTab === 'plugins' ? P.map(x => r('🧩', x.name, esc((x.synced ? 'synced from claude.ai' : x.from) + (x.version ? ' · ' + x.version : '')), cxBusy === x.id ? '<span class="sub2">Working…</span>' : `<span class="tst ${x.on ? 'ok' : ''}">● ${x.on ? 'On' : 'Off'}</span>${ph ? '' : `<label class="tg"><input type="checkbox" data-pt="${esc(x.id)}" ${x.on ? 'checked' : ''}><i></i></label>${x.synced ? '' : `<button class="pill" data-pu="${esc(x.id)}">Uninstall</button>`}`}`)).join('') || '<p class="sub2">No plugins yet.</p>'
+    : M.map(x => r('🛠', x.name.replace(/^plugin:(.+?):(.+)$/, (_, a, b) => b.replace(/\b\w/g, z => z.toUpperCase())), x.name.startsWith('plugin:') ? `Comes with the ${esc(x.name.split(':')[1].replace(/-/g, ' '))} plugin` : x.where === 'web' ? 'A web server' : 'Runs on this Mac', SW[x.status] + (x.removable && !ph ? `<button class="tx" data-mx="${esc(x.name)}" title="Remove">×</button>` : ''))).join('') || '<p class="sub2">None yet.</p>';
+  const side = ph ? '<div class="tcard"><p class="sub2">Change these from HQ on the Mac.</p></div>' : cxTab === 'connectors' ? `<div class="tcard"><h4>+ ADD A CONNECTOR</h4><p class="sub2">Gmail, Drive, Notion and the rest connect to your Claude account, and every chat gets them.</p>${web}</div>`
+    : cxTab === 'plugins' ? `<div class="tcard"><h4>🛍 BROWSE PLUGINS</h4><div class="trow"><input id="pq" placeholder="Search plugins" autocomplete="off"></div><p class="sub2" id="pqs">Type what you want it to do, like "figma" or "pdf"</p><div id="pqr"></div></div>`
+    : `<div class="tcard"><h4>+ ADD YOUR OWN</h4><div class="trow"><input id="mn" placeholder="Name" autocomplete="off"></div><div class="trow"><input id="mu" placeholder="https:// address" autocomplete="off"><button class="sbtn p" id="madd">Add</button></div><p class="sub2">A tool server (MCP) you run or were given. Only add ones you trust: every chat can use it.</p></div>`;
+  el.innerHTML = head + `${CXN.error ? `<p class="sub2 red">${esc(CXN.error)}</p>` : ''}${ph ? '' : `<h3 class="cxsub">SET UP FOR YOUR CHATS</h3><div class="pcxg three">${setupCards()}</div>`}<div class="cxtabs">${[['connectors', '🔗 Connectors', C.length], ['plugins', '🧩 Plugins', P.length], ['own', '🛠 Your own', M.length]].map(([k, n, x]) => `<button data-cx="${k}" class="${cxTab === k ? 'on' : ''}">${n} <b>${x}</b></button>`).join('')}</div><div class="tcols"><div class="tleft">${body}</div><div class="tright">${side}</div></div>`;
+  const q = x => el.querySelector(x), qa = x => el.querySelectorAll(x);
+  q('#cref').onclick = e => { e.target.textContent = 'Checking…'; loadConn(true); };
+  qa('[data-setup]').forEach(b => b.onclick = () => startSetup(b.dataset.setup));
+  qa('[data-cx]').forEach(b => b.onclick = () => { cxTab = b.dataset.cx; renderConn(el); });
+  qa('[data-cweb]').forEach(b => b.onclick = () => post('/api/openurl', { url: 'https://claude.ai/settings/connectors' }));
+  qa('[data-cadd]').forEach(b => b.onclick = () => { const x = CXN.catalog.find(c => c.id === b.dataset.cadd); connOp({ op: 'mcpadd', name: x.id, url: x.url }, x.id, `${x.name} added for every chat. The first chat that uses it asks you to sign in.`); });
+  qa('[data-pt]').forEach(b => b.onchange = () => connOp({ op: b.checked ? 'enable' : 'disable', id: b.dataset.pt }, b.dataset.pt, (b.checked ? 'On' : 'Off') + ' for every new chat.'));
+  qa('[data-pu]').forEach(b => b.onclick = () => { if (confirm(`Uninstall ${P.find(x => x.id === b.dataset.pu)?.name}? Chats stop having it.`)) connOp({ op: 'uninstall', id: b.dataset.pu }, b.dataset.pu, 'Uninstalled.'); });
+  qa('[data-mx]').forEach(b => b.onclick = () => { if (confirm(`Remove ${b.dataset.mx}? Chats stop being able to reach it.`)) connOp({ op: 'mcpremove', name: b.dataset.mx }, b.dataset.mx, 'Removed.'); });
+  q('#madd') && (q('#madd').onclick = () => connOp({ op: 'mcpadd', name: q('#mn').value, url: q('#mu').value }, 'mcp', 'Added. New chats can reach it.'));
+  const pq = q('#pq'); if (pq) { let t = 0; pq.oninput = () => { clearTimeout(t); t = setTimeout(async () => { const v = pq.value.trim(); if (v.length < 2) { q('#pqr').innerHTML = ''; return; } q('#pqs').textContent = 'Searching…'; const l = (await fetch('/api/connect/browse?q=' + encodeURIComponent(v)).then(x => x.json()).catch(() => ({}))).list || []; if (pq.value.trim() !== v || !el.contains(pq)) return;
+    q('#pqs').textContent = l.length ? 'Plugins are code made by others. Install ones you trust.' : 'Nothing found.'; q('#pqr').innerHTML = l.map(x => `<div class="pqi"><b>${esc(x.name)}</b><p>${esc(x.description)}</p><span>${esc(x.from)} · ${x.installs.toLocaleString()} installs</span>${P.some(y => y.id === x.id) ? '<em>Installed</em>' : `<button class="pill" data-pi="${esc(x.id)}">Install</button>`}</div>`).join('');
+    qa('[data-pi]').forEach(b => b.onclick = () => { if (confirm(`Install ${l.find(x => x.id === b.dataset.pi)?.name}? It's code made by someone else, and every new chat will have it.`)) connOp({ op: 'install', id: b.dataset.pi }, b.dataset.pi, 'Installed. New chats have it.'); }); }, 350); }; }
+}
 let TO = null;
-async function loadTools() { TO = await fetch('/api/tools').then(r => r.json()).catch(() => null); renderTools(); }
+const SETUPS = [
+  ['gmail', 'Gmail', '✉️', 'Chats read and draft your email', 'Set up Gmail for my HQ chats. First check whether the Gmail connector is already on my Claude account. If it is not, walk me through turning it on at claude.ai/settings/connectors, one step at a time, and wait for me after each step. Then read the subject lines of my 3 newest emails to prove it works. Never send, delete or label anything.'],
+  ['texts', 'Texts', '💬', 'Chats read your iMessages on this Mac', 'Set up text reading for my HQ chats, read only, on this Mac. Check whether my Messages history (~/Library/Messages/chat.db) can be read. If it cannot, walk me through giving HQ Full Disk Access in System Settings, one step at a time, and wait for me after each step. Then show me who my 3 latest texts are from to prove it works. Never send a text.'],
+  ['plaid', 'Bank accounts', '🏦', 'Balances and spending, read only (Plaid)', 'Set up my bank accounts in HQ with Plaid, read only. Go one step at a time and wait for me after each: 1) I make a free Plaid account and pick the free Trial plan (no card needed); 2) I paste the client id and secret myself in Settings > Tools & connections > Keys, never in this chat; 3) build a small page on this Mac where I connect my banks; 4) a sync that saves balances and transactions to a file on this Mac only. Tell me about any cost before it happens. Never move money.'],
+];
+const setupCards = () => SETUPS.map(([k, n, ic, d]) => { const on = k === 'gmail' && CXN?.connectors?.some(x => /gmail/i.test(x.name) && x.status === 'on'); return `<div class="pcx"><span class="pcxi">${ic}</span><b>${n}</b><span>${d}</span>${on ? '<em class="cxs ok">Connected</em>' : `<button class="sbtn p" data-setup="${k}">Set it up</button>`}</div>`; }).join('');
+async function startSetup(k) { const x = SETUPS.find(s => s[0] === k); if (!x) return; const r = await post('/api/new', { text: x[4] }); if (r.chat) { toast(`Started a chat to set up ${x[1]}. It walks you through it.`, 3200); openChat(r.chat.id); } else toast(r.error || 'Could not start the chat', 3000); }
+const askChat = t => t.askedBy && S.chats.find(c => clean(c.title) === t.askedBy);
+let toolTab = 'tools', KEYS = null, keySec = '', CXN = null, cxTab = 'connectors', cxFound = null, cxBusy = '';
+async function loadTools() { if (toolTab === 'keys') { const r = await fetch('/api/keys'); KEYS = r.ok ? (await r.json()).keys : 'phone'; } if (toolTab === 'connections' && !CXN) loadConn(); TO = await fetch('/api/tools').then(r => r.json()).catch(() => null); renderTools(); }
+function toolDrop() {
+  const TDN = { tools: 'Tools', keys: 'Keys', connections: 'Connections' }, CHEV = '<svg viewBox="0 0 24 24"><path d="M7 10l5 5 5-5"/></svg>';
+  let b = $('#tdrop'); const on = isPhone() && view === 'tools';
+  if (!b) { b = document.createElement('button'); b.id = 'tdrop'; $('#top').appendChild(b);
+    b.onclick = e => { e.stopPropagation(); const old = $('#tdmenu'); if (old) { old.remove(); b.classList.remove('open'); return; } b.classList.add('open');
+      const m = document.createElement('div'); m.id = 'tdmenu'; m.innerHTML = Object.entries(TDN).map(([k, n]) => `<button data-td="${k}">${n}${k === toolTab ? '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' : ''}</button>`).join('');
+      document.body.appendChild(m); const r = b.getBoundingClientRect(); m.style.top = r.bottom + 6 + 'px'; m.style.right = innerWidth - r.right + 'px';
+      const close = () => { m.remove(); b.classList.remove('open'); document.removeEventListener('click', close); };
+      m.onclick = ev => { const x = ev.target.closest('[data-td]'); if (x) go(x.dataset.td === 'tools' ? '#/tools' : '#/tools/' + x.dataset.td); };
+      setTimeout(() => document.addEventListener('click', close), 0); };
+  }
+  b.hidden = !on; if (on) b.innerHTML = `${TDN[toolTab] || 'Tools'}${CHEV}`;
+}
 function renderTools() {
-  const el = $('#tools'); if (!TO) { el.innerHTML = '<p class="sub2">Loading…</p>'; return; }
-  const T = TO.tools, ready = T.filter(t => t.status === 'ready'), ask = T.filter(t => t.status === 'ask'), miss = T.filter(t => t.status === 'missing');
+  toolDrop();
+  const root = $('#tools'); if (!TO) { root.innerHTML = '<p class="sub2">Loading…</p>'; return; }
+  root.innerHTML = `<div class="tshell"><nav class="tnav">${[['tools', 'Tools', TO.tools.length], ['keys', 'Keys', ''], ['connections', 'Connections', '']].map(([k, n, x]) => `<button data-tt="${k}" class="${toolTab === k ? 'on' : ''}">${TNI[k]}<span>${n}</span>${x ? `<b>${x}</b>` : ''}</button>`).join('')}</nav><div class="tbody"></div></div>`;
+  root.querySelectorAll('[data-tt]').forEach(b => b.onclick = () => go(b.dataset.tt === 'tools' ? '#/tools' : '#/tools/' + b.dataset.tt));
+  const el = root.querySelector('.tbody');
+  if (toolTab === 'keys') return renderKeys(el); if (toolTab === 'connections') return renderConn(el);
+  const T = TO.tools, ready = T.filter(t => t.status === 'ready'), ask = T.filter(t => t.status === 'ask'), step = ask.filter(t => t.askedAt), fresh = ask.filter(t => !t.askedAt), miss = T.filter(t => t.status === 'missing');
   const ini = n => esc(n.replace(/[^A-Za-z0-9 ]/g, '').split(/\s+/).filter(Boolean).slice(0, 2).map(w => w[0]).join('').toUpperCase() || '•');
   const ico = t => t.kind === 'app' ? '▭' : t.kind === 'folder' ? '📁' : t.kind === 'file' ? '📄' : '🌐';
-  const st = t => ({ ready: '<span class="tst ok">● Ready</span>', ask: `<button class="tst ask" data-tallow="${esc(t.id)}" title="Let chats use it without asking">○ Ask first · Allow</button>`, missing: '<span class="tst bad">● Not found</span>' })[t.status];
-  const row = t => `<div class="tool" data-tid="${esc(t.id)}"><span class="tini">${ini(t.name)}</span><div class="tmain"><div class="tname">${esc(t.name)}</div><div class="tnote" data-tnote="${esc(t.id)}" title="Click to edit what it's for">${esc(t.note || (t.addedAt ? 'Added ' + dayWord(t.addedAt).toLowerCase() : 'Add a note'))}</div></div>
-    <div class="thow">${ico(t)} ${esc(t.how)}${t.url ? ` <a href="#" data-turl="${esc(t.url)}">open</a>` : ''}</div>${st(t)}<button class="tx" data-trm="${esc(t.id)}" title="Remove">×</button></div>`;
+  const st = t => ({ ready: '<span class="tst ok">● Ready</span>', ask: `<button class="tst ask${t.askedAt ? ' need' : ''}" data-tallow="${esc(t.id)}" title="Let chats use it without asking">${t.askedAt ? '● Needs your OK · Allow' : '○ Not used yet · Allow'}</button>`, missing: '<span class="tst bad">● Not found</span>' })[t.status];
+  const KW = t => ({ app: 'An app on this computer', folder: 'A folder on this computer', file: 'A file on this computer' }[t.kind] || 'In your Chrome');
+  const row = t => `<div class="tool" data-tid="${esc(t.id)}" data-kw="${esc(KW(t))}"><span class="tini">${ini(t.name)}</span><div class="tmain"><div class="tname">${esc(t.name)}</div><div class="tnote" data-tnote="${esc(t.id)}" data-kw="${esc(KW(t))}" title="Click to edit what it's for">${t.askedAt && t.status === 'ask' ? esc((t.askedBy || 'A chat') + ' asked ' + dayWord(t.askedAt).toLowerCase()) : esc(t.note || (t.addedAt ? (t.auto ? 'Found on this Mac ' : 'Added ') + dayWord(t.addedAt).toLowerCase() : 'Add a note'))}</div></div>
+    <div class="thow">${ico(t)} ${esc(t.how)}${t.url ? ` <a href="#" data-turl="${esc(t.url)}">open</a>` : ''}</div>${st(t)}${t.askedAt && t.status === 'ask' && askChat(t) ? `<button class="pill" data-topen="${esc(askChat(t).id)}">Open chat</button>` : ''}<button class="tx" data-trm="${esc(t.id)}" title="Remove">×</button></div>`;
   const grp = (name, l, tip) => l.length ? `<div class="tgrp"><h3>${name} <span>${l.length}</span>${tip ? `<em>${tip}</em>` : ''}</h3>${l.map(row).join('')}</div>` : '';
   const pct = T.length ? Math.round(ready.length / T.length * 100) : 0;
-  el.innerHTML = `<div class="skhead"><h2>YOUR TOOLS<small>What you work in, and how your chats reach each one</small></h2><button class="pill" id="tref">Refresh</button></div>
+  const ph = isPhone(), groups = T.length ? grp('READY', ready) + grp('NEEDS ONE STEP', step, ph ? '' : 'A chat asked. One tap.') + grp('NOT USED YET', fresh, ph ? '' : 'Each one asks the first time a chat needs it.') + grp('NOT FOUND', miss, ph ? '' : 'Moved or deleted. Remove it or add it again.')
+    : '<div class="tempty"><b>No tools yet.</b><p>Add the apps, sites and folders you work in. Every chat sees this list, so it knows to open Final Cut instead of guessing, or to use your Instagram in Chrome.</p></div>';
+  if (ph) el.innerHTML = `${T.length ? `<div class="tmeter ph"><b>${ready.length} OF ${T.length}</b> ready<i><u style="width:${pct}%"></u></i></div>` : ''}${groups}
+    <div class="tcard tadd"><h4>+ ADD ONE</h4><div class="trow"><input id="tadd" placeholder="A tool, site or app" autocomplete="off"><button class="sbtn" id="taddb">Add</button></div>
+      <div class="trow tpick"><button class="pill" id="tfold"><svg viewBox="0 0 24 24"><path d="M3 7h6l2 2h10v10H3z"/></svg>A folder</button><button class="pill" id="tfile"><svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/></svg>A file</button></div></div>`;
+  else el.innerHTML = `<div class="skhead"><h2>YOUR TOOLS<small>What you work in, and how your chats reach each one</small></h2><button class="pill" id="tref">Refresh</button></div>
     <div class="tcols"><div class="tleft">
-      ${T.length ? grp('READY', ready) + grp('ASK FIRST', ask, 'A chat asks you the first time it needs one.') + grp('NOT FOUND', miss, 'Moved or deleted. Remove it or add it again.')
+      ${T.length ? grp('READY', ready) + grp('NEEDS ONE STEP', step, 'A chat asked. One tap.') + grp('NOT USED YET', fresh, 'Each one asks the first time a chat needs it.') + grp('NOT FOUND', miss, 'Moved or deleted. Remove it or add it again.')
         : '<div class="tempty"><b>No tools yet.</b><p>Add the apps, sites and folders you work in. Every chat sees this list, so it knows to open Final Cut instead of guessing, or to use your Instagram in Chrome.</p></div>'}
     </div><div class="tright">
       ${T.length ? `<div class="tmeter"><b>${ready.length} OF ${T.length}</b> ready<i><u style="width:${pct}%"></u></i></div>` : ''}
@@ -1630,30 +2970,38 @@ function renderTools() {
         ${ask.length && !TO.chrome ? '<p class="sub2 red">Sites need <a href="#/settings/permissions">Use Chrome</a> turned on in Settings.</p>' : ''}</div>
       <div class="tcard"><h4>WHAT EVERY CHAT READS</h4><p class="sub2">Chats use these first, and ask you with a card when one isn't ready.</p>
         <ul class="tread">${T.map(t => `<li><b>${esc(t.name)}</b> · ${esc(t.how[0].toLowerCase() + t.how.slice(1))} · <span class="${t.status === 'ready' ? 'ok' : t.status === 'ask' ? 'ask' : 'bad'}">${t.status === 'ready' ? 'ready' : t.status === 'ask' ? 'ask first' : 'not found'}</span></li>`).join('') || '<li class="sub2">Nothing yet.</li>'}</ul>
-        <p class="sub2">Names and places only: never a password or a key. Keys go in <a href="#/settings/apikeys">Settings › API Keys</a>. Folders you add here open up to every chat.</p></div>
+        <p class="sub2">Names and places only: never a password or a key. Keys go in <a href="#/tools/keys">Keys</a>. Folders you add here open up to every chat.</p></div>
     </div></div>`;
   const q = s => el.querySelector(s), qa = s => el.querySelectorAll(s);
   const done = (r, msg) => { if (r.error) { toast(r.error, 3000); return false; } if (msg) toast(msg, 2200); loadTools(); return true; };
   const add = async text => { if (!text.trim()) return; const r = await post('/api/tools', { op: 'add', text }); done(r, r.tool && `Added ${r.tool.name}: ${r.tool.how.toLowerCase()}`); };
-  q('#tref').onclick = loadTools;
+  q('#tref') && (q('#tref').onclick = loadTools);
   q('#taddb').onclick = () => add(q('#tadd').value);
   q('#tadd').onkeydown = e => { if (e.key === 'Enter') add(e.target.value); };
   qa('[data-tsug]').forEach(b => b.onclick = () => add(b.dataset.tsug));
-  [['#tfold', 'folder'], ['#tfile', 'file']].forEach(([id, kind]) => q(id) && (q(id).onclick = async () => { toast('Pick it in the window that opened…', 4000); const r = await post('/api/tools', { op: 'pick', kind }); if (r.error === 'Nothing picked.') return; done(r, r.tool && `Added ${r.tool.name}`); }));
+  [['#tfold', 'folder'], ['#tfile', 'file']].forEach(([id, kind]) => q(id) && (q(id).onclick = async () => { toast(onMac ? 'Pick it in the window that opened…' : 'Pick it on the Mac, in the window that opened there.', 4000); const r = await post('/api/tools', { op: 'pick', kind }); if (r.error === 'Nothing picked.') return; done(r, r.tool && `Added ${r.tool.name}`); }));
   qa('[data-tallow]').forEach(b => b.onclick = async () => done(await post('/api/tools', { op: 'allow', id: b.dataset.tallow }), 'Chats can use it now without asking.'));
   qa('[data-trm]').forEach(b => b.onclick = async () => { const t = T.find(x => x.id === b.dataset.trm); if (!confirm(`Take ${t?.name} off your tools? Chats stop seeing it.`)) return; done(await post('/api/tools', { op: 'remove', id: b.dataset.trm })); });
+  qa('[data-topen]').forEach(b => b.onclick = () => openChat(b.dataset.topen));
   qa('[data-turl]').forEach(a => a.onclick = e => { e.preventDefault(); post('/api/openurl', { url: a.dataset.turl }); });
   qa('[data-tnote]').forEach(n => n.onclick = async () => { const t = T.find(x => x.id === n.dataset.tnote); const v = prompt(`What is ${t.name} for?`, t.note || ''); if (v === null) return; done(await post('/api/tools', { op: 'note', id: t.id, note: v })); });
 }
 
 // ---------- settings ----------
 // Every control here saves one setting (data-k) and the server or this window acts on it. Nothing is just for show.
-let ST = null, setPane = 'goal', setQ = '';
+const SETI = {goal:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="M12 12h.01"/>',accounts:'<circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.4 3-5 6-5s5.4 1.6 6 5M16 5.5a3 3 0 0 1 0 5.6M18 14.6c1.6.6 2.6 2 3 4.4"/>',chats:'<path d="M4 5h16v11H9l-5 4z"/>',models:'<path d="M12 3l2 7 7 2-7 2-2 7-2-7-7-2 7-2z"/>',usage:'<path d="M4 17a8.5 8.5 0 1 1 16 0M12 15l4-5"/>',business:'<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5h6v2M3 12h18"/>',team:'<path d="M4 8l4 3 4-6 4 6 4-3-2 10H6z"/>',permissions:'<path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/>',apikeys:'<circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l3 3"/>',skillsl:'<path d="M10 4h4v3a2 2 0 1 0 4 0V4h2v16h-6v-3a2 2 0 1 0-4 0v3H4V4h6z"/>',rules:'<path d="M6 3h9l4 4v14H6z"/><path d="M9 13l2 2 4-4"/>',info:'<circle cx="12" cy="8" r="3.6"/><path d="M5 20c.8-4 3.4-6 7-6s6.200 2 7 6"/>',notify:'<path d="M6 16V11a6 6 0 1 1 12 0v5l2 2H4zM10 21h4"/>',look:'<path d="M12 3a9 9 0 1 0 0 18c1.500 0 2-1 1.500-2-.7-1.500.3-3 2-3H18a3 3 0 0 0 3-3c0-5.500-4-10-9-10z"/><path d="M7.500 11h.01M10 7.500h.01M14.500 7.500h.01"/>',keys:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/>',phone:'<rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/>',mac:'<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 20h20"/>',help:'<circle cx="12" cy="12" r="9"/><path d="M9.500 9.500a2.500 2.500 0 1 1 3.500 2.300c-.7.3-1 .9-1 1.700M12 17h.01"/>',updates:'<path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>',privacy:'<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>'};
+const seti = id => `<svg viewBox="0 0 24 24">${SETI[id] || ''}</svg>`;
+const SETD = {"goal": "What you're working toward", "accounts": "The Claude logins HQ runs on", "chats": "How chats sort, tidy up and queue", "models": "Which Claude does what, and how hard it thinks", "usage": "What you have used and when HQ slows down", "business": "What every chat knows about your business", "team": "Your managers and what each one owns", "permissions": "What chats may do on their own, and what always asks you first", "apikeys": "Your tools, keys and connections", "skillsl": "New skills wait here for your yes before any chat uses them", "rules": "Changes to your Claude rules, from how you really use it", "info": "Your name, emails and business details", "notify": "Banners and quiet hours", "look": "Light or dark, the window behind everything, and how replies look", "keys": "Your groups in the chat list, and the keys that work everywhere", "phone": "Your phone, dictation and voice", "mac": "This computer", "help": "Your account and where to get help", "updates": "What version you have", "privacy": "What leaves this Mac and what stays"};
+// one tap: colors, light or dark, and what's behind it. Every part can still be changed below.
+const THEMES = [['HQ', 'dark', 'original', '#3cc5f7', '#000', '#0a3040'], ['Daylight', 'light', 'original', '#0a84c6', '#fff', '#d5e8f5'], ['Rosé', 'dark', 'original', '#ff7ab6', '#0c0508', '#45162b'], ['Blush', 'light', 'original', '#d6337f', '#fdf5f5', '#f8c9dd'], ['Ultraviolet', 'dark', 'midnight', '#8f6bff', '#070413', '#241a5c'], ['Lagoon', 'dark', 'forest', '#7fd8c8', '#030d0c', '#123f3a'], ['Sunset', 'dark', 'studio', '#ff8a73', '#0f0605', '#4a1f18'], ['Champagne', 'dark', 'original', '#f0d9a0', '#050403', '#37301c'], ['Graphite', 'dark', 'mono', '#cfd6e2', '#0c0d0f', '#34373d'], ['Paper', 'light', 'mono', '#1f2a37', '#f4f1ea', '#d8d8d6']];
+const KITD = { original: "HQ's own colors and glass", loya: 'Brighter cyan on slate', studio: 'Warm orange on black', midnight: 'Violet over deep navy', forest: 'Jade green on dark pine', mono: 'Gray and white, no color' };
+const card = (title, body, hint = '') => `<section class="lcard"><h4>${title}${hint ? ` <span>${hint}</span>` : ''}</h4>${body}</section>`;
+let ST = null, setPane = 'goal', setQ = '', SKL = null, SKL_ASK = false, skq = '';
 const PANES = [
   ['WORK', [['goal', 'Goal', '◎', '#ff8a3d', 'goal focus target past section'], ['accounts', 'Claude accounts', '👤', '#5b8cff', 'account plan login'], ['chats', 'Chats', '💬', '#3cc5f7', 'archive squeeze compact folder sort queue message'],
     ['models', 'Models', '✦', '#b18cff', 'model opus sonnet haiku fable effort fast fallback helper thinking style language memory git'], ['usage', 'Usage & limits', '◔', '#3ddc84', 'usage limit warn running cap ring'],
     ['business', 'Your business', '▣', '#f5b343', 'business voice hours north star focus bottleneck sections'], ['team', 'Team & seats', '👥', '#ff7ab6', 'team seats org chart owners'],
-    ['permissions', 'Permissions & tools', '⛨', '#ff5257', 'permissions access stops money sending posting deleting tools browser pages files folders rules'], ['apikeys', 'API Keys', '🔑', '#ffad5c', 'api keys keychain'],
+    ['permissions', 'Permissions', '⛨', '#ff5257', 'permissions access stops money sending posting deleting tools browser pages files folders rules connections skills'], ['apikeys', 'Tools & connections', '🔑', '#ffad5c', 'tools connections api keys keychain plaid bank gmail email texts messages connectors plugins'],
     ['skillsl', 'Skills', '⧉', '#4ade80', 'skills new wait yes'], ['rules', 'Rules check-up', '✓', '#2b7fd8', 'rules claude.md check monthly']]],
   ['YOU', [['info', 'Information', 'ℹ︎', '#5b8cff', 'profile name phone email address business ein'], ['notify', 'Notifications', '🔔', '#ff5257', 'notifications banner quiet hours buzz recap'],
     ['look', 'Look', '◐', '#b18cff', 'look mode light dark glass theme kit color font text icons spacing animations clock replies section'], ['keys', 'Sidebar & keys', '⌘', '#3cc5f7', 'sidebar rail sort launch width send return keys pinned unread counts'],
@@ -1690,6 +3038,7 @@ function applyLook() {
   h.dataset.anim = reduce ? 'off' : st.animations;
   if (st.accent && st.accent !== '#3cc5f7') h.style.setProperty('--blue', st.accent); else h.style.removeProperty('--blue');
   h.style.setProperty('--ts', (st.textScale || 100) / 100);
+  if (st.pageWidth) h.style.setProperty('--pvw', st.pageWidth + 'px'); else h.style.removeProperty('--pvw');
   h.style.setProperty('--sidew', (st.sideWidth || 470) + 'px');
   h.classList.toggle('nocounts', !st.counts);
   h.classList.toggle('nodots', !st.unreadDots);
@@ -1709,11 +3058,115 @@ const seg = (k, opts) => `<div class="seg">${opts.map(([v, l]) => `<button data-
 const sel = (k, opts) => `<select class="sel" data-k="${k}">${opts.map(([v, l]) => `<option value="${esc(v)}" ${String(PR[k]) === String(v) ? 'selected' : ''}>${l}</option>`).join('')}</select>`;
 const rng = (k, min, max, step, show) => `<input type="range" data-k="${k}" min="${min}" max="${max}" step="${step}" value="${PR[k]}"><b class="rv" data-for="${k}">${show(PR[k])}</b>`;
 const r2 = (label, ctl, hint = '') => `<div class="srow"><div><b>${label}</b>${hint ? `<span>${hint}</span>` : ''}</div><div>${ctl}</div></div>`;
-const grp = (title, rows) => `${title ? `<h3>${title}</h3>` : ''}<div class="sgroup">${rows.join('')}</div>`;
-const locked = list => `<h3>Kept this way</h3><ul class="lockl">${list.map(x => `<li>${x}</li>`).join('')}</ul>`;
+const grp = (title, rows) => title ? card(title.toUpperCase(), `<div class="sgroup">${rows.join('')}</div>`) : `<div class="sgroup">${rows.join('')}</div>`;
+const locked = list => card('KEPT THIS WAY', lockGrid(list));
 const modelOpts = (blank) => (blank ? [['', blank]] : []).concat(ST.models.map(m => [m.id, m.name]));
 const kFmt = v => v >= 1e6 ? '1M' : Math.round(v / 1000) + 'K';
 const secName = id => S.sections.find(s => s.id === id)?.name || id;
+
+// ---------- settings: rules check-up, sidebar & keys, your business ----------
+const EYE = '<svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="3"/></svg>', EYEOFF = '<svg viewBox="0 0 24 24"><path d="M4 4l16 16M9.500 5.900A9 9 0 0 1 12 5.500c6 0 9.500 6.500 9.500 6.500a16 16 0 0 1-3 3.700M6 7.600C3.800 9.300 2.500 12 2.500 12s3.500 6.500 9.500 6.500a9 9 0 0 0 4-.9"/></svg>';
+const LOCKI = '<svg viewBox="0 0 24 24"><rect x="6" y="11" width="12" height="9" rx="2"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/></svg>', GRIPI = '<i class="grip"></i>';
+const rDay = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+let rulesOpen = new Set(), rulesTests = new Set();
+function rulesPane() {
+  const R = ST.rules; if (!R) return card('RULES CHECK-UP', '<p class="sub2">This part turns on the next time HQ restarts.</p>');
+  const open = R.changes.filter(c => c.status === 'open'), rest = R.changes.filter(c => c.status !== 'open'), rep = open.filter(c => c.kind === 'repeat').length, clash = open.filter(c => c.kind === 'contradiction').length, cut = open.filter(c => c.kind === 'cut' || c.kind === 'size'), less = cut.reduce((n, c) => n - c.growth, 0);
+  const line = open.length ? [rep ? `${rep} from things you kept telling Claude` : '', clash ? `${clash} where two rules disagree` : '', cut.length ? `${cut.length} cut${cut.length > 1 ? 's' : ''} that make${cut.length > 1 ? '' : 's'} your rules ${less.toLocaleString()} characters shorter` : ''].filter(Boolean).join(', ') + '. ' : '';
+  const top = R.busy ? `<div class="rctop"><b class="rcn spin">…</b><div><strong>${esc(R.busy)}</strong><span>This takes a few minutes. You can leave this page.</span></div></div>`
+    : `<div class="rctop"><b class="rcn">${open.length}</b><div><strong>${open.length ? `change${open.length > 1 ? 's' : ''} wait${open.length > 1 ? '' : 's'} for your yes` : R.last ? 'changes to make. Your rules look good' : 'No check-up yet'}</strong><span>${R.error ? `<em class="warnc">${esc(R.error)}</em> ` : ''}${R.last ? `${line}From ${R.stats.messages} of your messages in ${R.stats.chats} chats, checked ${rDay(R.last)}.` : 'HQ reads what you typed in the last 30 days and finds what you had to repeat.'}</span></div><button class="sbtn p" id="rulesnow">${R.last ? 'Check again now' : 'Start the check-up'}</button></div>`;
+  return `<section class="lcard">${top}</section>` + [...open, ...rest].map(ruleCard).join('')
+    + card('HOW IT WORKS', grp('', [r2('Check my rules once a month', tg('rulesMonthly'), PR.rulesMonthly ? `On. Next check around ${rDay(R.next)}, on your own Claude plan.` : 'Off. You can still check any time.')])
+      + lockGrid(['Nothing changes without your tap', 'Every file is copied first, and Undo puts it back', 'It never touches a rule about safety, money or privacy', 'Your rules win']));
+}
+function ruleCard(c) {
+  const b = c.before.split('\n'), a = c.after.split('\n').filter((x, i, l) => x || l.length > 1), has = (l, x) => l.includes(x), t = c.tests || [], n = v => t.filter(x => x.verdict === v).length, ok = t.filter(x => x.verdict !== 'error').length;
+  const off = c.status !== 'open', show = !off && !rulesOpen.has(c.id) || off && rulesOpen.has(c.id);
+  const K = { cut: ['−', 'Shorter, same meaning'], size: ['−', 'Chats re-read this every step'], contradiction: ['⇄', 'Two rules disagree'], repeat: ['↻', c.chats > 1 ? `You said it in ${c.chats} chats` : 'You kept saying it'] }[c.kind] || ['↻', 'You kept saying it'];
+  const since = c.status === 'applied' && c.since ? `<p class="rcs ${c.since.n ? 'warnc' : 'okc'}">${c.since.n ? `Since you applied it, this came up ${c.since.n} more time${c.since.n > 1 ? 's' : ''}${c.since.last ? `, last: "${esc(short(c.since.last.text, 90))}" (${rDay(c.since.last.at)})` : ''}.` : `Since you applied it, this hasn't come up again (checked ${rDay(c.since.at)}).`}</p>` : '';
+  return `<section class="lcard rcard ${c.kind} ${c.status}"><div class="rch"><span class="rci">${K[0]}</span><h5>${esc(c.title)}</h5><span class="pill">${K[1]}</span><span class="pill ${c.growth < 0 ? 'g' : ''}">${Math.abs(c.growth).toLocaleString()} characters ${c.growth < 0 ? 'shorter' : 'longer'}</span><span class="rcf">${esc(c.label)}</span></div>
+    <p class="rcw">${esc(c.why)}</p>${c.detail ? `<p class="rcx">${esc(c.detail)}</p>` : ''}${since}
+    ${show ? `${c.quotes.length || c.fileQuote ? `<div class="rcq">${c.quotes.map(q => `<div><q>${esc(q.text)}</q><em>You, ${rDay(q.at)}</em></div>`).join('')}${c.fileQuote ? `<div><q>${esc(c.fileQuote)}</q><em>Your rules file says</em></div>` : ''}</div>` : ''}
+    <div class="rcd"><div><em>NOW</em><pre>${b.map(x => `<span class="${has(a, x) ? '' : 'del'}">${esc(x)}</span>`).join('\n')}</pre></div><div><em>AFTER</em><pre>${a.length && c.after ? a.map(x => `<span class="${has(b, x) ? '' : 'add'}">${esc(x)}</span>`).join('\n') : '<span class="gone">This part is gone.</span>'}</pre></div></div>
+    ${c.kind === 'cut' || c.kind === 'size' ? '<p class="rct">Red means text that would be taken out. Nothing is broken.</p>' : ''}
+    ${ok ? `<p class="rct">Tested on <b>${ok} of your past asks</b>: ${[['better', n('better') + ' came out better'], ['same', n('same') + ' the same'], ['worse', n('worse') ? n('worse') + ' worse' : 'none worse']].map(x => x[1]).join(', ')}.</p>` : ''}
+    ${rulesTests.has(c.id) ? t.filter(x => x.verdict !== 'error').map(x => `<div class="rctest"><b>${{ better: 'Better', same: 'The same', worse: 'Worse' }[x.verdict]}</b> <q>${esc(short(x.ask, 160))}</q><p><em>Now</em>${esc(x.old)}</p><p><em>After</em>${esc(x.new)}</p><small>${esc(x.why)}</small></div>`).join('') : ''}` : ''}
+    <div class="rcb">${c.status === 'open' ? `<button class="sbtn p" data-rop="apply" data-id="${c.id}">Apply</button><button class="sbtn" data-rop="skip" data-id="${c.id}">Skip</button>` : c.status === 'applied' ? `<b class="okc">✓ Applied, backed up</b><button class="sbtn" data-rop="undo" data-id="${c.id}">Undo</button>` : `<span class="sub2">Skipped</span><button class="sbtn" data-rop="unskip" data-id="${c.id}">Bring it back</button>`}
+      <button class="lnk" data-rtog="${c.id}">${show ? 'Hide the change' : 'See the change'}</button>${show && ok ? `<button class="lnk" data-rtest="${c.id}">${rulesTests.has(c.id) ? 'Hide the tests' : 'See the tests'}</button>` : ''}</div></section>`;
+}
+const lockGrid = list => `<div class="lkg">${list.map(x => `<span>${LOCKI}${x}</span>`).join('')}</div>`;
+
+const KEYMAP = () => [['⌘ N', 'New chat', ['cmd', 'n']], ['⌘ K', 'Find any chat or page', ['cmd', 'k']], ['⌘ ,', 'Settings', ['cmd', ',']], [`⌘ 1 to ${Math.min(9, Math.max(1, S.sections.length))}`, 'Switch section', ['cmd', ...S.sections.slice(0, 9).map((_, i) => String(i + 1))]], ['⌘ ⇧ M', 'Talk instead of typing', ['cmd', 'shift', 'm']], ['⌘ ⇧ P', 'Pages', ['cmd', 'shift', 'p']], ['⌘ ⇧ D', 'Decisions', ['cmd', 'shift', 'd']], [PR.sendKey === 'cmd' ? '⌘ return' : 'return', 'Send a message', PR.sendKey === 'cmd' ? ['cmd', 'return'] : ['return']], ['esc', 'Close pop-ups', ['esc']], ['⌘ R', 'Reload HQ', ['cmd', 'r']], ['⌘ Q', 'Quit HQ', ['cmd', 'q']]];
+const KB = [[['esc', 'esc', 1.2], ...'1234567890'.split('').map(k => [k, k])], [['tab', 'tab', 1.6], ...'qwertyuiop'.split('').map(k => [k, k.toUpperCase()])], [...'asdfghjkl'.split('').map(k => [k, k.toUpperCase()]), ['return', 'return', 1.8]], [['shift', '⇧', 1.6], ...'zxcvbnm'.split('').map(k => [k, k.toUpperCase()]), [',', ','], ['.', '.'], ['up', '↑']], [['ctrl', '^'], ['opt', '⌥'], ['cmd', '⌘', 1.2], ['space', '', 5], ['cmd', '⌘', 1.2], ['left', '←'], ['down', '↓'], ['right', '→']]];
+let moreOpen = false;
+const bigSeg = (k, opts) => seg(k, opts).replace('class="seg"', 'class="seg wide"');
+const blockRow = (label, hint, ctl) => `<div class="kblk"><b>${label}</b><span>${hint}</span>${ctl}</div>`;
+function keysPane() {
+  const st = PR, hid = new Set(st.railHidden), off = new Set(st.secHidden || []);
+  const rail = [...$$('#rail .rb[data-view]')].map(b => [b.dataset.view, (b.querySelector('span')?.textContent || b.title).split(':')[0].replace(/\s*\(.*/, ''), b.querySelector('svg')?.outerHTML || '']).filter((x, i, l) => x[0] && x[0] !== 'settings' && l.findIndex(y => y[0] === x[0]) === i);
+  rail.push(['settings', 'Settings', $('#rail .rb[data-view=settings] svg')?.outerHTML || '']);
+  if (productPage()) rail.push(['client', 'Client view', $('#prod svg')?.outerHTML || '']);
+  rail.push(['speak', 'Voice replies', $('#speak svg')?.outerHTML || '']);
+  const LOCK = ['chats', 'settings'], cnt = p => S.chats.filter(c => c.project === p && !c.done).length;
+  const groups = S.sections.flatMap(s => s.folders.map(f => ({ ...f, s })));
+  const lit = new Set(KEYMAP().flatMap(k => k[2]));
+  return card('YOUR SIDEBAR', `<div class="sbe"><div class="sbx"><h6>RAIL <i>${rail.filter(r => !hid.has(r[0])).length} showing</i></h6>${rail.map(([id, n, svg]) => `<div class="rlr ${hid.has(id) ? 'off' : ''} ${LOCK.includes(id) ? 'lk' : ''}">${svg}<b>${esc(n)}</b>${LOCK.includes(id) ? LOCKI : `<button data-railt="${id}" title="${hid.has(id) ? 'Show' : 'Hide'}">${hid.has(id) ? EYEOFF : EYE}</button>`}</div>`).join('')}</div>
+    <div class="sbc"><div class="sbx"><h6>SECTIONS <i>drag to order · tap a name to rename · icon to change it · eye to hide</i></h6><div class="sbg" id="sbsecs">${S.sections.map((s, i) => `<div class="sbi ${off.has(s.id) ? 'off' : ''}" draggable="true" data-sec="${s.id}">${GRIPI}<button class="ic" data-secico="${s.id}" title="Change the icon">${ICONS[s.icon] || ICONS.grid}</button><input value="${esc(s.name)}" data-secname="${s.id}" maxlength="28" aria-label="Section name">${i < 9 ? `<kbd>⌘${i + 1}</kbd>` : ''}<button data-seceye="${s.id}" title="${off.has(s.id) ? 'Show' : 'Hide'}">${off.has(s.id) ? EYEOFF : EYE}</button></div>`).join('')}</div></div>
+    <div class="sbx"><h6>GROUPS <i>${groups.length} · drag onto another to move it there</i></h6><div class="sbg" id="sbgrps">${groups.map(g => { const [e, n] = splitE(g.name); return `<div class="sbi" draggable="true" data-grp="${esc(g.project)}" data-in="${g.s.id}">${GRIPI}<span class="em">${e ? emoEl(e) : ICONS.folder}</span><b>${esc(n)}</b><small>${esc(g.s.name)}</small><em>${cnt(g.project)}</em></div>`; }).join('')}</div></div></div></div>`, 'edit it in place: the eye hides it, the dots drag')
+  + `<div class="lcols">` + card('THE LIST', blockRow('Sort chats', 'What waits on you first, then working, then the newest. Groups stay where you drag them.', bigSeg('sort', [['needs', 'Needs you first'], ['az', 'A to Z']]))
+    + `<div class="kblk kl"><div><b>Open on launch</b><span>Where HQ opens on this Mac.</span></div>${sel('openOnLaunch', [['last', 'Last place'], ['ceo', 'CEO'], ['new', 'New chat'], ['decisions', 'Decisions']])}</div>`
+    + blockRow('Sidebar width', 'Drag it. The sidebar moves as you go.', `<div class="sld">${rng('sideWidth', 280, 780, 10, v => v + 'px')}</div>`)
+    + blockRow('Text size', 'How big the words are, everywhere in HQ.', `<div class="sld"><i class="a1">A</i>${rng('textScale', 85, 150, 5, v => v + '%')}<i class="a2">A</i></div>`)
+    + blockRow('Return key', 'The other one adds a new line.', bigSeg('sendKey', [['return', 'Return sends'], ['cmd', '⌘ Return sends']])))
+  + card('KEYS', `<div class="kbd">${KB.map(r => `<div>${r.map(([id, l, w]) => `<button class="${lit.has(id) ? 'lit' : ''} ${id === 'cmd' ? 'cmd' : ''}" style="flex:${w || 1}" ${lit.has(id) ? `data-key="${esc(id)}"` : 'tabindex="-1"'}>${l}</button>`).join('')}</div>`).join('')}</div><div class="kml">${KEYMAP().map(([k, d, ids]) => `<div data-keys="${esc(ids.join(' '))}"><span>${k.split(' to ')[0].split(' ').map(x => `<kbd>${esc(x)}</kbd>`).join('')}${k.includes(' to ') ? ` <i>to</i> <kbd>${k.split(' to ')[1]}</kbd>` : ''}</span>${d}</div>`).join('')}</div>`, 'tap a lit key') + '</div>'
+  + card('KEPT THIS WAY', lockGrid(['Chats and Settings always show', 'Your CEO stays at the top', 'Hiding a section keeps its chats', 'A chat that needs you always shows its dot']))
+  + `<section class="lcard more ${moreOpen ? 'open' : ''}"><button class="moreb" id="moreb"><h4>MORE</h4><span>${moreOpen ? '⌃' : '⌄'}</span></button>${moreOpen ? grp('', [r2('Unread dots', tg('unreadDots'), 'A blue dot on chats with something new.'), r2('Counts on sections and groups', tg('counts')), r2('Groups start', seg('groupsStart', [['open', 'Open'], ['folded', 'Folded']])), r2('Pinned chats at the top', tg('pinnedTop'), 'Pin a chat with the pin next to its title.'),
+    r2('Page width beside a chat', `<div class="sld sm">${rng('pageWidth', 0, 960, 40, v => +v ? v + 'px' : 'Auto')}</div>`, 'How wide a page opens next to a chat.'), r2('1, 2, 3 keys answer an ask', tg('numKeysAnswer'), 'With a question open and the box empty.'), r2('Model and effort at the top of a chat', tg('modelChips')), r2('Usage ring on your avatar', tg('usageRing'))]) : ''}</section>`;
+}
+function businessPane() {
+  const b = ST.business || {}, f = (k, l, ph) => `<label class="bzf"><span>${l}</span><textarea data-b="${k}" rows="${k === 'name' ? 1 : 2}" placeholder="${ph}">${esc(b[k] || '')}</textarea></label>`;
+  const H = ['', 'Mon to Fri, 9 to 5', 'Mon to Fri, 9 to 6', 'Every day, 9 to 6', 'Afternoons and evenings', 'Nights and weekends', 'Any time']; if (b.hours && !H.includes(b.hours)) H.push(b.hours);
+  return `<p class="sub2" style="margin:0 0 14px">${b.what ? 'Filled in from your setup. Check it, fix anything that\'s off, and every new chat follows it.' : 'Every chat reads this, so it writes like you and works toward the right thing.'} It saves as you go.</p>`
+    + card('THE BUSINESS', `<div class="bzg">${f('name', 'Business name', 'Your business')}${f('what', 'What you do', 'What you make or sell')}${f('who', 'Who it\'s for', 'Artists, small businesses, fans')}${f('why', 'Why people pick you', 'What you do better than anyone')}${f('voice', 'Brand voice', 'Warm, plain and a little playful. Never salesy.')}<label class="bzf"><span>Working hours</span><select class="sel" data-b="hours">${H.map(h => `<option value="${esc(h)}" ${(b.hours || '') === h ? 'selected' : ''}>${esc(h || 'Not set')}</option>`).join('')}</select></label></div>`)
+    + card('GOALS', `<div class="bzg">${f('northStar', 'North star', 'The big one')}${f('dailyFocus', 'Daily focus', 'What moves it every day')}${f('bottleneck', 'Biggest bottleneck', 'What gets in the way')}</div>`, 'what the team works toward')
+    + `<p class="sub2">Section names and icons live in <button class="lnk" data-p="keys">Sidebar & keys</button>.</p>`;
+}
+async function saveSections(secs) { S.sections = ST.sections = secs; renderRail(); renderSettings(); renderSide(); await saveSet({ sections: secs }, true); toast('Saved'); }
+function wirePanes(el) {
+  const q = s => el.querySelector(s), qa = s => el.querySelectorAll(s);
+  // rules
+  qa('[data-rop]').forEach(b => b.onclick = async () => { b.disabled = true; const r = await post('/api/rules', { op: b.dataset.rop, id: b.dataset.id }); if (r.error) toast(r.error, 5000); else { ST.rules = r; toast({ apply: 'Applied. Your old file is backed up.', skip: 'Skipped', undo: 'Put back the way it was', unskip: 'Back on the list' }[b.dataset.rop], 2200); } renderSettings(); });
+  qa('[data-rtog]').forEach(b => b.onclick = () => { const i = b.dataset.rtog; rulesOpen.has(i) ? rulesOpen.delete(i) : rulesOpen.add(i); renderSettings(); });
+  qa('[data-rtest]').forEach(b => b.onclick = () => { const i = b.dataset.rtest; rulesTests.has(i) ? rulesTests.delete(i) : rulesTests.add(i); renderSettings(); });
+  q('#rulesnow') && (q('#rulesnow').onclick = async () => { const r = await post('/api/rulescheck', {}); if (r.error) return toast(r.error, 4000); ST.rules = r; renderSettings(); });
+  // sidebar & keys
+  q('#keysreset') && (q('#keysreset').onclick = () => { if (confirm('Put Sidebar & keys back to the start? Your sections and groups stay where they are.')) saveSet({ sort: 'needs', openOnLaunch: 'last', sideWidth: 470, textScale: 100, sendKey: 'return', unreadDots: true, counts: true, groupsStart: 'open', pinnedTop: true, numKeysAnswer: true, pageWidth: 0, secHidden: [] }).then(renderSettings); });
+  q('#moreb') && (q('#moreb').onclick = () => { moreOpen = !moreOpen; renderSettings(); });
+  qa('[data-railt]').forEach(b => b.onclick = () => { const h = new Set(PR.railHidden), i = b.dataset.railt; h.has(i) ? h.delete(i) : h.add(i); saveSet({ railHidden: [...h] }, true).then(renderSettings); });
+  qa('[data-seceye]').forEach(b => b.onclick = () => { const h = new Set(PR.secHidden || []), i = b.dataset.seceye; h.has(i) ? h.delete(i) : h.add(i); if (S.sections.every(s => h.has(s.id))) return toast('Keep at least one section showing'); saveSet({ secHidden: [...h] }, true).then(() => { renderRail(); renderSettings(); }); });
+  qa('[data-secname]').forEach(i => { i.onkeydown = e => { if (e.key === 'Enter') i.blur(); }; i.onfocus = () => i.closest('.sbi').draggable = false; i.onblur = () => i.closest('.sbi').draggable = true; i.onchange = () => { const n = i.value.trim(); if (n) saveSections(S.sections.map(s => s.id === i.dataset.secname ? { ...s, name: n } : s)); }; });
+  qa('[data-secico]').forEach(b => b.onclick = () => { const id = b.dataset.secico, m = modal(`<div class="mh"><h3>Pick an icon</h3><button class="mx" title="Close">×</button></div><div class="nsgrid">${ICON_SETS.All.map(k => `<button class="${S.sections.find(s => s.id === id)?.icon === k ? 'on' : ''}" data-i="${k}">${ICONS[k]}</button>`).join('')}</div>`, 'ns'); m.querySelector('.mx').onclick = closeModal; m.querySelectorAll('[data-i]').forEach(x => x.onclick = () => { closeModal(); saveSections(S.sections.map(s => s.id === id ? { ...s, icon: x.dataset.i } : s)); }); });
+  let drag = null;
+  qa('.sbi').forEach(d => {
+    d.addEventListener('dragstart', e => { drag = d; d.classList.add('dragging'); e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', 'hq'); });
+    d.addEventListener('dragend', () => { qa('.sbi').forEach(x => x.classList.remove('dragging', 'over')); drag = null; });
+    const same = () => drag && drag !== d && drag.parentElement === d.parentElement;
+    d.addEventListener('dragover', e => { if (same()) { e.preventDefault(); d.classList.add('over'); } });
+    d.addEventListener('dragleave', () => d.classList.remove('over'));
+    d.addEventListener('drop', e => {
+      if (!same()) return; e.preventDefault();
+      const after = [...d.parentElement.children].indexOf(drag) < [...d.parentElement.children].indexOf(d);
+      let secs = S.sections.map(s => ({ ...s, folders: [...s.folders] }));
+      if (d.dataset.sec) { const x = secs.find(s => s.id === drag.dataset.sec); secs = secs.filter(s => s !== x); secs.splice(secs.findIndex(s => s.id === d.dataset.sec) + (after ? 1 : 0), 0, x); }
+      else { const a = secs.find(s => s.id === drag.dataset.in), b = secs.find(s => s.id === d.dataset.in), f = a.folders.find(x => x.project === drag.dataset.grp); a.folders = a.folders.filter(x => x !== f); b.folders.splice(b.folders.findIndex(x => x.project === d.dataset.grp) + (after ? 1 : 0), 0, f); }
+      saveSections(secs);
+    });
+  });
+  qa('.kbd [data-key]').forEach(b => b.onclick = () => { const k = b.dataset.key, was = b.classList.contains('sel'); qa('.kbd .sel, .kml .sel').forEach(x => x.classList.remove('sel')); if (was) return; qa(`.kbd [data-key="${CSS.escape(k)}"]`).forEach(x => x.classList.add('sel')); qa('.kml > div').forEach(d => d.classList.toggle('sel', d.dataset.keys.split(' ').includes(k))); q('.kml .sel')?.scrollIntoView({ block: 'nearest' }); });
+  // your business: saves by itself
+  qa('[data-b]').forEach(i => { if (i.tagName === 'TEXTAREA') { const fit = () => { i.style.height = 'auto'; i.style.height = Math.min(220, i.scrollHeight + 2) + 'px'; }; i.addEventListener('input', fit); fit(); }
+    i.onchange = async () => { const r = await post('/api/business', { [i.dataset.b]: i.value.trim() }); if (r.business) { ST.business = r.business; toast('Saved. New chats follow it.'); } }; });
+}
 
 function paneHTML() {
   const st = PR, a = ST.account || {}, u = ST.usage, m = ST.mac || {}, g = ST.goals || {};
@@ -1772,14 +3225,7 @@ function paneHTML() {
         r2('Effort cap for every chat', sel('effortCap', [['', 'No cap'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra']]), 'No chat thinks harder than this, whatever it is set to.'),
         r2('Usage ring on your avatar', tg('usageRing'), 'The B button fills as the week is used.')])}
       ${locked(['One account, no hopping', 'The week resets with Anthropic'])}`;
-    case 'business': {
-      const b = ST.business || {}, f = (k, l, ph, big) => `<div style="margin:10px 0"><div class="sub2">${l}</div>${big ? `<textarea class="stext" data-b="${k}" placeholder="${ph}">${esc(b[k] || '')}</textarea>` : `<input class="sinput" data-b="${k}" placeholder="${ph}" value="${esc(b[k] || '')}">`}</div>`;
-      return `<h2>YOUR BUSINESS</h2><p class="sub2">Every chat reads this, so it writes like you and works toward the right thing.</p>
-        <div class="sgroup" style="padding:6px 16px 14px">${f('name', 'Business name', 'Your business')}${f('what', 'What you do', 'What you make or sell…', 1)}${f('who', 'Who it\'s for', 'Artists, small businesses…', 1)}${f('why', 'Why people pick you', '', 1)}${f('voice', 'Brand voice', 'Short, warm, direct. No em dashes.', 1)}${f('hours', 'Working hours', 'Mon to Fri, 9 to 6 Pacific')}</div>
-        <h3>Goals</h3><div class="sgroup" style="padding:6px 16px 14px">${f('northStar', 'North star', '')}${f('dailyFocus', 'Daily focus', '')}${f('bottleneck', 'Biggest bottleneck', '')}</div>
-        <div style="margin-top:12px"><button class="sbtn p" id="bsave">Save</button></div>
-        <h3>Sections</h3><p class="sub2">The tiles on the far left and the folders inside them.</p>${ST.sections.map((s, i) => `<div class="secbox"><input class="secn sinput" data-i="${i}" value="${esc(s.name)}"><div class="sub2">${s.folders.map(f => esc(f.name)).join(' · ')}</div></div>`).join('')}<button class="sbtn" id="secsave">Save section names</button>`;
-    }
+    case 'business': return businessPane();
     case 'team': {
       const ceo = ceoChat(), heads = S.chats.filter(c => c.kind === 'ceo' && c !== ceo);
       const card = c => `<button class="oc" data-open="${c.id}"><b>${esc(clean(c.title))}</b>${esc(S.projects.find(p => p.id === c.project)?.name || '')} · ${c.status !== 'idle' ? 'working' : c.waiting ? 'needs you' : 'idle'}<div class="chips2"><span>${esc(MODEL_INFO[c.model]?.[0] || c.model || (c.seat ? 'Claude app' : ''))}</span>${c.effort ? `<span>${esc(c.effort)}</span>` : ''}</div></button>`;
@@ -1790,18 +3236,33 @@ function paneHTML() {
         ${locked(['Seats spend $0: they run on your Claude plan', 'New seats: tell your CEO "add a seat for …" and it sets up the folder and chat'])}`;
     }
     case 'permissions': {
-      const wk = Date.now() - 7 * 864e5, stops = ST.stops || [];
-      const sc = (k, n, d) => { const l = stops.filter(x => x.kind === k), w = l.filter(x => x.at > wk).length; return `<div class="sc"><b>${n} ${tg('stop' + k[0].toUpperCase() + k.slice(1))}</b><span class="sub2">${d}</span><div class="sub2">${w} this week${l[0] ? ` · last: ${esc(short(l[0].what, 60))}` : ''}</div></div>`; };
-      return `<h2>PERMISSIONS & TOOLS</h2><p class="sub2">How much chats can do before asking you. Applies to chats as they start.</p>
-        ${[['ask', 'Ask me first', 'Every command and file change shows as a Needs your OK card.'], ['auto', 'Auto', 'Claude decides, and asks only when something looks risky.'], ['full', 'Full access', 'HQ says yes for you, except your stops below.']].map(([v, n, h]) => `<label class="radio"><input type="radio" name="acc" data-k="access" value="${v}" ${st.access === v ? 'checked' : ''}><div><b>${n}</b><span>${h}</span></div></label>`).join('')}
-        <h3>Your stops (ask even in Full access)</h3><div class="stopc">${sc('money', 'Money', 'Buying, paying, billing')}${sc('sending', 'Sending as you', 'Email, texts, DMs')}${sc('posting', 'Posting', 'Publishing anything public')}${sc('deleting', 'Deleting', 'rm, trash, delete')}</div>
-        ${grp('More', [r2('Show each auto yes', tg('showAutoYes'), 'A small line in the chat for every yes HQ gave for you.'),
+      // laid out like LOYA's Permissions (the owner 12-13): how new chats start, your four stops, then what chats can reach and which skills are on. Own code.
+      const wk = Date.now() - 7 * 864e5, stops = ST.stops || [], ago = t => t > Date.now() - 864e5 ? agoOf(t) : dayWord(t);
+      const STI = { money: '<path d="M12 3v18M16.5 7.5c-.8-1.3-2.4-2-4.5-2-2.6 0-4 1.3-4 3s1.4 2.5 4 3 4 1.4 4 3.2-1.6 3.3-4.2 3.3c-2.2 0-3.9-.8-4.8-2.3"/>', sending: '<path d="M21 3L10 14M21 3l-7 18-4-7-7-4z"/>', posting: '<rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="12" cy="12" r="4"/><circle cx="17.3" cy="6.7" r=".6"/>', deleting: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>' };
+      const sc = (k, n, d, col) => { const w = stops.filter(x => x.kind === k && x.at > wk).length; return `<div class="pstop" style="--c:${col}"><div class="psh"><span class="psi"><svg viewBox="0 0 24 24">${STI[k]}</svg></span>${tg('stop' + k[0].toUpperCase() + k.slice(1))}</div><b>${n}</b><span>${d}</span><em>${w ? `Asked you ${w} time${w === 1 ? '' : 's'} this week` : 'Nothing needed it this week'}</em></div>`; };
+      const NM = { money: 'Money', sending: 'Speaking for you', posting: 'Going live', deleting: 'Deleting history or data', passed: 'Let through' };
+      const last = stops.find(x => x.kind !== 'passed');
+      const acc = (v, n, h, ic, rec) => `<label class="pacc ${v}"><input type="radio" name="acc" data-k="access" value="${v}" ${st.access === v ? 'checked' : ''}><span class="paci">${ic}</span><div><b>${n}${rec ? '<u>RECOMMENDED</u>' : ''}<i class="pchk">✓</i></b><span>${h}</span></div></label>`;
+      const LG = n => { const h = [...String(n)].reduce((a, c) => a * 31 + c.charCodeAt(0) >>> 0, 7); return `<span class="pcxi lg" style="--h:${h % 360}">${esc(String(n).replace(/[^A-Za-z0-9]/g, '').slice(0, 1).toUpperCase())}</span>`; };
+      const SL = { on: '<em class="cxs ok">Connected</em>', signin: '<em class="cxs ask">Needs sign-in</em>', bad: '<em class="cxs bad">Not answering</em>' };
+      const conns = !CXN ? '<p class="sub2">Asking Claude what is connected…</p>' : `<div class="pcxg">${setupCards()}${CXN.connectors.filter(x => !/gmail/i.test(x.name)).map(x => `<div class="pcx">${LG(x.name)}<b>${esc(x.name)}</b><span>From your Claude account</span>${SL[x.status] || ''}${x.status === 'on' ? '' : '<button class="sbtn" data-cweb>Sign in</button>'}</div>`).join('')}${(CXN.catalog || []).map(x => `<div class="pcx">${LG(x.name)}<b>${esc(x.name)}</b><span>Not added yet</span><button class="sbtn p" data-pcadd="${esc(x.id)}">Connect</button></div>`).join('')}</div>`;
+      const sk = SKL ? SKL.filter(x => !skq || `${x.name} ${x.description}`.toLowerCase().includes(skq.toLowerCase())) : [];
+      const skills = !SKL ? '<p class="sub2">Loading skills…</p>' : `<div class="psk"><div class="pskn"><b>${SKL.filter(x => x.on).length}</b><span>of ${SKL.length} on</span></div><div class="pskq"><input class="sinput" id="pskq" placeholder="Find a skill" value="${esc(skq)}" autocomplete="off"><button class="sbtn" data-go="#/skills">› Open Skills</button></div>
+        <div class="pskl">${sk.map(x => `<div class="pski"><div><b>${esc(x.name)}</b><span>${esc(short(x.description || '', 150))}</span></div><label class="tg"><input type="checkbox" data-skon="${esc(x.name)}" ${x.on ? 'checked' : ''}><i></i></label></div>`).join('') || '<p class="sub2">No skill matches.</p>'}</div></div>`;
+      return `<h2>PERMISSIONS</h2>
+        <section class="pbox"><h5>NEW CHATS START IN</h5><div class="paccg">${acc('auto', 'AUTO', "Claude checks each risky step before it runs, and stops for the ones that need you.", '<svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/><path d="M9 12l2 2 4-4"/></svg>', true)}${acc('full', 'FULL ACCESS', "Chats act without asking first: they can change files, run any command and finish the job.<br><b class=\"pstill\">Your stops below still ask you.</b>", '<svg viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg>')}</div>
+          <label class="pask"><input type="radio" name="acc" data-k="access" value="ask" ${st.access === 'ask' ? 'checked' : ''}><span>Ask me first: every command and file change shows as a Needs your OK card.</span></label>
+          <p class="sub2">For every new chat and manager on this Mac.</p></section>
+        <section class="pbox"><h5>YOUR STOPS <small>always ask you first, even in Full access</small></h5><div class="pstops">${sc('money', 'MONEY', 'Payments, refunds, prices, checkout and billing', '#3ddc84')}${sc('sending', 'SPEAKING FOR YOU', 'Emails, texts, DMs and messages to people', '#3cc5f7')}${sc('posting', 'GOING LIVE', 'Posts, stories, ads and uploads to your accounts', '#b18cff')}${sc('deleting', 'DELETING HISTORY OR DATA', 'Deleting folders and data, wiping git history', '#ff5257')}</div>
+          ${last ? `<p class="plast">Last one: <b>${esc(NM[last.kind] || last.kind)}</b> · ${esc(short(last.what, 90))}${last.chat ? ` · in ${esc(last.chat)}` : ''} · ${esc(ago(last.at))}</p>` : ''}
+          ${stops.length ? `<h5 class="pmid">LATELY</h5><div class="plist">${stops.slice(0, 8).map(x => `<div><b>${esc(NM[x.kind] || x.kind)}</b> · ${esc(short(x.what, 110))}${x.chat ? ` · <span>in ${esc(x.chat)}</span>` : ''} · <span>${esc(ago(x.at))}</span></div>`).join('')}</div>` : ''}</section>
+        <div class="pcols"><section class="pbox"><h5>CONNECTIONS <small>what chats can reach</small></h5>${conns}</section><section class="pbox"><h5>SKILLS <small>on means chats can use it</small></h5>${skills}</section></div>
+        ${grp('More', [r2('Show each auto yes', tg('showAutoYes'), 'A small line inside the steps for every yes HQ gave for you.'),
           r2('Chats can use the browser', tg('toolBrowser'), 'Claude in Chrome, your real Chrome.'), r2('Chats can make Pages', tg('toolPages')), r2('Chats can hand you files', tg('toolFiles')),
           r2('Extra folders chats may reach', `<textarea class="stext" data-list="extraDirs" placeholder="One folder per line, like ~/Desktop" style="width:300px;min-height:60px">${esc(st.extraDirs.join('\n'))}</textarea>`),
           r2('Always allow', `<textarea class="stext" data-list="allowRules" placeholder="One rule per line, like Bash(git status)" style="width:300px;min-height:60px">${esc(st.allowRules.join('\n'))}</textarea>`),
           r2('Never allow', `<textarea class="stext" data-list="denyRules" placeholder="One rule per line, like Bash(git push:*)" style="width:300px;min-height:60px">${esc(st.denyRules.join('\n'))}</textarea>`, 'Lists save when you leave the box.')])}
-        <p class="sub2">Connections (Gmail, Drive, Notion and more) are in <a href="#/skills" data-go="#/skills">Skills › Connections</a>.</p>
-        ${locked(['Sending, posting, spending and deleting always need your OK in your own words', 'A question card from a chat always comes to you'])}`;
+        ${locked(['Sending, posting, spending and deleting always need your OK in your own words', 'A question card from a chat always comes to you', 'Keys stay in your Mac Keychain and never go to a chat as text'])}`;
     }
     case 'apikeys': {
       const scopes = [['global', 'Every chat'], ...S.sections.map(s => [s.id, s.name])];
@@ -1809,11 +3270,26 @@ function paneHTML() {
         ${grp('', (ST.keys.length ? ST.keys : []).map(k => r2(`${esc(k.name)} ${k.works === false ? '<span class="warnc">missing</span>' : k.works ? '<span class="okc">works</span>' : ''}`, `<span class="sub2">••••${esc(k.last4)}</span><button class="sbtn r" data-krm="${esc(k.name)}" data-ks="${esc(k.scope)}">Remove</button>`, `${esc(scopes.find(s => s[0] === k.scope)?.[1] || k.scope)}${k.label ? ' · ' + esc(k.label) : ''}`)).concat(ST.keys.length ? [] : [r2('No keys yet', '')]))}
         <h3>Add a key</h3><div class="sgroup" style="padding:14px 16px"><div class="krow"><input class="sinput" id="kname" placeholder="Name, like OPENAI_API_KEY"><input class="sinput" id="kval" type="password" placeholder="Paste the key"><select class="sel" id="kscope">${scopes.map(([v, l]) => `<option value="${v}">${esc(l)}</option>`).join('')}</select></div><input class="sinput" id="klabel" placeholder="Label (optional)" style="margin:6px 0"><button class="sbtn p" id="kadd">Save to Keychain</button> <button class="sbtn" id="kcheck">Check all</button></div>`;
     }
-    case 'skillsl': return `<h2>SKILLS</h2>${grp('', [r2('New skills wait for your yes', tg('holdNewSkills'), 'A skill that shows up on its own stays off until you say yes here.')])}
-      <h3>Waiting for you</h3>${(ST.heldSkills || []).length ? ST.heldSkills.map(s => `<div class="sk"><div class="skm"><div class="skn">${esc(s.name)} <span class="src">${esc(s.source)}</span></div><div class="skd">${esc(s.description)}</div></div><button class="sbtn p" data-sy="${esc(s.name)}">Yes, turn it on</button><button class="sbtn" data-sn="${esc(s.name)}">No</button></div>`).join('') : '<p class="sub2">Nothing waiting.</p>'}
-      <button class="sbtn" data-go="#/skills">Open all skills</button>`;
-    case 'rules': return `<h2>RULES CHECK-UP</h2><p class="sub2">A System chat reads the last 30 days of your chats and your CLAUDE.md, finds where you repeated yourself or a rule is stale, and suggests small exact changes. It asks before applying any and backs files up first.</p>
-      ${grp('', [r2('Run it every month', tg('rulesMonthly')), r2('Run one now', '<button class="sbtn p" id="rulesnow">Start check-up</button>', 'Opens the check-up chat.')])}`;
+    case 'skillsl': {
+      // laid out like LOYA's (the owner 12-13): the count, what waits, then your own chats and what went on lately. Own code.
+      const W = ST.heldSkills || [], L = ST.skillsLately || [], n = W.length;
+      const nice = x => String(x).replace(/^.*:/, '').replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
+      const src = x => x === 'yours' ? 'Made by a chat' : x === 'claude.ai' ? 'From claude.ai' : String(x || '').replace(/^plugin: /, 'Plugin: ');
+      const how = x => x.how === 'own' ? 'Your chat, on by itself' : 'You said yes';
+      const wait = W.map(x => `<div class="skw"><span class="skwi">💬</span><div class="skwm"><b>${esc(nice(x.name))}</b><code>/${esc(x.name)}</code><p>${esc(x.description || '')}</p>
+        <div class="skwt"><span class="skchip">${esc(src(x.source))}</span>${x.at ? `<span class="skday">${esc(dayWord(x.at))}</span>` : ''}</div>
+        <div class="skwb"><button class="sbtn p" data-sy="${esc(x.name)}">Yes, turn it on</button><button class="sbtn r" data-sn="${esc(x.name)}">No</button><button class="sklink" data-sread="${esc(x.name)}">Read what it tells chats</button></div></div></div>`).join('');
+      return `<h2>SKILLS</h2>
+        <div class="skcount"><b>${n}</b><div><h4>${n ? `new skill${n === 1 ? '' : 's'} wait${n === 1 ? 's' : ''} for your yes` : 'Nothing waiting for your yes'}</h4><span>${n ? `${n === 1 ? 'It stays' : 'Each one stays'} off in every chat until you say yes.` : 'New skills show up here before any chat can use them.'}</span></div></div>
+        ${n ? `<section class="skcard"><h5>WAITING</h5>${wait}</section>` : ''}
+        <div class="skcols"><section class="skcard"><h5>YOUR OWN CHATS</h5>
+          <div class="skrow"><div><b>Skills my own chats make go on by themselves</b><span>On: a skill one of your chats makes or installs is on right away. Skills from anywhere else still wait.</span></div>${tg('ownSkillsOn')}</div>
+          <div class="skrow"><div><b>Everything else waits for your yes</b><span>A skill that shows up from claude.ai or a plugin stays off until you say yes here.</span></div>${tg('holdNewSkills')}</div>
+          <div class="skrow lk"><span class="sklock">${LOCKI}</span><div><b>Community skills always wait for you</b><span>A skill someone else made can't reach your chats without your yes, and a new version of one waits again.</span></div><em class="lkpill">${LOCKI}LOCKED</em></div></section>
+          <section class="skcard"><h5>LATELY</h5>${L.length ? L.slice(0, 8).map(x => `<div class="sklate"><i>⚡</i><b>${esc(nice(x.name))}</b><span>${how(x)} · ${esc(x.at > Date.now() - 864e5 ? agoOf(x.at) : dayWord(x.at))}</span></div>`).join('') : '<p class="sub2">Nothing new lately.</p>'}</section></div>
+        <button class="sbtn" data-go="#/skills">Open all skills</button>`;
+    }
+    case 'rules': return rulesPane();
     case 'info': {
       const pf = ST.profile || {}, list = (k, ph, labels) => `<div data-plist="${k}">${(pf[k] || []).map((x, i) => `<div class="krow">${labels ? `<select class="sel" data-pl="${k}" data-i="${i}">${labels.map(l => `<option ${x.label === l ? 'selected' : ''}>${l}</option>`).join('')}</select>` : `<input class="sinput" data-pl="${k}" data-i="${i}" placeholder="Label" value="${esc(x.label || '')}">`}<input class="sinput" data-pv="${k}" data-i="${i}" placeholder="${ph}" value="${esc(x.value || '')}"><button class="sbtn r" data-prm="${k}" data-i="${i}">✕</button></div>`).join('')}</div><button class="sbtn" data-padd="${k}">+ Add</button>`;
       const biz = (pf.businesses || []).map((b, i) => `<div class="sgroup" style="padding:10px 14px;margin:8px 0">${['name', 'email', 'type', 'role', 'brand', 'address', 'phone', 'ein', 'website'].map(k => `<input class="sinput" data-bz="${i}" data-f="${k}" placeholder="${k === 'ein' ? 'EIN' : k[0].toUpperCase() + k.slice(1)}" value="${esc(b[k] || '')}" style="margin:3px 0">`).join('')}<button class="sbtn r" data-bzrm="${i}">Remove business</button></div>`).join('');
@@ -1837,33 +3313,25 @@ function paneHTML() {
     }
     case 'look': {
       const pal = PALETTES[st.sectionPalette] || PALETTES.ocean;
-      return `<h2>LOOK</h2><div class="prev"><div class="pm"><i></i><i></i><i></i></div><div class="pp"></div><div class="sub2">${esc([st.mode, KITS.find(k => k[0] === st.kit)?.[1], st.background, st.theme, st.font, st.textScale + '%', st.iconWeight, st.spacing, st.replies, st.clock].join(' · '))}</div></div>
-        ${grp('', [r2('Mode', seg('mode', [['light', 'Light'], ['dark', 'Dark'], ['system', 'System']])), r2('Background', seg('background', [['glass', 'Glass'], ['plain', 'Plain'], ['glow', 'Dark glow']]), 'Glass: frosted panels, and in the Mac app your desktop shows through.')])}
-        <h3>Theme kits</h3><div class="kitg">${KITS.map(([id, n, c]) => `<button class="kit ${st.kit === id ? 'on' : ''}" data-k="kit" data-v="${id}"><div class="sw3">${c.map(x => `<i style="background:${x}"></i>`).join('')}</div>${n}</button>`).join('')}</div>
-        ${grp('', [r2('Theme', seg('theme', [['community', 'Community'], ['loya', 'LOYA OS'], ['soft', 'Soft'], ['crisp', 'Crisp'], ['solid', 'Solid']])),
-          r2('Accent color', `<div class="swr">${['#3cc5f7', '#3ddc84', '#ffa36b', '#b18cff', '#ff7ab6', '#f5b343', '#ff5257', '#e9ecef'].map(c => `<button data-k="accent" data-v="${c}" class="${st.accent === c ? 'on' : ''}" style="background:${c}"></button>`).join('')}<input type="color" data-k="accent" value="${st.accent}"></div>`),
-          r2('Font', seg('font', [['inter', 'Inter'], ['sf', 'San Francisco'], ['rounded', 'Rounded'], ['serif', 'Serif']])),
-          r2('Text size', rng('textScale', 85, 150, 5, v => v + '%')),
-          r2('Icons', seg('iconWeight', [['thin', 'Thin'], ['line', 'Line'], ['bold', 'Bold']])), r2('Spacing', seg('spacing', [['compact', 'Compact'], ['normal', 'Normal'], ['roomy', 'Roomy']])),
-          r2('Animations', seg('animations', [['full', 'Full'], ['lite', 'Lite'], ['off', 'Off']])), r2('Reduce motion', seg('reduceMotion', [['device', 'Like my Mac'], ['on', 'On'], ['off', 'Off']])),
-          r2('Clock', seg('clock', [['device', 'Device'], ['12', '12 h'], ['24', '24 h']])),
-          r2('Replies', seg('replies', [['cards', 'Cards'], ['words', 'Words']]), 'Cards turns checklists and timelines into progress cards. Words keeps plain text.')])}
-        <h3>Section colors</h3><div class="chipsel">${Object.keys(PALETTES).map(p => `<button data-k="sectionPalette" data-v="${p}" class="${st.sectionPalette === p ? 'on' : ''}">${{ ocean: 'Ocean', sunset: 'Sunset', berry: 'Berry', forest: 'Forest', bluegold: 'Blue and gold', grays: 'Grays' }[p]}</button>`).join('')}</div>
-        ${grp('', S.sections.map((s, i) => r2(esc(s.name), `<div class="swr">${[...new Set([pal[i % pal.length], ...pal])].map(c => `<button data-sc="${s.id}" data-v="${c}" class="${(st.sectionColors[s.id] || pal[i % pal.length]) === c ? 'on' : ''}" style="background:${c}"></button>`).join('')}</div>`)).concat([r2('Buttons wear the section color', tg('buttonsSectionColor'), 'The tile and the selected chat take the section\'s color.')]))}
-        ${locked(['Pictures keep their true shape', 'Phone inputs stay 16px so iOS does not zoom'])}`;
+      const cap = x => String(x)[0].toUpperCase() + String(x).slice(1), th = THEMES.find(t => t[1] === st.mode && t[2] === st.kit && t[3] === st.accent);
+      const spec = [['Theme', th ? th[0] : 'Your own'], ['Mode', `${cap(st.mode)} · ${cap(st.background)}`], ['Style', st.theme === 'loya' ? 'LOYA OS' : cap(st.theme)], ['Colors', `<i style="background:${st.accent}"></i>${KITS.find(k => k[0] === st.kit)?.[1] || ''}`], ['Font', { inter: 'Inter', sf: 'San Francisco' }[st.font] || cap(st.font)], ['Icons', cap(st.iconWeight)], ['Spacing', cap(st.spacing)], ['Text', st.textScale + '%'], ['Replies', cap(st.replies)], ['Clock', { 12: '12 hour', 24: '24 hour' }[st.clock] || 'Device']];
+      const now = tm(Date.now()), bars = [30, 55, 42, 80].map(h => `<i style="height:${h}%"></i>`).join('');
+      const job = `<div class="vjob"><b>1</b><div><strong>pick moved</strong><span>${esc(spec[2][1])} · ${esc(KITS.find(k => k[0] === st.kit)?.[1] || '')}</span><div class="vbar">${bars}</div></div></div>`;
+      return card('THEME', `<div class="thg">${THEMES.map((t, i) => `<button class="th ${th === t ? 'on' : ''}" data-theme-i="${i}"><i style="background:radial-gradient(90% 120% at 0 0, ${t[5]}, ${t[4]} 65%)"><u style="background:${t[3]}"></u><u style="background:${t[3]};opacity:.55"></u></i><span>${t[0]}${th === t ? '<em>✓</em>' : ''}</span></button>`).join('')}</div>`)
+      + card('PREVIEW', `<div class="pvw"><div class="vmac"><div class="vbarx"><s></s><s></s><s></s><em>${now}</em></div><div class="vin"><nav><b>${ICONS.doc.replace(/<path.*/, '')}</b><p class="on">Chats</p><p>Files</p><p>Needs you</p><p>Settings</p></nav><div class="vch"><h5>LOOK</h5><hr><hr><hr style="width:55%"><q>Make it pop</q>${job}<div class="vmsg">Message<i>↑</i></div></div></div></div><div class="vph"><div class="vst"><em>${now}</em><s></s></div><h5>CHATS</h5><div class="vr on"><i></i><u></u></div><div class="vr"><i></i><u></u></div><div class="vr"><i></i><u></u></div>${job}</div><dl>${spec.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`, 'Redraws as you pick')
+      + card('COLORS', `<b class="lk">Theme kit</b><p class="sub2">One tap sets the colors. Change any part below.</p><div class="kitg2">${KITS.map(([id, n, c]) => `<button class="kt ${st.kit === id ? 'on' : ''}" data-k="kit" data-v="${id}"><div class="kp" style="--a:${c[2]};--b:${c[0]};--c:${c[1]}"><nav><i></i><i></i><i></i><i></i></nav><div><u></u><u></u><u></u><em>Yes</em></div></div><b>${n}${st.kit === id ? '<em>✓</em>' : ''}</b><span>${KITD[id]}</span></button>`).join('')}</div>
+        ${grp('', [r2('Mode', seg('mode', [['light', 'Light'], ['dark', 'Dark'], ['system', 'System']])), r2('Background', seg('background', [['glass', 'Glass'], ['plain', 'Plain'], ['glow', 'Dark glow']])), r2('Style', seg('theme', [['community', 'Community'], ['loya', 'LOYA OS'], ['soft', 'Soft'], ['crisp', 'Crisp'], ['solid', 'Solid']])),
+          r2('Accent color', `<div class="swr">${['#3cc5f7', '#3ddc84', '#ffa36b', '#b18cff', '#ff7ab6', '#f5b343', '#ff5257', '#e9ecef'].map(c => `<button data-k="accent" data-v="${c}" class="${st.accent === c ? 'on' : ''}" style="background:${c}"></button>`).join('')}<input type="color" data-k="accent" value="${st.accent}"></div>`)])}`)
+      + `<div class="lcols">` + card('TYPE AND SPACE', grp('', [r2('Font', seg('font', [['inter', 'Inter'], ['sf', 'San Francisco'], ['rounded', 'Rounded'], ['serif', 'Serif']])), r2('Text size', rng('textScale', 85, 150, 5, v => v + '%')), r2('Icons', seg('iconWeight', [['thin', 'Thin'], ['line', 'Line'], ['bold', 'Bold']])), r2('Spacing', seg('spacing', [['compact', 'Compact'], ['normal', 'Normal'], ['roomy', 'Roomy']]))]))
+      + card('MOTION AND REPLIES', grp('', [r2('Animations', seg('animations', [['full', 'Full'], ['lite', 'Lite'], ['off', 'Off']])), r2('Reduce motion', seg('reduceMotion', [['device', 'Like my Mac'], ['on', 'On'], ['off', 'Off']])), r2('Clock', seg('clock', [['device', 'Device'], ['12', '12 h'], ['24', '24 h']])), r2('Replies', seg('replies', [['cards', 'Cards'], ['words', 'Words']]))])) + '</div>'
+      + card('SECTION COLORS', `<div class="chipsel" style="margin-bottom:12px">${Object.keys(PALETTES).map(p => `<button data-k="sectionPalette" data-v="${p}" class="${st.sectionPalette === p ? 'on' : ''}">${{ ocean: 'Ocean', sunset: 'Sunset', berry: 'Berry', forest: 'Forest', bluegold: 'Blue and gold', grays: 'Grays' }[p]}</button>`).join('')}</div>
+        ${grp('', S.sections.map((s, i) => r2(esc(s.name), `<div class="swr">${[...new Set([pal[i % pal.length], ...pal])].map(c => `<button data-sc="${s.id}" data-v="${c}" class="${(st.sectionColors[s.id] || pal[i % pal.length]) === c ? 'on' : ''}" style="background:${c}"></button>`).join('')}</div>`)).concat([r2('Buttons wear the section color', tg('buttonsSectionColor'), 'The tile and the selected chat take the section\'s color.')]))}`);
     }
-    case 'keys': {
-      const RAIL = [['pages', 'Pages'], ['decisions', 'Decisions'], ['team', 'Team'], ['apps', 'Apps'], ['tools', 'Tools'], ['skills', 'Skills'], ['speak', 'Voice replies button']];
-      return `<h2>SIDEBAR & KEYS</h2><h3>Rail</h3>${grp('', [r2('Chats', '<span class="lock">Always shown</span>'), ...RAIL.map(([id, n]) => r2(n, `<label class="tg"><input type="checkbox" data-rail="${id}" ${st.railHidden.includes(id) ? '' : 'checked'}><i></i></label>`)), r2('Settings', '<span class="lock">Always shown</span>')])}
-        ${grp('Chats list', [r2('Sort chats', seg('sort', [['needs', 'Needs you first'], ['az', 'A to Z']])), r2('Open on launch', sel('openOnLaunch', [['last', 'Last place'], ['ceo', 'CEO'], ['new', 'New chat'], ['decisions', 'Decisions']])),
-          r2('Sidebar width', rng('sideWidth', 280, 780, 10, v => v + 'px'), 'You can also drag the sidebar edge.'), r2('Unread dots', tg('unreadDots')), r2('Counts on folders and sections', tg('counts')),
-          r2('Folders start', seg('groupsStart', [['open', 'Open'], ['folded', 'Folded']])), r2('Pinned chats on top', tg('pinnedTop'), 'Pin a chat with the pin next to its title.')])}
-        ${grp('Keys', [r2('Send with', seg('sendKey', [['return', 'Return'], ['cmd', '⌘ Return']]), 'The other one adds a new line.'), r2('1, 2, 3 answer an ask', tg('numKeysAnswer'), 'With a card open and the box empty: 1 is the first choice (Allow), 2 the second (Always), 3 the third (Don\'t allow).')])}
-        <h3>Key map</h3><div class="keys">${[['⌘ N', 'New chat'], ['⌘ K', 'Search chats'], ['⌘ 1 to 9', 'Switch section'], ['⌘ ⇧ M', 'Talk (mic)'], ['⌘ ,', 'Settings'], ['⌘ ⇧ P', 'Pages'], ['⌘ ⇧ D', 'Decisions'], ['Esc', 'Close pop-ups']].map(([k, d]) => `<div class="kr"><kbd>${k}</kbd><span>${d}</span></div>`).join('')}</div>`;
-    }
-    case 'phone': return `<h2>PHONE & VOICE</h2>${grp('Voice', [r2('Tidy dictation', tg('tidyDictation'), 'Haiku removes take-backs and filler when you stop talking.'), r2('Voice replies', tg('voiceReplies'), 'Read new replies out loud.'), r2('Show words live', tg('liveWords'), 'Replies appear as they are written, not all at once.')])}
+    case 'keys': return keysPane();
+    case 'phone': return `<h2>PHONE & VOICE</h2>${grp('Voice', [r2('Voice replies', tg('voiceReplies'), 'Read new replies out loud.'), r2('Show words live', tg('liveWords'), 'Replies appear as they are written, not all at once.')])}
       ${grp('Phone tabs', [r2('Tabs at the bottom', `<div class="chipsel">${[['chats', 'Chats'], ['needs', 'Needs you'], ['decisions', 'Decisions'], ['pages', 'Pages'], ['settings', 'Settings']].map(([v, l]) => `<button data-ptab="${v}" class="${st.phoneTabs.includes(v) || ['chats', 'settings'].includes(v) ? 'on' : ''}">${l}</button>`).join('')}</div>`, 'Chats and Settings always stay.'),
         r2('Phone link', `<span class="${m.tailscale === 'on' ? 'okc' : 'warnc'}">${m.tailscale === 'on' ? 'Tailscale on' : 'Tailscale is off'}</span>`, 'Your phone reaches HQ through Tailscale.')])}
+      ${card('YOUR RECORDINGS', '<div id="recs"><p class="sub2">Loading…</p></div>', 'kept on this Mac for 14 days')}
       <div id="pairbox"><p class="sub2">Checking your phone link…</p></div>
       ${locked(['Lock screen and Dynamic Island need the HQ iPhone app (Apple Developer account). Not set up.'])}`;
     case 'mac': { const d = ST.disk; return `<h2>THIS MAC</h2>${grp('', [r2('Keep awake while chats work', tg('keepAwake'), ST.awake ? '<span class="okc">Keeping awake now</span>' : 'Your Mac can sleep: no chat is working.'),
@@ -1890,6 +3358,8 @@ const navChip = id => {
   if (id === 'permissions') return `<em>${{ ask: 'Ask first', auto: 'Auto', full: 'Full access' }[st.access]}</em>`;
   if (id === 'look') return `<em>${st.mode[0].toUpperCase() + st.mode.slice(1)}</em>`;
   if (id === 'skillsl' && ST.heldSkills?.length) return `<em class="red">${ST.heldSkills.length}</em>`;
+  if (id === 'rules') { const n = (ST.rules?.changes || []).filter(c => c.status === 'open').length; if (n) return `<em class="red">${n}</em>`; }
+  if (id === 'keys') return `<em>${S.sections.length}</em>`;
   if (id === 'apikeys' && ST.keys.length) return `<em>${ST.keys.length}</em>`;
   if (id === 'notify') return `<em>${st.notify ? 'On' : 'Off'}</em>`;
   if (id === 'mac') return '<em>Online</em>';
@@ -1898,25 +3368,29 @@ const navChip = id => {
 };
 function renderSettings() {
   const el = $('#settings'); if (!ST) { el.innerHTML = '<p class="sub2">Loading…</p>'; return; }
-  const q = setQ.toLowerCase(), keepScroll = el.querySelector('.spane')?.scrollTop || 0;
-  el.innerHTML = `<div class="sgrid"><nav class="snav"><input class="ssearch" type="search" placeholder="Search all settings" value="${esc(setQ)}">${PANES.map(([g, items]) => {
+  const q = setQ.toLowerCase(), keepAt = el.querySelector(`.spane[data-pane="${setPane}"]`) ? $('#scroll').scrollTop : 0;
+  const name = PANES.flatMap(p => p[1]).find(p => p[0] === setPane)?.[1] || '';
+  let k = 0;
+  el.innerHTML = `<div class="shead">${$('#rail [data-view=settings] svg').outerHTML}<h1>SETTINGS</h1><span>${esc(PR.appName || 'HQ')} on this Mac</span></div><div class="sgrid"><nav class="snav"><label class="ssw"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input class="ssearch" type="search" placeholder="Search all settings" value="${esc(setQ)}"></label>${PANES.map(([g, items]) => {
     const vis = items.filter(([id, n, , , w]) => !q || `${n} ${w}`.toLowerCase().includes(q));
-    return vis.length ? `<div class="sg">${g}</div>` + vis.map(([id, n, ic, col]) => `<button class="${setPane === id ? 'on' : ''}" data-p="${id}"><span class="si" style="--ic:${col}">${ic}</span>${n}${navChip(id)}</button>`).join('') : '';
-  }).join('')}</nav><div class="spane">${paneHTML()}</div></div>`;
-  el.querySelector('.spane').scrollTop = keepScroll;
+    return vis.length ? `<div class="sg">${g}</div><div class="sgl">` + vis.map(([id, n]) => `<button class="${setPane === id ? 'on' : ''}" data-p="${id}"><span class="si ${k++ % 2 ? 'b' : 'a'}">${seti(id)}</span>${n}${navChip(id)}</button>`).join('') + '</div>' : '';
+  }).join('')}</nav><div class="spane" data-pane="${setPane}"><div class="sph"><span class="si b">${seti(setPane)}</span><div><h2>${esc(name.toUpperCase())}</h2><p>${esc(SETD[setPane] || '')}</p></div>${setPane === 'look' ? '<button class="sbtn" id="lookreset">↺ Reset Look</button>' : setPane === 'keys' ? '<button class="sbtn" id="keysreset">↺ Reset Sidebar & keys</button>' : ''}</div>${paneHTML().replace(/^\s*<h2>.*?<\/h2>/, '')}</div></div>`;
+  $('#scroll').scrollTop = keepAt;
   wireSettings(el);
 }
 function wireSettings(el) {
   const q = s => el.querySelector(s), qa = s => el.querySelectorAll(s);
-  const ss = q('.ssearch'); ss.oninput = e => { setQ = e.target.value; const pos = e.target.selectionStart; renderSettings(); const n = q('.ssearch') || $('.ssearch'); n.focus(); n.setSelectionRange(pos, pos); };
-  qa('[data-p]').forEach(b => b.onclick = () => { setPane = b.dataset.p; history.replaceState(null, '', '#/settings/' + setPane); renderSettings(); });
+  const ss = q('.ssearch'); ss.oninput = e => { setQ = e.target.value; const pos = e.target.selectionStart; renderSettings(); const n = $('.ssearch'); n.focus(); n.setSelectionRange(pos, pos); };
+  qa('[data-p]').forEach(b => b.onclick = () => { if (b.dataset.p === 'apikeys') return go('#/tools'); setPane = b.dataset.p; if (isPhone()) return go('#/settings/' + setPane); history.replaceState(null, '', '#/settings/' + setPane); renderSettings(); });
   qa('[data-go]').forEach(b => b.onclick = e => { e.preventDefault(); go(b.dataset.go); });
+  qa('[data-theme-i]').forEach(b => b.onclick = () => { const t = THEMES[+b.dataset.themeI]; saveSet({ mode: t[1], kit: t[2], accent: t[3], background: 'glass' }).then(renderSettings); });
+  q('#lookreset') && (q('#lookreset').onclick = () => { if (confirm('Put the Look back to HQ\'s own? Your section colors stay.')) saveSet({ mode: 'dark', kit: 'original', accent: '#3cc5f7', background: 'glass', theme: 'community', font: 'inter', textScale: 100, iconWeight: 'line', spacing: 'normal', animations: 'full', reduceMotion: 'device', clock: 'device', replies: 'cards' }).then(renderSettings); });
   // generic: one control, one setting
   const typed = (k, v) => { const d = ST.schema[k]?.[0]; return typeof d === 'number' ? Number(v) : typeof d === 'boolean' ? !!v : v; };
   qa('[data-k]').forEach(c => {
     const k = c.dataset.k;
     if (c.type === 'checkbox') c.onchange = () => saveSet({ [k]: c.checked }).then(renderSettings);
-    else if (c.type === 'range') { c.oninput = () => { const b = el.querySelector(`.rv[data-for="${k}"]`); if (b) b.textContent = k === 'compactAt' ? kFmt(+c.value) : k === 'textScale' ? c.value + '%' : k === 'sideWidth' ? c.value + 'px' : c.value; if (k === 'sideWidth') document.documentElement.style.setProperty('--sidew', c.value + 'px'); if (k === 'textScale') document.documentElement.style.setProperty('--ts', c.value / 100); }; c.onchange = () => saveSet({ [k]: typed(k, c.value) }).then(renderSettings); }
+    else if (c.type === 'range') { c.oninput = () => { const b = el.querySelector(`.rv[data-for="${k}"]`); if (b) b.textContent = k === 'compactAt' ? kFmt(+c.value) : k === 'textScale' ? c.value + '%' : k === 'sideWidth' ? c.value + 'px' : k === 'pageWidth' ? (+c.value ? c.value + 'px' : 'Auto') : c.value; if (k === 'sideWidth') document.documentElement.style.setProperty('--sidew', c.value + 'px'); if (k === 'textScale') document.documentElement.style.setProperty('--ts', c.value / 100); }; c.onchange = () => saveSet({ [k]: typed(k, c.value) }).then(renderSettings); }
     else if (c.type === 'radio') c.onchange = () => saveSet({ [k]: c.value }).then(renderSettings);
     else if (c.type === 'color') c.onchange = () => saveSet({ [k]: c.value }).then(renderSettings);
     else if (c.tagName === 'SELECT') c.onchange = () => saveSet({ [k]: typed(k, c.value) }).then(renderSettings);
@@ -1924,7 +3398,7 @@ function wireSettings(el) {
   });
   qa('[data-list]').forEach(t => t.onchange = () => saveSet({ [t.dataset.list]: t.value.split('\n').map(x => x.trim()).filter(Boolean) }).then(renderSettings));
   qa('[data-txt]').forEach(t => t.onchange = () => saveSet({ [t.dataset.txt]: t.value.trim() || 'HQ' }));
-  qa('[data-rail]').forEach(c => c.onchange = () => { const h = new Set(PR.railHidden); c.checked ? h.delete(c.dataset.rail) : h.add(c.dataset.rail); saveSet({ railHidden: [...h] }); });
+  wirePanes(el);
   qa('[data-ptab]').forEach(b => b.onclick = () => { if (['chats', 'settings'].includes(b.dataset.ptab)) return; const t = new Set(PR.phoneTabs); t.has(b.dataset.ptab) ? t.delete(b.dataset.ptab) : t.add(b.dataset.ptab); saveSet({ phoneTabs: [...t] }).then(renderSettings); });
   qa('[data-sc]').forEach(b => b.onclick = () => saveSet({ sectionColors: { ...PR.sectionColors, [b.dataset.sc]: b.dataset.v } }).then(renderSettings));
   // goal
@@ -1932,8 +3406,6 @@ function wireSettings(el) {
   q('#gsave') && (q('#gsave').onclick = async () => { const r = await post('/api/goal', { main: { text: q('#gtext').value, number: q('#gnum').value, unit: q('#gunit').value, for: q('#gfor .on')?.dataset.v || 'all' }, how: q('#ghow .on')?.dataset.v }); ST.goals = r.goals; toast('Goal saved'); renderSettings(); });
   qa('[data-sg]').forEach(i => i.onchange = async () => { const r = await post('/api/goal', { section: { id: i.dataset.sg, text: i.value } }); ST.goals = r.goals; toast('Saved'); });
   // business
-  q('#bsave') && (q('#bsave').onclick = async () => { const b = {}; qa('[data-b]').forEach(i => b[i.dataset.b] = i.value); const r = await post('/api/business', b); ST.business = r.business; toast('Saved. Chats read it from their next message.'); });
-  q('#secsave') && (q('#secsave').onclick = async () => { const secs = ST.sections.map((s, i) => ({ ...s, name: el.querySelector(`.secn[data-i="${i}"]`).value.trim() || s.name })); await saveSet({ sections: secs }); S.sections = ST.sections = secs; renderRail(); renderSettings(); });
   // team
   qa('[data-open]').forEach(b => b.onclick = () => openChat(b.dataset.open));
   const ownersNow = () => [...qa('[data-oj]')].map(i => ({ job: i.value.trim(), owner: el.querySelector(`[data-oo="${i.dataset.oj}"]`).value }));
@@ -1945,8 +3417,16 @@ function wireSettings(el) {
   q('#kcheck') && (q('#kcheck').onclick = async () => { const r = await post('/api/keys', { op: 'check' }); ST.keys = r.keys; renderSettings(); });
   qa('[data-krm]').forEach(b => b.onclick = async () => { if (!confirm(`Remove ${b.dataset.krm} from the Keychain?`)) return; const r = await post('/api/keys', { op: 'remove', name: b.dataset.krm, scope: b.dataset.ks }); ST.keys = r.keys; renderSettings(); });
   // skills
-  qa('[data-sy], [data-sn]').forEach(b => b.onclick = async () => { await post('/api/skill/decide', { name: b.dataset.sy || b.dataset.sn, yes: !!b.dataset.sy }); ST.heldSkills = ST.heldSkills.filter(s => s.name !== (b.dataset.sy || b.dataset.sn)); toast(b.dataset.sy ? 'Turned on' : 'Kept off'); renderSettings(); });
-  q('#rulesnow') && (q('#rulesnow').onclick = async () => { const r = await post('/api/rulescheck', {}); if (r.chat) openChat(r.chat.id); });
+  if (setPane === 'permissions') {
+    if (!CXN) loadConn(); if (!SKL && !SKL_ASK) { SKL_ASK = true; fetch('/api/skills').then(r => r.json()).then(r => { SKL = r.skills || []; if (view === 'settings' && setPane === 'permissions') renderSettings(); }).catch(() => { SKL_ASK = false; }); }
+    qa('[data-setup]').forEach(b => b.onclick = () => startSetup(b.dataset.setup));
+    qa('[data-cweb]').forEach(b => b.onclick = () => post('/api/openurl', { url: 'https://claude.ai/settings/connectors' }));
+    qa('[data-pcadd]').forEach(b => b.onclick = async () => { const x = CXN.catalog.find(c => c.id === b.dataset.pcadd); b.textContent = 'Adding…'; b.disabled = true; const r = await post('/api/connect', { op: 'mcpadd', name: x.id, url: x.url }); if (r.error) toast(r.error, 4000); else { CXN = r; toast(`${x.name} added for every chat. The first chat that uses it asks you to sign in.`, 3000); } renderSettings(); });
+    qa('[data-skon]').forEach(b => b.onchange = async () => { const r = await post('/api/skill', { name: b.dataset.skon, on: b.checked }); if (r.error) { toast(r.error, 3000); b.checked = !b.checked; return; } const x = SKL.find(y => y.name === b.dataset.skon); if (x) x.on = b.checked; toast(b.checked ? 'On for new chats' : 'Off for new chats'); renderSettings(); });
+    const pq = q('#pskq'); if (pq) pq.oninput = () => { skq = pq.value; const pos = pq.selectionStart; renderSettings(); const n = $('#pskq'); n.focus(); n.setSelectionRange(pos, pos); };
+  }
+  qa('[data-sread]').forEach(b => b.onclick = async () => { const n = b.dataset.sread, r = await fetch('/api/skill/text?name=' + encodeURIComponent(n)).then(x => x.json()).catch(() => ({})); const m = modal(`<div class="mh"><h3>${esc(n)}</h3><button class="mx" title="Close">×</button></div><p class="sub2">What this skill tells a chat when it's used.</p><pre class="skpre">${esc(r.text || 'Could not read it.')}</pre>`, 'wide'); });
+  qa('[data-sy], [data-sn]').forEach(b => b.onclick = async () => { await post('/api/skill/decide', { name: b.dataset.sy || b.dataset.sn, yes: !!b.dataset.sy }); if (b.dataset.sy) ST.skillsLately = [{ name: b.dataset.sy, at: Date.now(), how: 'yes' }, ...(ST.skillsLately || [])]; ST.heldSkills = ST.heldSkills.filter(s => s.name !== (b.dataset.sy || b.dataset.sn)); toast(b.dataset.sy ? 'Turned on' : 'Kept off'); renderSettings(); });
   // information
   if (setPane === 'info') {
     const pf = ST.profile;
@@ -1966,7 +3446,7 @@ function wireSettings(el) {
   qa('[data-reveal]').forEach(b => b.onclick = () => post('/api/reveal', { what: b.dataset.reveal }));
   const lg = q('#login');
   if (lg) { post('/api/login-item', {}).then(r => { lg.checked = !!r.on; if (r.on === null) lg.parentElement.title = 'macOS needs to allow HQ under Privacy & Security > Automation'; }); lg.onchange = async () => { const r = await post('/api/login-item', { on: lg.checked }); if (r.error) { toast(r.error, 4000); lg.checked = !lg.checked; } else toast(r.on ? 'HQ starts at login' : 'Removed from login items'); }; }
-  if (setPane === 'phone') phonePanel(el);
+  if (setPane === 'phone') { recordings(el.querySelector('#recs')); phonePanel(el); const pb = el.querySelector('#pairbox'); if (pb && window.macCard) window.macCard(pb); }
 }
 fetch('/api/settings').then(r => r.json()).then(d => { ST = d; PR = d.settings; applyLook(); setRing(d.usage); render(); }).catch(() => {});
 
@@ -1975,8 +3455,8 @@ document.addEventListener('keydown', e => {
   if (!(e.metaKey || e.ctrlKey)) return;
   if (e.key === ',') { e.preventDefault(); go('#/settings'); }
   else if (e.key === 'n' && !e.shiftKey) { e.preventDefault(); go(''); }
-  else if (e.key === 'k') { e.preventDefault(); go(S.current ? '#/c/' + S.current.id : ''); const s = $('#search'); s.hidden = false; s.focus(); }
-  else if (e.key === 'p' && e.shiftKey) { e.preventDefault(); go('#/pages'); }
+  else if (e.key === 'k') { e.preventDefault(); openSearch(); }
+  else if ((e.key === 'p' || e.key === 'P') && e.shiftKey) { e.preventDefault(); go('#/pages'); }
   else if ((e.key === 'd' || e.key === 'D') && e.shiftKey) { e.preventDefault(); go('#/decisions'); }
   else if (/^[1-9]$/.test(e.key) && S.sections[+e.key - 1]) { e.preventDefault(); sec = S.sections[+e.key - 1].id; store.set('hq.sec', sec); if (view !== 'chats') go(S.current ? '#/c/' + S.current.id : ''); render(); }
 });
@@ -1990,11 +3470,65 @@ $$('#mnav button').forEach(b => b.onclick = () => {
   else { $('#needs').hidden = true; go('#/' + m); }
   setTimeout(mnavSync, 50);
 });
-$('#menu').textContent = '‹';
-$('#menu').onclick = () => { $('#app').classList.add('menu'); };
+const setOne = () => location.hash.split('/')[1] === 'settings' ? location.hash.split('/')[2] || '' : '';
+const PD_MENU = '<svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg>', topPage = () => ['team', 'network', 'skills', 'apps', 'tools', 'decisions'].includes(view);
+function menuIcon() { const m = $('#menu'), ham = isPhone() && topPage(), want = ham ? PD_MENU : '‹'; if (m.dataset.k !== String(ham)) { m.dataset.k = String(ham); m.innerHTML = want; } if (typeof paintRev === 'function') paintRev(); }
+menuIcon();
+// phone: Archived is the last line of the list, so the list itself runs to the bottom edge
+(() => { const l = $('#list'), a = $('#archbtn'); if (!l || !a) return; const b = document.createElement('button'); b.id = 'arch2'; b.onclick = () => a.click();
+  const put = () => { if (!isPhone()) return b.remove(); if (b._h !== a.innerHTML) { b._h = a.innerHTML; b.innerHTML = a.innerHTML.replace(/ id="[^"]*"/g, ''); } if (l.lastElementChild !== b) l.appendChild(b); };
+  new MutationObserver(put).observe(l, { childList: true }); new MutationObserver(put).observe(a, { childList: true, subtree: true, characterData: true }); put(); })();
+$('#menu').onclick = () => { if (isPhone()) { if (topPage()) return openDrawer(); if (view === 'settings' && setOne()) return go('#/settings'); if (view === 'pages' && pgIn) { pgIn = ''; psearch = ''; return renderPages(); } } $('#needs').hidden = true; if (view !== 'chats') go(''); $('#app').classList.add('menu'); };
 $('#new2').addEventListener('click', () => { if (isPhone()) { phoneNew = true; $('#app').classList.remove('menu'); } });
 window.addEventListener('hashchange', () => setTimeout(mnavSync, 50));
 phoneQ.addEventListener('change', () => render());
+
+// phone menu: sections (with their tabs), then everything else, then the CEO button
+const PD_ICON = { team: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.2"/><circle cx="17" cy="9.5" r="2.4"/><path d="M3 19c.6-3.4 3-5 6-5s5.4 1.6 6 5M14.5 14.6c2.8-.4 5.2.9 6 4.4"/></svg>',
+  network: '<svg viewBox="0 0 24 24"><circle cx="18" cy="5.5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="18.5" r="2.5"/><path d="M8.2 10.8l7.6-4.1M8.2 13.2l7.6 4.1"/></svg>',
+  pages: '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5M9 13h7M9 17h7"/></svg>',
+  apps: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.5"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.5"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.5"/></svg>',
+  tools: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2M3 12.5h18"/></svg>',
+  skills: '<svg viewBox="0 0 24 24"><path d="M10 4h4v3a2 2 0 1 0 4 0V4h2v16h-6v-3a2 2 0 1 0-4 0v3H4V4h6z"/></svg>',
+  decisions: '<svg viewBox="0 0 24 24"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h11"/></svg>',
+  needs: '<svg viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 1 6 6v4l2 3H4l2-3V9a6 6 0 0 1 6-6zM10 19a2 2 0 0 0 4 0"/></svg>',
+  tab: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 9h18M6 7h.01M8.5 7h.01"/></svg>',
+  chats: '<svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/></svg>',
+  search: '<svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg>',
+  gear: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-2.8 1.17V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-2.9-1.08l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0-1.17-2.8H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.08-2.9l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 2.8-1.17V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 2.8 1.17l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0 1.17 2.8H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>' };
+let PD_TABS = null;
+function openDrawer() {
+  const d = $('#pdrawer'); d.hidden = false; renderDrawer(); requestAnimationFrame(() => d.classList.add('show'));
+  if (!PD_TABS) fetch('/api/tabs').then(r => r.json()).then(t => { PD_TABS = (t.tabs || t || []); renderDrawer(); }).catch(() => { PD_TABS = []; });
+}
+function closeDrawer() { const d = $('#pdrawer'); d.classList.remove('show'); setTimeout(() => { d.hidden = true; }, 180); }
+function renderDrawer() {
+  const d = $('#pdrawer'); if (d.hidden) return;
+  const need = +($('#mneed')?.textContent || 0), dec = +($('#ndec')?.textContent || 0);
+  const it = (k, icon, name, n, cls = '') => `<button class="pdi ${cls}" data-pd="${k}"><span class="pdic">${icon}</span><span class="pdn">${esc(name)}</span>${n ? `<b>${n}</b>` : ''}</button>`;
+  const tabs = (PD_TABS || []).filter(t => { const s = secOf(sec); return t.area ? (t.area === sec || (s && secProjects(s).includes(t.area))) : sec === S.sections[0]?.id; });
+  d.innerHTML = `<div class="pdin"><div class="pdsecs">${S.sections.map(s => {
+      const n = S.chats.filter(c => secProjects(s).includes(c.project) && isWaiting(c) && !c.done).length, on = s.id === sec;
+      return `<button class="pds${on ? ' on' : ''}" data-sec="${esc(s.id)}"><span class="pdic">${ICONS[s.icon] || ICONS.folder}</span><span class="pdn">${esc(s.name)}</span>${n ? `<b>${n}</b>` : ''}</button>` +
+        (on ? `<div class="pdsub">${it('chats', PD_ICON.chats, 'Chats', '')}${it('decisions', PD_ICON.tab, 'Decisions', '').replace('</button>', REV ? `<b class="rvn">${REV}</b></button>` : '</button>')}${tabs.map(t => it('tab:' + t.id, PD_ICON.tab, t.name).replace('</button>', isRevTab({ key: 'tab:' + t.id, name: t.name }) && RVW ? `<b class="rvn">${revTxt()}</b></button>` : '</button>')).join('')}</div>` : '');
+    }).join('')}</div>
+    <div class="pdlbl">Everywhere</div>
+    ${need ? it('needs', PD_ICON.needs, 'Needs you', need, 'hot') : ''}${it('team', PD_ICON.team, 'Team')}${it('network', PD_ICON.network, 'Network')}${it('pages', PD_ICON.pages, 'Pages')}${it('apps', PD_ICON.apps, 'Apps')}${it('tools', PD_ICON.tools, 'Tools')}${it('skills', PD_ICON.skills, 'Skills')}
+    </div><div class="pdfoot"><button class="pdceo" data-pd="ceo">${ICONS.crown}CEO</button><span class="grow"></span><button class="pdr" data-pd="mac" title="Control your Mac"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg></button><button class="pdr" data-pd="search" title="Search">${PD_ICON.search}</button><button class="pdr" data-pd="settings" title="Settings">${PD_ICON.gear}</button></div>`;
+  d.querySelectorAll('[data-sec]').forEach(b => b.onclick = () => { sec = b.dataset.sec; store.set('hq.sec', sec); render(); renderDrawer(); });
+  d.querySelectorAll('[data-pd]').forEach(b => b.onclick = () => { const k = b.dataset.pd; closeDrawer(); $('#needs').hidden = true;
+    if (k === 'chats') { go(''); $('#app').classList.add('menu'); }
+    else if (k === 'needs') { $('#needs').hidden = false; renderNeeds(); }
+    else if (k === 'mac') openMac();
+    else if (k === 'ceo') { const c = ceoChat(); if (c) openChat(c.id); }
+    else if (k === 'search') { go(''); $('#app').classList.add('menu'); openSearch(); }
+    else if (k.startsWith('tab:') && isRevTab({ key: k, name: b.textContent })) openRevTab();
+    else if (k.startsWith('tab:')) location.href = '/tab/' + encodeURIComponent(k.slice(4)) + '?back=1';
+    else { go('#/' + k); $('#app').classList.remove('menu'); } });
+}
+$('#pmenu').onclick = openDrawer;
+$('#pdrawer').addEventListener('click', e => { if (e.target.id === 'pdrawer') closeDrawer(); });
+setInterval(() => { const n = +($('#mneed')?.textContent || 0); $('#pmenun').textContent = n || ''; $('#pmenun').hidden = !n; }, 2000);
 
 // pair-your-phone panel (Settings > Phone & voice)
 import('/vendor/qrcode.mjs').then(m => { window.qrcode = m.default || m.qrcode; }).catch(() => {});
@@ -2044,32 +3578,70 @@ function enhance(el) {
 const homeRoot = () => String(S.home?.root || '~/HQ').replace(/^\/Users\/[^/]+/, '~');
 const AREA = () => ({ ceo: ['👑', 'CEO'], ...(S.home?.areas || {}) });
 const areaOf = a => AREA()[a] || ['•', S.projects.find(p => p.id === a)?.name || a || 'Other'];
-let IB = [], dTab = 'decide', dArea = 'all', openGroups = new Set();
+let IBLATER = false, IB = [], IBERR = false, dTab = 'decide', dArea = 'all', dWhen = 'today', openGroups = new Set();
+const HOLD = new Map(), HOLD_MS = 8000; // answers waiting out their 8 seconds of Undo
+// Red Decisions bubble (the owner 12-11): how many things wait on him (Decide + Review), the only count on the icon. Rail Decisions icon, phone menu button and
+// drawer, phone bar; hidden at zero.
+var REV = 0; // var: menuIcon() paints before this line runs
+// Review tab bubble (the owner 12-12): the Review tab in the rail and the phone drawer gets the red count of open review items only.
+var RVW = 0;
+// the old Review tab is empty; its rail item and drawer row open Decisions on the Review list instead, matching the bubble
+function openRevTab() { dTab = 'review'; dArea = 'all'; go('#/decisions'); $('#app').classList.remove('menu'); }
+function isRevTab(x) { return x.key === 'tab:nt-mx3ucn0ge8fe' || /^review$/i.test(String(x.name || '').trim()); }
+function revTxt() { return RVW > 99 ? '99+' : String(RVW || 0); }
+function paintRev() {
+  const t = REV > 99 ? '99+' : String(REV || 0), m = $('#menu');
+  if (m && !m.querySelector('.rvn')) { const b = document.createElement('b'); b.className = 'rvn mrv'; m.appendChild(b); }
+  for (const b of [$('#nrev'), $('#mrev'), m?.querySelector('.rvn')]) if (b) { b.hidden = !REV || (b.classList.contains('mrv') && m.dataset.k !== 'true'); b.textContent = t; }
+  document.querySelectorAll('.stabrv').forEach(b => { b.hidden = !RVW; b.textContent = revTxt(); });
+}
+// a note you're typing in Decisions is kept per card (it used to vanish when any chat changed the list, the owner 12-13)
+const NOTES = {};
+const typingNote = () => document.activeElement?.matches?.('#decisions .dnote input');
+setInterval(() => { if (IBLATER && !typingNote() && view === 'decisions') renderDecisions(); }, 1500); // the redraw held back while you typed
 async function loadInbox() {
-  IB = await fetch('/api/inbox').then(r => r.json()).catch(() => []);
-  const open = IB.filter(x => x.status === 'open'), need = open.filter(x => x.kind !== 'send').length;
-  $('#ndec').hidden = !open.length; $('#ndec').textContent = open.length;
-  $('#mdec').hidden = !need; $('#mdec').textContent = need;
-  if (view === 'decisions') renderDecisions();
+  // Decisions on the phone (the owner 12-12): a dropped or slow link used to show an empty "All clear". Now it times out, keeps the last list, says so and tries again.
+  const ac = new AbortController(), to = setTimeout(() => ac.abort(), 10000);
+  const got = await fetch('/api/inbox', { signal: ac.signal, cache: 'no-store' }).then(r => r.ok ? r.json() : null).catch(() => null);
+  clearTimeout(to);
+  IBERR = !Array.isArray(got);
+  if (IBERR) { clearTimeout(window._ibr); window._ibr = setTimeout(loadInbox, 4000); if (view === 'decisions') renderDecisions(); return; }
+  IB = got;
+  const open = IB.filter(x => x.status === 'open' && !HOLD.has(x.id)), need = open.filter(x => x.kind !== 'send').length;
+  // One bubble only (the owner 12-11): the red one, counting Decide + Review. To Send keeps its own count inside the tab.
+  $('#ndec').hidden = true; $('#ndec').textContent = need;
+  $('#mdec').hidden = true; $('#mdec').textContent = need;
+  REV = need; RVW = open.filter(x => x.kind === 'review').length; paintRev();
+  if (view === 'decisions') { if (typingNote()) IBLATER = true; else renderDecisions(); } // never redraw under your fingers
+  clearTimeout(window._nt); window._nt = setTimeout(loadNeeds, 100);
 }
 const TABS = [['decide', 'Decide'], ['review', 'Review'], ['send', 'To Send'], ['done', 'Done']];
 function renderDecisions() {
-  const el = $('#decisions');
-  const open = IB.filter(x => x.status === 'open');
+  const el = $('#decisions'); IBLATER = false;
+  const ae = document.activeElement, keep = ae?.matches?.('#decisions .dnote input') ? { id: ae.closest('.dcard')?.dataset.id, a: ae.selectionStart, b: ae.selectionEnd } : null;
+  queueMicrotask(() => { if (!keep?.id) return; const i = el.querySelector(`.dcard[data-id="${CSS.escape(keep.id)}"] .dnote input`); if (i) { i.focus(); try { i.setSelectionRange(keep.a, keep.b); } catch {} } });
+  const open = IB.filter(x => x.status === 'open' && !HOLD.has(x.id));
   const count = t => t === 'done' ? IB.filter(x => x.status !== 'open').length : open.filter(x => x.kind === t).length;
-  const pool = dTab === 'done' ? IB.filter(x => x.status !== 'open') : open.filter(x => x.kind === dTab);
+  // Done splits by when you answered: Today, This week, Older (kept, just out of the way)
+  const doneAll = IB.filter(x => x.status !== 'open'), sod = new Date().setHours(0, 0, 0, 0), wk = Date.now() - 7 * 864e5;
+  const whenOf = x => { const t = x.answer?.at || x.createdAt || 0; return t >= sod ? 'today' : t >= wk ? 'week' : 'older'; };
+  const WHEN = [['today', 'Today'], ['week', 'This week'], ['older', 'Older']], nWhen = k => doneAll.filter(x => whenOf(x) === k).length;
+  const pool = dTab === 'done' ? doneAll.filter(x => whenOf(x) === dWhen) : open.filter(x => x.kind === dTab);
   const areas = [...new Set(pool.map(x => x.area))];
   if (dArea !== 'all' && !areas.includes(dArea)) dArea = 'all';
   const list = pool.filter(x => dArea === 'all' || x.area === dArea);
   const head = { decide: ['need you', `${count('decide')} decision${count('decide') === 1 ? '' : 's'}`], review: ['to look at', 'things your chats made for you to check'], send: ['to send', 'messages only you can send'], done: ['done', 'what you answered, newest first'] }[dTab];
-  el.innerHTML = `<div class="dtabs">${TABS.map(([k, n]) => `<button data-t="${k}" class="${k === dTab ? 'on' : ''}">${n} <span>${count(k)}</span></button>`).join('')}</div>
+  el.innerHTML = `<div class="dtabs">${TABS.map(([k, n]) => `<button data-t="${k}" class="${k === dTab ? 'on' : ''}">${n} ${k === 'review' ? (count(k) ? `<span class="rvb">${count(k)}</span>` : '') : `<span>${count(k)}</span>`}</button>`).join('')}</div>
     <div class="dhead"><b>${dTab === 'done' ? count('done') : pool.length}</b><div><h2>${head[0]}</h2><p>${head[1]}</p></div></div>
+    ${dTab === 'done' ? `<div class="dwhen">${WHEN.map(([k, n]) => `<button data-w="${k}" class="${k === dWhen ? 'on' : ''}">${n} <span>${nWhen(k)}</span></button>`).join('')}</div>` : ''}
     <div class="dchips"><button data-a="all" class="${dArea === 'all' ? 'on' : ''}">All ${pool.length}</button>${areas.map(a => `<button data-a="${esc(a)}" class="${dArea === a ? 'on' : ''}">${areaOf(a)[0]} ${esc(areaOf(a)[1])} ${pool.filter(x => x.area === a).length}</button>`).join('')}</div>
     <div class="dlist"></div>`;
   el.querySelectorAll('.dtabs button').forEach(b => b.onclick = () => { dTab = b.dataset.t; renderDecisions(); });
   el.querySelectorAll('.dchips button').forEach(b => b.onclick = () => { dArea = b.dataset.a; renderDecisions(); });
+  el.querySelectorAll('.dwhen button').forEach(b => b.onclick = () => { dWhen = b.dataset.w; dArea = 'all'; renderDecisions(); });
   const box = el.querySelector('.dlist');
-  if (!list.length) { box.innerHTML = `<div class="dempty">${dTab === 'done' ? 'Nothing answered yet.' : 'All clear. Nothing here needs you.'}</div>`; return; }
+  if (IBERR) { const w = document.createElement('div'); w.className = 'dempty'; w.innerHTML = `Can't reach your Mac right now. Trying again… <button class="dretry">Try now</button>`; w.querySelector('button').onclick = loadInbox; box.before(w); if (!IB.length) return; }
+  if (!list.length) { box.innerHTML = `<div class="dempty">${dTab === 'done' ? ({ today: 'Nothing answered today yet.', week: 'Nothing else this week.', older: 'Nothing older.' }[dWhen]) : 'All clear. Nothing here needs you.'}</div>`; return; }
   if (dTab === 'send') {
     const groups = {}; const singles = [];
     for (const x of list) x.group ? (groups[x.group] ||= []).push(x) : singles.push(x);
@@ -2084,9 +3656,50 @@ function renderDecisions() {
     }
     return;
   }
-  for (const x of list) box.appendChild(dCard(x));
+  // stale ones go to the bottom, folded: you wrote to that chat since, or it's over 3 days old (the owner 12-13)
+  const staleOf = x => x.talkedSince ? 'talked' : Date.now() - x.createdAt > STALE_MS ? 'old' : '';
+  const fresh = list.filter(x => !staleOf(x)), stale = list.filter(x => staleOf(x));
+  for (const x of fresh) box.appendChild(dCard(x));
+  if (!fresh.length && stale.length) box.insertAdjacentHTML('beforeend', '<div class="dempty">Nothing new. Only older ones below.</div>');
+  if (stale.length) {
+    const on = openGroups.has('stale:' + dTab), gh = document.createElement('div'); gh.className = 'dstale';
+    const nt = stale.filter(x => x.talkedSince).length;
+    gh.innerHTML = `<button class="dsh"><b>${stale.length} maybe already handled</b><span>${nt ? `${nt} you've talked about in the chat since` : ''}${nt && stale.length - nt ? ' · ' : ''}${stale.length - nt ? `${stale.length - nt} over 3 days old` : ''}</span><em>${on ? 'Hide' : 'Show'}</em></button><button class="dbtn dclr">Clear all ${stale.length}</button>`;
+    gh.querySelector('.dsh').onclick = () => { on ? openGroups.delete('stale:' + dTab) : openGroups.add('stale:' + dTab); renderDecisions(); };
+    gh.querySelector('.dclr').onclick = () => { stale.forEach(x => answer(x, 'handled')); toast(`Cleared ${stale.length}. Undo is at the bottom.`); };
+    box.appendChild(gh);
+    if (on) { const w = document.createElement('div'); w.className = 'dgbody'; stale.forEach(x => w.appendChild(dCard(x))); box.appendChild(w); }
+  }
 }
-async function answer(x, choice, label, note) {
+// every answer waits 8 seconds at the bottom of the screen with Undo before the chat hears it, so a mis-tap never starts work
+function answer(x, choice, label, note) {
+  if (choice === 'undo') return sendAnswer(x, choice, label, note);
+  if (HOLD.has(x.id)) return;
+  delete NOTES[x.id];
+  const h = { x, choice, label, note, end: Date.now() + HOLD_MS };
+  h.t = setTimeout(() => flushHold(x.id), HOLD_MS); HOLD.set(x.id, h);
+  drawHold(); if (view === 'decisions') renderDecisions(); try { renderNeeds(); } catch {}
+}
+function flushHold(id, leaving) {
+  const h = HOLD.get(id); if (!h) return; clearTimeout(h.t); HOLD.delete(id); drawHold();
+  if (leaving) return fetch('/api/inbox/answer', { method: 'POST', keepalive: true, headers: { 'content-type': 'application/json', 'x-hq': '1' }, body: JSON.stringify({ id: h.x.id, choice: h.choice, label: h.label, note: h.note }) });
+  sendAnswer(h.x, h.choice, h.label, h.note);
+}
+function undoHold(id) { const h = HOLD.get(id); if (!h) return; clearTimeout(h.t); HOLD.delete(id); drawHold(); if (view === 'decisions') renderDecisions(); try { renderNeeds(); } catch {} toast('Undone. Nothing was sent.'); }
+function drawHold() {
+  let bar = $('#holdbar'); if (!bar) { bar = document.createElement('div'); bar.id = 'holdbar'; document.body.appendChild(bar); }
+  const hs = [...HOLD.values()].slice(-3); clearInterval(drawHold.i);
+  if (!hs.length) { bar.className = ''; return; }
+  const said = h => h.x.kind === 'send' ? (h.choice === 'sent' ? 'Marked sent' : 'Marked handled') : h.choice === 'handled' ? 'Already handled' : h.choice === 'note' ? 'Note sent' : 'You chose: ' + (h.label || h.choice);
+  bar.innerHTML = hs.map(h => `<div class="hb" data-id="${esc(h.x.id)}"><div class="hbt"><b>${esc(said(h))}</b><span>${esc(short(h.x.title || '', 70))}</span></div><em></em><button>Undo</button><i style="animation-duration:${Math.max(0, h.end - Date.now())}ms"></i></div>`).join('');
+  bar.className = 'show';
+  bar.querySelectorAll('.hb').forEach(r => r.querySelector('button').onclick = () => undoHold(r.dataset.id));
+  const tick = () => bar.querySelectorAll('.hb').forEach(r => { const h = HOLD.get(r.dataset.id); if (h) r.querySelector('em').textContent = Math.max(1, Math.ceil((h.end - Date.now()) / 1000)) + 's'; });
+  tick(); drawHold.i = setInterval(tick, 250);
+}
+// leaving or hiding HQ sends what's waiting right away, so nothing is lost
+addEventListener('pagehide', () => [...HOLD.keys()].forEach(id => flushHold(id, true)));
+async function sendAnswer(x, choice, label, note) {
   const r = await post('/api/inbox/answer', { id: x.id, choice, label, note });
   toast(choice === 'undo' ? 'Back on your list' : r.delivered ? `Sent to ${x.from || 'the chat'}` : 'Saved');
   loadInbox();
@@ -2104,32 +3717,42 @@ function dCard(x) {
     return d;
   }
   if (x.kind === 'send') {
-    d.innerHTML = `<div class="shead"><span class="apill">${em} ${esc(an)}</span><div class="gm"><b>${esc(x.title)}</b><span>${x.from ? 'from ' + esc(x.from) : ''}</span></div>${x.auto && x.via === 'instagram' ? `<a class="dbtn o" href="${esc(x.auto.url)}" target="_blank" rel="noopener">↗ ${esc(x.auto.label)}</a>` : ''}</div>
+    d.innerHTML = `<div class="shead"><span class="apill">${em} ${esc(an)}</span><div class="gm"><b>${esc(x.title)}</b><span>${x.from ? 'from ' + esc(x.from) + ' · ' : ''}${esc(stampOf(x.createdAt))} · ${esc(agoOf(x.createdAt))}</span></div>${x.auto && x.via === 'instagram' ? `<a class="dbtn o" href="${esc(x.auto.url)}" target="_blank" rel="noopener">↗ ${esc(x.auto.label)}</a>` : ''}</div>
       <div class="smsg"><button class="cp">Copy</button><div class="st">${esc(x.msg)}</div></div>
       ${x.attach.length ? `<div class="satt">${x.attach.map(f => `<span>📎 ${esc(typeof f === 'string' ? base(f) : (f.name || base(f.path)))}</span>`).join('')}<button class="rn">Put in Right Now</button></div>` : ''}
       ${x.auto && x.via !== 'instagram' ? `<a class="dlink" href="${esc(x.auto.url)}" target="_blank" rel="noopener">↗ ${esc(x.auto.label)}</a>` : ''}
       <button class="dbtn p wide sent">✓ Sent</button><button class="hd">Already handled</button>`;
-    d.querySelector('.cp').onclick = async e => { try { await navigator.clipboard.writeText(x.msg); } catch { const t = document.createElement('textarea'); t.value = x.msg; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); } e.target.textContent = 'Copied ✓'; setTimeout(() => e.target.textContent = 'Copy', 1400); };
+    d.querySelector('.cp').onclick = async e => { const tg = e.target; if (!(await hqCopy(x.msg))) { tg.textContent = 'Could not copy'; return; } tg.textContent = 'Copied ✓'; setTimeout(() => tg.textContent = 'Copy', 1400); };
     d.querySelector('.rn')?.addEventListener('click', async () => { const r = await post('/api/inbox/rightnow', { id: x.id }); toast(r.copied?.length ? `${r.copied.length} file${r.copied.length > 1 ? 's' : ''} in Right Now` : 'Could not find the files'); });
     d.querySelector('.sent').onclick = () => answer(x, 'sent');
     d.querySelector('.hd').onclick = () => answer(x, 'handled');
     return d;
   }
-  d.innerHTML = `<div class="dmeta">${em} ${esc(an)}${x.from ? ' · ' + esc(x.from) : ''}${due}</div><div class="dt">${esc(x.title)}</div>${x.why ? `<div class="dw">${esc(x.why)}</div>` : ''}
-    ${(x.files || []).map((f, n) => `<button class="dlink of" data-n="${n}">↗ Open ${esc(base(f))}</button>`).join('')}${link}
-    ${x.opts?.length ? `<div class="dopts">${x.opts.map((o, n) => `<button class="dbtn ${o.main || (n === 0 && !x.opts.some(z => z.main)) ? 'p' : ''} op" data-n="${n}"><b>${esc(o.label)}</b>${o.does ? `<small>${esc(o.does)}</small>` : ''}</button>`).join('')}</div>` : `<div class="dyn"><button class="dbtn p y">${esc(x.yes)}</button><button class="dbtn n">${esc(x.no)}</button></div>`}
+  const all = x.kind === 'decide' && (x.pick || x.does?.some(Boolean) || x.extra || x.opts?.length) ? [...(x.opts?.length ? x.opts : [{ label: x.yes, a: 'yes' }, { label: x.no, a: 'no' }]), ...(x.extra ? [{ ...x.extra, a: 'pick' }] : [])].map((o, n) => ({ ...o, does: o.does || x.does?.[n] || '' })) : null;
+  const age = Date.now() - x.createdAt, fresh = age < 36e5 ? 'new' : age > STALE_MS ? 'old' : '';
+  const stamp = `<span class="dstamp ${fresh}" title="${esc(new Date(x.createdAt).toLocaleString())}">${fresh === 'new' ? '<i>New</i>' : ''}${esc(stampOf(x.createdAt))} · ${esc(agoOf(x.createdAt))}</span>`;
+  const since = x.talkedSince ? `<div class="dsince">You wrote to ${esc(x.from || 'this chat')} ${esc(agoOf(x.talkedSince))}, after this came in. Already answered there? <button>Yes, clear it</button></div>` : '';
+  d.innerHTML = `<div class="dmeta">${em} ${esc(an)}${x.from ? ' · ' + esc(x.from) : ''}${due}${stamp}</div>${since}<div class="dt">${esc(x.title)}</div>${x.why ? `<div class="dw">${esc(x.why)}</div>` : ''}
+    <div class="dmedia"></div>${(x.files || []).map((f, n) => `<button class="dlink of" data-n="${n}">↗ Open ${esc(base(f))}</button>`).join('')}${link}
+    ${all ? `${x.pick ? `<div class="mypick"><b>My pick: ${esc(x.pick)}</b>${x.pickWhy ? `<span>${esc(x.pickWhy)}</span>` : ''}</div>` : ''}<div class="pops">${all.map((o, n) => `<button class="pop ${o.label === x.pick ? 'rec' : ''}" data-all="${n}"><b>${esc(o.label)}${o.label === x.pick ? '<u>Recommended</u>' : ''}</b>${o.does ? `<small>${esc(o.does)}</small>` : ''}</button>`).join('')}</div>` : x.opts?.length ? `<div class="dopts">${x.opts.map((o, n) => `<button class="dbtn ${o.main || (n === 0 && !x.opts.some(z => z.main)) ? 'p' : ''} op" data-n="${n}"><b>${esc(o.label)}</b>${o.does ? `<small>${esc(o.does)}</small>` : ''}</button>`).join('')}</div>` : `<div class="dyn"><button class="dbtn p y">${esc(x.yes)}</button><button class="dbtn n">${esc(x.no)}</button></div>`}
     <div class="dnote"><input placeholder="Add a note (optional)"><button class="dbtn">Send</button></div><button class="hd">Already handled</button>`;
-  const note = () => d.querySelector('input').value.trim();
+  const ni = d.querySelector('.dnote input'); d.dataset.id = x.id;
+  if (ni) { ni.value = NOTES[x.id] || ''; ni.addEventListener('input', () => { NOTES[x.id] = ni.value; }); ni.addEventListener('blur', () => setTimeout(() => { if (IBLATER && !typingNote() && view === 'decisions') renderDecisions(); }, 250)); }
+  const note = () => (ni?.value || '').trim();
+  d.querySelectorAll('[data-all]').forEach(b => b.onclick = () => { const o = all[+b.dataset.all]; answer(x, o.a || (o.change ? 'no' : 'pick'), o.label, note()); });
   d.querySelector('.y')?.addEventListener('click', () => answer(x, 'yes', x.yes, note()));
   d.querySelector('.n')?.addEventListener('click', () => answer(x, 'no', x.no, note()));
   d.querySelectorAll('.op').forEach(b => b.onclick = () => { const o = x.opts[+b.dataset.n]; answer(x, o.change ? 'no' : 'pick', o.label, note()); });
   d.querySelector('.dnote button').onclick = () => { if (note()) answer(x, 'note', 'Note', note()); };
   d.querySelector('.hd').onclick = () => answer(x, 'handled');
+  d.querySelector('.dsince button')?.addEventListener('click', () => answer(x, 'handled'));
+  { const mf = (x.files || []).filter(f => MEDIA_EXT.test(f)); if (mf.length) d.querySelector('.dmedia').append(mediaCards(mf)); }
   d.querySelectorAll('.of').forEach(b => b.onclick = async () => { const r = await post('/api/inbox/open', { id: x.id, n: +b.dataset.n }); toast(r.error ? (onMac ? r.error : 'Files open on your Mac') : 'Opened on your Mac'); });
   return d;
 }
 loadInbox();
 setInterval(loadInbox, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadInbox(); });
 
 // ---------- drag the sidebar edge to resize; width is remembered ----------
 (() => {
@@ -2154,3 +3777,226 @@ if (typeof native !== 'undefined' && native) document.addEventListener('mousedow
   if (!bar || e.target.closest('button, select, input, textarea, a, [contenteditable], .tile, .rb, #title')) return;
   window.webkit.messageHandlers.hq.postMessage({ cmd: 'drag' });
 });
+
+
+// ---------- battery saver: battery bar, "make it last till" menu, pop-up when the Mac goes on battery ----------
+let PWR = null;
+const pwTime = t => new Date(t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+const pwHour = t => { const d = new Date(t); return d.getMinutes() ? pwTime(t) : d.toLocaleTimeString('en-US', { hour: 'numeric' }); };
+const PLUG = '<svg class="plug" viewBox="0 0 24 24"><path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4"/></svg>';
+function pwLabel(s) { return s.mode === 'plug' ? 'Till I plug in' : s.mode === 'until' ? 'Till ' + pwHour(s.until) : 'Saver off'; }
+function renderPower() {
+  const b = $('#powerbar'), s = PWR;
+  if (!b) return;
+  if (!s || !s.has || (!s.onBattery && s.mode === 'off')) { b.hidden = true; return; }
+  b.hidden = false;
+  b.classList.toggle('low', s.onBattery && s.pct <= 20); b.classList.toggle('chg', !s.onBattery);
+  b.querySelector('.pbat i').style.width = `calc(${Math.max(4, Math.min(100, s.pct))}% - 3px)`;
+  $('#pwpct').textContent = s.pct + '%';
+  $('#pwlast').textContent = (s.onBattery ? (s.lastsTo ? '· lasts to ~' + pwTime(s.lastsTo) : '· on battery') : '· on power') + (s.holding ? ` · ${s.holding} waiting` : '');
+  const m = $('#pwmode'); m.textContent = pwLabel(s); m.classList.toggle('on', s.mode !== 'off');
+}
+async function loadPower() { try { PWR = await fetch('/api/power').then(r => r.json()); } catch { return; } renderPower(); if (PWR.ask) askPower(); }
+async function setPower(mode, until) {
+  const r = await post('/api/power', { mode, until });
+  if (r.error) return toast(r.error, 2500);
+  PWR = r; renderPower();
+  toast(mode === 'off' ? 'Battery saver off' : 'Battery saver on: big jobs wait for power', 2200);
+}
+function powerMenu() {
+  closePick(); const s = PWR; if (!s) return;
+  const ok = CHECK.replace('<svg', '<svg class="ok"');
+  const r = $('#pwmode').getBoundingClientRect(), m = document.createElement('div'); m.id = 'pick';
+  m.innerHTML = `<div class="pkh">Make it last till</div>`
+    + (s.options || []).map(o => `<button class="pki" data-m="until" data-t="${o.at}"><span>${pwHour(o.at)}</span><small>${o.lands == null ? '' : 'lands ~' + o.lands + '%'}</small>${s.mode === 'until' && Math.abs(s.until - o.at) < 6e4 ? ok : ''}</button>`).join('')
+    + ((s.options || []).length ? '<div class="pksep"></div>' : '')
+    + `<button class="pki" data-m="plug">${PLUG}<span>Till I plug in</span>${s.mode === 'plug' ? ok : ''}</button>`
+    + `<button class="pki" data-m="other"><span>Other time</span>${s.mode === 'until' && !(s.options || []).some(o => Math.abs(s.until - o.at) < 6e4) ? `<small>${pwTime(s.until)}</small>${ok}` : ''}</button>`
+    + `<div class="pksep"></div><button class="pki" data-m="off"><span>Turn off</span>${s.mode === 'off' ? ok : ''}</button>`;
+  document.body.appendChild(m);
+  const w = 270, left = Math.min(Math.max(8, r.right - w), innerWidth - w - 8);
+  m.style.left = left + 'px'; m.style.width = w + 'px'; m.style.bottom = (innerHeight - r.top + 8) + 'px';
+  requestAnimationFrame(() => m.classList.add('show'));
+  m.onclick = e => { const b = e.target.closest('.pki'); if (!b) return; closePick(); const k = b.dataset.m;
+    if (k === 'until') setPower('until', +b.dataset.t); else if (k === 'other') otherTime(); else setPower(k); };
+  setTimeout(() => document.addEventListener('mousedown', function off(e) { if (!m.contains(e.target)) { closePick(); document.removeEventListener('mousedown', off); } }), 0);
+}
+function otherTime() {
+  const c = modal(`<h3>Make it last till</h3><p class="sub2">HQ holds back so the battery gets there. Big jobs wait for power.</p><input class="pwtime" type="time" value="${new Date(Date.now() + 3 * 36e5).toTimeString().slice(0, 5)}"><div class="mbtns"><button class="mbtn" data-close>Cancel</button><button class="mbtn p" data-go>Set</button></div>`, 'pwask');
+  c.querySelector('[data-close]').onclick = closeModal;
+  c.querySelector('[data-go]').onclick = () => { const [h, mi] = c.querySelector('input').value.split(':').map(Number); if (isNaN(h)) return;
+    const d = new Date(); d.setHours(h, mi || 0, 0, 0); if (d < Date.now()) d.setDate(d.getDate() + 1); closeModal(); setPower('until', d.getTime()); };
+}
+let pwAsked = false;
+function askPower() {
+  if (pwAsked || $('#modal')) return; pwAsked = true;
+  post('/api/power', { op: 'asked' });
+  const s = PWR;
+  const c = modal(`<h3>You're on battery</h3><div class="pwbig"><span class="pbat"><i style="width:calc(${Math.max(4, s.pct)}% - 3px)"></i></span><b>${s.pct}%</b><span class="sub2">${s.lastsTo ? 'lasts to ~' + pwTime(s.lastsTo) : ''}</span></div><p class="sub2">Turn on battery saver? Your team keeps working. Big jobs (renders, builds, background runs) wait till you're on power, and fewer chats run at once.</p><div class="mbtns"><button class="mbtn" data-close>Not now</button><button class="mbtn p" data-go>Turn on</button></div>`, 'pwask');
+  c.querySelector('[data-close]').onclick = closeModal;
+  c.querySelector('[data-go]').onclick = () => { closeModal(); setPower('plug'); };
+}
+$('#pwmode').onclick = e => { e.stopPropagation(); if ($('#pick')) return closePick(); powerMenu(); };
+loadPower(); setInterval(loadPower, 5 * 6e4);
+
+// ---------- your asks: what you asked, still going / waiting on you / done ----------
+S.asks = [];
+async function loadAsks() { S.asks = await fetch('/api/asks').then(r => r.json()).catch(() => []); renderAsks(); loadNeeds(); }
+// the chats that need an answer, best first: this is what "needs you" jumps to
+const needJump = () => { const R = needRows(), seen = new Set(), out = []; for (const x of [...R.asks, ...R.todo]) { const k = x.chatId || x.id; if (!seen.has(k)) { seen.add(k); out.push(x); } } return out; };
+function renderAsks() {
+  const list = S.asks || [], going = list.filter(a => a.state !== 'done').length, need = needJump().length;
+  const bar = $('#asksbar'), box = $('#asks'), extra = needJump().filter(n => !list.some(a => a.id === n.id || (n.chatId && a.chatId === n.chatId)));
+  bar.hidden = !list.length && !need;
+  if (!list.length && !need) box.hidden = true;
+  $('#askgo').innerHTML = going ? `<b>${going}</b> of your asks still going` : list.length ? 'Your asks are done' : 'No asks going';
+  $('#askneed').hidden = !need; $('#askneed').innerHTML = `<i></i><b>${need}</b> need${need === 1 ? 's' : ''} you`;
+  bar.classList.toggle('open', !box.hidden); bar.classList.toggle('quiet', !going);
+  if (box.hidden) return;
+  const LBL = { going: 'Still going', waiting: 'Waiting on you', done: 'Done' };
+  const rowOf = a => { const chat = S.chats.find(c => c.id === a.chatId), s = chat && S.sections.find(x => secProjects(x).includes(chat.project));
+    return `<div class="ak ${a.state}" data-id="${esc(a.id)}" data-chat="${esc(a.chatId || '')}"><button class="ax" data-tip="Hide from this list">×</button>
+      <div class="aq">${esc(short(a.text, 90))}</div>
+      <div class="ac"><i style="--k:${s ? secColor(s) : 'var(--blue)'}"></i>${esc(short(clean(a.chat || ''), 60))}</div>
+      <div class="as"><b>${LBL[a.state]}${a.state === 'done' ? ' ✓' : ''}</b>${a.note ? ' · ' + esc(short(a.note, 90)) : ''} · ${ago(a.doneAt || a.at)}</div></div>`; };
+  const need2 = extra.map(n => ({ id: n.id || n.chatId, chatId: n.chatId, state: 'waiting', at: n.at, chat: n.chat, text: n.kind === 'permission' ? plainAsk(n).q : n.kind === 'question' && !n.loya ? n.input?.questions?.[0]?.question || 'A question for you' : n.text || 'Waiting on you', note: '' }));
+  const part = (t, l) => l.length ? `<div class="ah">${t} <b>${l.length}</b></div>${l.map(rowOf).join('')}` : '';
+  box.innerHTML = part('NEEDS YOU', [...list.filter(a => a.state === 'waiting'), ...need2]) + part('STILL GOING', list.filter(a => a.state === 'going')) + part('DONE', list.filter(a => a.state === 'done'));
+  box.style.top = bar.offsetTop + bar.offsetHeight + 6 + 'px';
+  box.querySelectorAll('.ak').forEach(d => {
+    d.onclick = () => { box.hidden = true; renderAsks(); const a = S.asks.find(x => x.id === d.dataset.id) || needJump().find(x => (x.id || x.chatId) === d.dataset.id); goTo(a || { chatId: d.dataset.chat }); };
+    d.querySelector('.ax').onclick = async e => { e.stopPropagation(); d.classList.add('gone'); const nx = !S.asks.some(a => a.id === d.dataset.id) && needJump().find(x => (x.id || x.chatId) === d.dataset.id); if (nx) { if (!nx.loya && nx.kind !== 'todo') { tucked.add(needKey(nx)); try { localStorage.setItem('hq.tucked', JSON.stringify([...tucked])); } catch {} loadNeeds(); return; } saveGot('t:' + nx.id); } S.asks = S.asks.filter(a => a.id !== d.dataset.id); await post('/api/asks/hide', { id: d.dataset.id }); renderAsks(); };
+  });
+}
+// open the chat a row is about; a LOYA chat HQ has no copy of opens its link instead
+function goTo(x) { if (x.chatId) return openChat(x.chatId); if (x.link) return onMac ? post('/api/openurl', { url: x.link }) : window.open(x.link, '_blank', 'noopener'); toast("That chat isn't in HQ yet. It's in LOYA: " + (splitE(x.chat || '')[1] || 'Chat'), 3200); }
+$('#asksbar').onclick = () => { $('#asks').hidden = !$('#asks').hidden; renderAsks(); };
+document.addEventListener('click', e => { if (!$('#asks').hidden && e.target.isConnected && !e.target.closest('#asks') && !e.target.closest('#asksbar')) { $('#asks').hidden = true; renderAsks(); } });
+
+// ---------- liquid glass: a bubble that glides over the rail icons and magnifies what is under it, then goes home ----------
+// the glass holds an enlarged copy of the rail, lined up with the real one, so icons really swell and bend as it passes
+const lens = document.createElement('div'); lens.id = 'lens'; lens.setAttribute('aria-hidden', 'true');
+lens.innerHTML = '<div class="lin"></div><i class="rim"></i><i class="shine"></i>'; $('#rail').append(lens);
+const L = { t: 0, b: 0, vt: 0, vb: 0, to: null, raf: 0, last: 0, shown: false, el: null };
+const railItems = () => [...$('#rail').querySelectorAll('.rb')].filter(e => !lens.contains(e) && e.offsetHeight);
+function lensCopy() {
+  const r = $('#rail').getBoundingClientRect(), lin = lens.querySelector('.lin');
+  lin.style.width = r.width + 'px'; lin.style.height = r.height + 'px';
+  lin.replaceChildren(...railItems().map(e => {
+    const b = e.getBoundingClientRect(), c = e.cloneNode(true); c.removeAttribute('id'); c.removeAttribute('title'); c.tabIndex = -1; c.querySelectorAll('[id]').forEach(x => x.removeAttribute('id'));
+    Object.assign(c.style, { position: 'absolute', margin: 0, left: (b.left - r.left) + 'px', top: (b.top - r.top) + 'px', width: b.width + 'px', height: b.height + 'px' }); return c;
+  }));
+}
+function lensDraw() {
+  const rw = $('#rail').clientWidth, h = Math.max(20, L.b - L.t), speed = Math.min(1, Math.abs(L.vt + L.vb) / 2600);
+  const w = Math.min(rw - 6, 58) * (1 - speed * .14), x = (rw - w) / 2, z = 1.1, cy = L.t + h / 2, cx = rw / 2;
+  lens.style.transform = `translate(${x}px,${L.t}px)`; lens.style.width = w + 'px'; lens.style.height = h + 'px';
+  lens.querySelector('.lin').style.transform = `translate(${-x - cx * (z - 1)}px,${-L.t - cy * (z - 1)}px) scale(${z})`;
+}
+function lensStep(now) {
+  let dt = Math.min(.032, (now - L.last) / 1000 || .016); L.last = now;
+  const down = (L.to.t + L.to.b) > (L.t + L.b), soft = 210, hard = 430;
+  for (let n = 0; n < 2; n++) { // the leading edge pulls harder than the trailing one, so the glass stretches
+    const d = dt / 2;
+    L.vt += ((L.to.t - L.t) * (down ? soft : hard) - L.vt * 23) * d; L.vb += ((L.to.b - L.b) * (down ? hard : soft) - L.vb * 23) * d;
+    L.t += L.vt * d; L.b += L.vb * d;
+  }
+  const still = Math.abs(L.to.t - L.t) + Math.abs(L.to.b - L.b) < .4 && Math.abs(L.vt) + Math.abs(L.vb) < 6;
+  if (still) { L.t = L.to.t; L.b = L.to.b; L.vt = L.vb = 0; L.raf = 0; } else L.raf = requestAnimationFrame(lensStep);
+  lensDraw();
+}
+function lensTo(el, home, y) {
+  if (!el || isPhone() || !el.offsetHeight) { lens.classList.remove('in'); L.shown = false; return; }
+  const r = $('#rail').getBoundingClientRect(), b = el.getBoundingClientRect(), pull = y == null ? 0 : (y - (b.top + b.height / 2)) * .3, pad = home ? 2 : 5;
+  L.to = { t: b.top - r.top - pad + pull, b: b.bottom - r.top + pad + pull }; L.el = el;
+  if (!L.raf) lensCopy();
+  lens.classList.toggle('home', !!home); lens.classList.add('in');
+  if (!L.shown || document.documentElement.dataset.anim === 'off') { L.t = L.to.t; L.b = L.to.b; L.vt = L.vb = 0; L.shown = true; return lensDraw(); }
+  if (!L.raf) { L.last = performance.now(); L.raf = requestAnimationFrame(lensStep); }
+}
+const railHome = () => lensTo(railItems().find(e => e.matches('.rb.on')), true);
+const lensHome = () => { if (!$('#rail').matches(':hover')) railHome(); };
+$('#rail').addEventListener('mousemove', e => {
+  const all = railItems(); if (!all.length || e.clientY < all[0].getBoundingClientRect().top - 4) return railHome(); // the section buttons up top stay plain
+  let best = null, far = 1e9; // glide between icons too: follow whichever one is closest to the pointer
+  for (const i of all) { const b = i.getBoundingClientRect(), d = Math.abs(e.clientY - (b.top + b.height / 2)); if (d < far) { far = d; best = i; } }
+  if (best && far < 60) lensTo(best, false, e.clientY);
+});
+$('#rail').addEventListener('mouseleave', railHome);
+// buttons or counts changed under the glass: copy them again, so the picked one never goes blank
+let lensT = 0; const lensFresh = () => { clearTimeout(lensT); lensT = setTimeout(() => { if (isPhone()) return; lensCopy(); lensHome(); }, 60); };
+new MutationObserver(l => { if (l.some(m => !lens.contains(m.target) && m.target !== lens)) lensFresh(); }).observe($('#rail'), { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'hidden'] });
+new ResizeObserver(lensFresh).observe($('#rail')); document.fonts?.ready.then(lensFresh);
+addEventListener('resize', lensHome);
+
+// ---------- the three dots: new chat, new group ----------
+$('#sidemore').onclick = e => {
+  e.stopPropagation(); if ($('#pick')) return closePick();
+  const r = e.currentTarget.getBoundingClientRect(), m = document.createElement('div'); m.id = 'pick'; m.className = 'down';
+  m.innerHTML = `<button class="pki" data-k="chat"><span>New chat</span></button><button class="pki" data-k="group"><span>New group</span></button>${(PR.railHidden || []).includes('apps') ? '<button class="pki" data-k="apps"><span>Apps</span></button>' : ''}${productPage() && (PR.railHidden || []).includes('client') ? '<button class="pki" data-k="client"><span>Client view</span></button>' : ''}`;
+  document.body.appendChild(m); m.style.left = Math.min(r.left, innerWidth - 230) + 'px'; m.style.top = (r.bottom + 6) + 'px'; m.style.width = '210px';
+  requestAnimationFrame(() => m.classList.add('show'));
+  m.onclick = ev => { const k = ev.target.closest('.pki')?.dataset.k; if (!k) return; closePick(); k === 'apps' ? go('#/apps') : k === 'client' ? openProduct() : k === 'chat' ? (phoneNew = true, go('')) : newGroup(); };
+};
+function newGroup() {
+  const s = secOf(sec), card = modal(`<h3>New group in ${esc(s.name)}</h3><p class="sub2">It gets its own folder for chats, notes and files.</p><input class="sinput" maxlength="28" placeholder="Group name"><div class="mbtns"><button class="mbtn" data-close>Cancel</button><button class="mbtn p">Make it</button></div>`);
+  const i = card.querySelector('input'); i.focus(); card.querySelector('[data-close]').onclick = closeModal;
+  const ok = async () => { if (!i.value.trim()) return; const r = await post('/api/group/add', { section: s.id, name: i.value.trim() }); if (r.error) return toast(r.error); S.sections = r.sections; S.projects = r.projects; closeModal(); renderSide(); toast('Group made'); };
+  card.querySelector('.p').onclick = ok; i.onkeydown = e => { if (e.key === 'Enter') ok(); };
+}
+
+// ---------- header: skills this chat used, and what it made ----------
+const usedSkills = () => S.items.filter(i => i.kind === 'tool' && i.name === 'Skill');
+const chatPages = () => S.current ? (S.pages || []).filter(p => !p.hidden && (p.chatId === S.current.id || p.fromId === S.current.id)).sort((a, b) => b.at - a.at) : [];
+function renderTopBits() {
+  const on = view === 'chats' && !!S.current, sk = on ? usedSkills() : [], pg = on ? chatPages() : [];
+  $('#tskill').hidden = !sk.length; $('#tskill').innerHTML = `<i></i><b>${sk.length}</b> skill${sk.length === 1 ? '' : 's'}`;
+  $('#tpage').hidden = !pg.length; $('#tpage').classList.toggle('on', !!pageOpen && view === 'chats');
+  let pc = $('#tpage .pgn'); if (!pc) { pc = document.createElement('b'); pc.className = 'pgn'; $('#tpage').append(pc); } pc.textContent = pg.length > 1 ? pg.length : '';
+}
+$('#tskill').onclick = e => {
+  e.stopPropagation(); if ($('#pick')) return closePick();
+  const sk = usedSkills(), r = e.currentTarget.getBoundingClientRect(), m = document.createElement('div'); m.id = 'pick'; m.className = 'down skl';
+  m.innerHTML = `<div class="pkh">SKILLS THIS CHAT USED</div>` + sk.map((x, i) => `<button class="pki" data-k="${esc(x.key)}"><b>${i + 1}</b><em>${x.at ? new Date(x.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''}</em><span>${esc(String(x.input?.skill || 'Skill').split(':').pop().replace(/-/g, ' '))}</span><u>Jump</u></button>`).join('');
+  document.body.appendChild(m); m.style.width = '360px'; m.style.left = Math.max(8, Math.min(r.right - 360, innerWidth - 368)) + 'px'; m.style.top = (r.bottom + 8) + 'px';
+  requestAnimationFrame(() => m.classList.add('show'));
+  m.onclick = ev => { const k = ev.target.closest('.pki')?.dataset.k; if (!k) return; closePick(); const el = document.querySelector(`#log [data-key="${CSS.escape(k)}"]`); for (let p = el; p; p = p.parentElement?.closest('details')) p.open = true; el?.scrollIntoView({ block: 'center', behavior: 'smooth' }); };
+};
+$('#tpage').onclick = () => { if (pageOpen) { pageOpen = null; renderPageView(); renderTopBits(); return; } const p = chatPages()[0]; if (p) { openPage(p); renderTopBits(); } };
+
+// ---------- search: chats, pages and tools in one pop-up ----------
+function openSearch() {
+  if ($('#srch')) return closeSearch();
+  const w = document.createElement('div'); w.id = 'srch';
+  w.innerHTML = `<div class="sbox"><div class="sin"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input placeholder="Search chats, pages, tools" spellcheck="false"><kbd>esc</kbd></div><div class="sres"></div></div>`;
+  document.body.appendChild(w); requestAnimationFrame(() => w.classList.add('in'));
+  if (!TO) fetch('/api/tools').then(r => r.json()).then(d => { TO = d; draw(); }).catch(() => {});
+  const inp = w.querySelector('input'), res = w.querySelector('.sres'); let sel = 0, rows = [];
+  const BUB = '<svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/></svg>', TOOL = '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5h6v2M3 12.5h18"/></svg>';
+  const hit = (t, q) => { const i = t.toLowerCase().indexOf(q); return q && i >= 0 ? esc(t.slice(0, i)) + '<mark>' + esc(t.slice(i, i + q.length)) + '</mark>' + esc(t.slice(i + q.length)) : esc(t); };
+  const draw = () => {
+    const q = inp.value.trim().toLowerCase(), m = t => !q || String(t || '').toLowerCase().includes(q);
+    rows = [
+      ...[...S.chats].sort((a, b) => b.updatedAt - a.updatedAt).filter(c => m(c.title)).slice(0, q ? 14 : 8).map(c => ({ icon: BUB, em: splitE(c.title)[0], t: splitE(c.title)[1], at: ago(c.updatedAt), go: () => openChat(c.id) })),
+      ...(q ? (S.pages || []).filter(p => !p.hidden && m(p.title)).slice(0, 10).map(p => ({ icon: ICONS.doc, t: p.title, at: ago(p.at), go: () => { go('#/pages'); setTimeout(() => openPage(p), 60); } })) : []),
+      ...(q ? (TO?.tools || []).filter(t => m(t.name)).slice(0, 6).map(t => ({ icon: TOOL, t: t.name, at: 'Tool', go: () => go('#/tools') })) : []),
+    ];
+    sel = Math.min(sel, Math.max(0, rows.length - 1));
+    res.innerHTML = rows.map((r, i) => `<button class="${i === sel ? 'on' : ''}" data-i="${i}">${r.icon}${r.em ? emoEl(r.em) : ''}<span>${hit(r.t, q)}</span><em>${esc(r.at)}</em></button>`).join('') || '<p>Nothing matches.</p>';
+    res.querySelectorAll('button').forEach(b => { b.onclick = () => pick(+b.dataset.i); b.onmousemove = () => { if (sel !== +b.dataset.i) { sel = +b.dataset.i; mark(); } }; });
+  };
+  const mark = () => { res.querySelectorAll('button').forEach((b, i) => b.classList.toggle('on', i === sel)); res.querySelector('.on')?.scrollIntoView({ block: 'nearest' }); };
+  const pick = i => { const r = rows[i]; closeSearch(); r?.go(); };
+  inp.oninput = () => { sel = 0; draw(); };
+  inp.onkeydown = e => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % (rows.length || 1); mark(); }
+    else if (e.key === 'Enter') { e.preventDefault(); pick(sel); }
+  };
+  w.onmousedown = e => { if (e.target === w) closeSearch(); };
+  draw(); inp.focus();
+}
+function closeSearch() { $('#srch')?.remove(); }
+
+// a claude.ai page is a real window over the app, so tuck it away while a pop-up is open on top of it
+if (native) { const mo = new MutationObserver(() => { if (pageOpen) placeNative(); }); mo.observe(document.body, { childList: true }); mo.observe($('#needs'), { attributes: true, attributeFilter: ['hidden'] }); }

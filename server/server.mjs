@@ -1,12 +1,18 @@
 // HQ App server. Runs Claude Code headless (one process per chat) on the owner's own
 // Claude login and streams it to the HQ window over Server-Sent Events.
 // Local only: binds 127.0.0.1, checks Host, and every write needs the x-hq header.
+import * as MC from './mac.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
+import zlib from 'node:zlib';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
+import { plainAsk, readOnly } from '../web/plain.js';
+import * as RU from './rules.mjs';
+import * as VO from './voice.mjs';
+import * as PK from './pick.mjs';
 import { fileURLToPath } from 'node:url';
 import * as P from './prefs.mjs';
 import * as H from './home.mjs';
@@ -17,23 +23,33 @@ import * as B from './bringin.mjs';
 import * as F from './feedback.mjs';
 import * as TL from './tools.mjs';
 import * as AP from './apps.mjs';
+import * as TB from './tabs.mjs';
+import * as MN from './money.mjs';
+import * as FL from './files.mjs';
+import * as PW from './power.mjs';
+import * as CX from './connect.mjs';
+import * as TM from './team.mjs';
+import * as CC from './chrome-claude.mjs';
+import * as KP from './keep.mjs'; // chats that keep going when HQ restarts
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
 const DATA = path.join(ROOT, 'data');
-C.init(DATA);
+C.init(DATA); PW.init(DATA);
 const CHATS_DIR = path.join(DATA, 'chats');
 const PORT = Number(process.env.HQ_PORT || 4800);
 const HOME = os.homedir();
 const IDLE_MS = 10 * 60 * 1000;
 // messages waiting: for a free spot (Chats at once), for the reply to end (Waits its turn), or for the plan to reset
-const held = {};
+const held = (() => { const f = path.join(DATA, 'held.json'); try { const h = JSON.parse(fs.readFileSync(f, 'utf8')); fs.unlinkSync(f); return h; } catch { return {}; } })(); // kept over a restart
+const bgHeld = {}; // background work held by battery saver till the Mac is on power
 let limitUntil = 0;
 fs.mkdirSync(CHATS_DIR, { recursive: true });
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
 U.init(ROOT, log);
-F.init(ROOT, log); TL.init(DATA); AP.init(DATA);
+F.init(ROOT, log); TL.init(DATA); AP.init(DATA); TB.init(DATA, { decisions: () => loyaTab() });
+MN.init({ dir: () => settings().moneyDir, logger: log });
 
 // ---------- projects (folders), from data/projects.json; see home.mjs ----------
 const PROJECTS = H.PROJECTS;
@@ -125,7 +141,8 @@ function refreshUsage() {
   p.stdin.end(JSON.stringify({ type: 'user', message: { role: 'user', content: 'Reply with the word ok.' } }) + '\n');
 }
 const settings = () => P.load();
-log('claude:', CLAUDE, 'signed in:', SIGNED_IN);
+CC.init(DATA, { env: cleanEnv, candidates, log });
+log('claude:', CLAUDE, 'signed in:', SIGNED_IN, 'chats on:', CC.pick(CLAUDE, settings()));
 
 // ---------- chats on disk ----------
 const INDEX = path.join(DATA, 'chats.json');
@@ -135,27 +152,53 @@ const saveIndex = () => fs.writeFileSync(INDEX, JSON.stringify(chats, null, 1));
 const itemsFile = id => path.join(CHATS_DIR, `${id}.json`);
 const itemsCache = {};
 function items(id) {
+  // a chat woken by a message before anyone opened it still needs its whole past, not just what is new
+  if (!itemsCache[id] && linked(chats[id])) { try { itemsCache[id] = readTranscript(chats[id].sessionId); } catch { itemsCache[id] = []; } }
   if (!itemsCache[id]) { try { itemsCache[id] = JSON.parse(fs.readFileSync(itemsFile(id), 'utf8')); } catch { itemsCache[id] = []; } }
   return itemsCache[id];
 }
 const saveItems = id => { if (!linked(chats[id])) fs.writeFileSync(itemsFile(id), JSON.stringify(items(id))); };
 // what a chat runs with: its folder, the instruction files Claude Code loads for it (global, then folder by folder), and its size
-function chatInfo(c) {
-  const proj = projectOf(c.project), cwd = c.cwd || proj.dir || HOME, rules = [];
-  const add = (file, scope) => { if (rules.some(r => r.file === file)) return; try { const t = fs.readFileSync(file, 'utf8'); rules.push({ file, scope, lines: t.split('\n').length, kb: Math.round(t.length / 102.4) / 10 }); } catch {} };
-  add(path.join(HOME, '.claude', 'CLAUDE.md'), 'Everywhere · every chat');
+function ruleFiles(cwd) {
+  const rules = [];
+  const add = (file, scope) => { if (rules.some(r => r.file === file)) return; try { const t = fs.readFileSync(file, 'utf8'); rules.push({ file, scope, lines: t.split('\n').length, tokens: Math.round(t.length / 4) }); } catch {} };
+  add(path.join(HOME, '.claude', 'CLAUDE.md'), 'Everywhere');
   const chain = []; for (let d = path.resolve(cwd); ; d = path.dirname(d)) { chain.unshift(d); if (d === HOME || d === path.dirname(d)) break; }
   if (!chain[0].startsWith(HOME)) chain.splice(0, chain.length, path.resolve(cwd));
-  for (const d of chain) { add(path.join(d, 'CLAUDE.md'), d === HOME ? 'Home folder' : path.basename(d)); add(path.join(d, '.claude', 'CLAUDE.md'), path.basename(d) + ' · .claude'); add(path.join(d, 'CLAUDE.local.md'), path.basename(d) + ' · local'); }
-  add(path.join(HOME, '.claude', 'projects', path.resolve(cwd).replace(/[^A-Za-z0-9]/g, '-'), 'memory', 'MEMORY.md'), 'Auto memory for this folder');
+  for (const d of chain) { add(path.join(d, 'CLAUDE.md'), d === HOME ? 'Home folder' : path.basename(d)); add(path.join(d, '.claude', 'CLAUDE.md'), path.basename(d) + ' · 2nd file'); add(path.join(d, 'CLAUDE.local.md'), path.basename(d) + ' · local'); }
+  add(path.join(HOME, '.claude', 'projects', path.resolve(cwd).replace(/[^A-Za-z0-9]/g, '-'), 'memory', 'MEMORY.md'), 'What it remembers in this folder');
+  return rules;
+}
+// the size of a chat's very first turn: what it reads before the owner says a word
+const firstTurns = {};
+function firstTurn(c) {
+  if (!c.sessionId) return null; if (firstTurns[c.sessionId]) return firstTurns[c.sessionId];
+  const f = transcriptPath(c.sessionId); if (!f) return null;
+  try {
+    const fd = fs.openSync(f, 'r'), b = Buffer.alloc(4e6), n = fs.readSync(fd, b, 0, b.length, 0); fs.closeSync(fd);
+    for (const l of b.toString('utf8', 0, n).split('\n')) { if (!l.includes('"usage"')) continue; let o; try { o = JSON.parse(l); } catch { continue; } const u = o.type === 'assistant' && o.message?.usage; if (!u) continue;
+      const t = (u.input_tokens || 0) + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0); if (t) return firstTurns[c.sessionId] = { tokens: t, at: Date.parse(o.timestamp) || 0 }; }
+  } catch {}
+  return null;
+}
+const hookCount = f => { try { return Object.values(JSON.parse(fs.readFileSync(f, 'utf8')).hooks || {}).reduce((a, l) => a + (Array.isArray(l) ? l.reduce((x, h) => x + (h.hooks?.length || 0), 0) : 0), 0); } catch { return 0; } };
+function chatInfo(c) {
+  const proj = projectOf(c.project), cwd = c.cwd || proj.dir || HOME;
+  const share = {}; for (const m of Object.values(chats)) if (m.kind === 'ceo' && !m.archived) { const d = m.cwd || projectOf(m.project).dir || HOME; (share[d] ||= []).push(m); }
+  const sets = Object.entries(share).map(([d, ms]) => [new Set(ruleFiles(d).map(r => r.file)), ms]);
+  const rules = ruleFiles(cwd).map(r => ({ ...r, others: sets.reduce((a, [fs2, ms]) => a + (fs2.has(r.file) ? ms.filter(m => m.id !== c.id).length : 0), 0) }));
   const kids = Object.values(chats).filter(x => !x.archived && x.reportsTo && [c.name, c.fullName, String(c.title).replace(/^\W+\s*/u, '')].filter(Boolean).map(s => s.toLowerCase()).includes(x.reportsTo.toLowerCase()));
   return { id: c.id, title: c.title, name: c.name || '', fullName: c.fullName || '', role: c.role || '', kind: c.kind || '', project: proj.id, folderName: proj.name, cwd, reportsTo: c.reportsTo || '',
     team: kids.map(x => ({ id: x.id, title: x.title })), model: c.model, effort: c.effort || '', createdAt: c.createdAt, updatedAt: c.updatedAt, sessionId: c.sessionId || '',
-    status: runners[c.id]?.status || 'idle', waiting: !!pendingAsk(c.id), blocked: c.blocked || '', lastWord: c.lastWord || '', lastUsage: c.lastUsage || null, pinned: !!c.pinned, done: !!c.done, rules };
+    status: runners[c.id]?.status || 'idle', waiting: !!pendingAsk(c.id), blocked: c.blocked || '', lastWord: c.lastWord || '', lastUsage: c.lastUsage || null, pinned: !!c.pinned, done: !!c.done, rules,
+    jobs: kids.filter(x => !x.done).map(x => ({ id: x.id, title: x.title, status: runners[x.id]?.status || 'idle' })), first: firstTurn(c), hooks: { own: path.resolve(cwd) === HOME ? 0 : hookCount(path.join(cwd, '.claude', 'settings.json')), all: hookCount(`${CLAUDE_DIR}/settings.json`) },
+    skills: listSkills().skills.filter(x => x.on).length, tools: TL.list().filter(t => t.status !== 'missing').length };
 }
 const chatList = () => Object.values(chats).filter(c => !c.archived && c.kind !== 'retired').sort((a, b) => b.updatedAt - a.updatedAt)
   .map(({ id, title, project, model, updatedAt, seat, kind, role, reportsTo, name, fullName, blocked, done }) =>
-    ({ id, title, project, model, updatedAt, seat, kind, role, reportsTo, name, fullName, blocked: runners[id] ? null : blocked, done: !!done, status: runners[id]?.status || (held[id]?.length ? 'queued' : 'idle'), waiting: !!pendingAsk(id), pinned: !!chats[id].pinned, effort: chats[id].effort || null }));
+    ({ id, title, project, model, updatedAt, seat, kind, role, reportsTo, name, fullName, blocked: runners[id] ? null : blocked, done: !!done, status: runners[id]?.status || (held[id]?.length || bgHeld[id]?.length ? 'queued' : 'idle'), waiting: !!pendingAsk(id), pinned: !!chats[id].pinned, mark: chats[id].mark || null, everywhere: !!chats[id].everywhere, effort: chats[id].effort || null, ...loyaLook(id) }));
+// what LOYA says about this chat (see loyaStatus): l = work / you / going / done, lseen = when the owner last read it there
+function loyaLook(id) { const x = LST[id]; if (!x || runners[id]) return {}; return { l: x.st, ...(x.st === 'you' && WHY[id]?.t ? { why: WHY[id].t } : {}), lseen: x.seen, updatedAt: Math.max(chats[id].updatedAt || 0, x.at), ...(x.st === 'done' ? { done: true } : x.st ? { done: false } : {}) }; }
 
 // ---------- seats: the owner's existing Claude app chats, listed in AGENTS.md (only installs that list one) ----------
 // AGENTS.md gives project, kind and role. The Claude app's session records give the
@@ -213,7 +256,7 @@ function loadSeats() {
       sessionId: desk.lastAssistantCliSessionId || desk.cliSessionId || c.sessionId,
       model: c.model || desk.model || MODELS[0].id,
       updatedAt: Math.max(c.updatedAt || 0, desk.lastActivityAt || 0),
-      archived: !!desk.isArchived,
+      archived: !!desk.isArchived || !!c.replacedBy, // replacedBy: another app's copy of this chat won
       blocked: desk.postTurnSummary?.status_category === 'blocked' ? (desk.postTurnSummary.needs_action || 'Waiting on you') : null,
       lastWord: desk.turnWrapUp?.description || desk.postTurnSummary?.status_detail || c.lastWord || null,
       lastWordAt: desk.lastActivityAt || null,
@@ -257,41 +300,93 @@ function transcriptPath(sessionId) {
   try { for (const d of fs.readdirSync(dir)) { const f = path.join(dir, d, `${sessionId}.jsonl`); if (fs.existsSync(f)) return f; } } catch {}
   return null;
 }
-const stripTags = t => String(t || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-function readTranscript(sessionId, max = 300) {
+const stripTags = t => String(t || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').replace(/<\/?pasted_content[^>]*>\n?/g, '').trim();
+// one page of a chat, newest first on disk: reads back from `before` (or the end) until there is enough to show.
+// The first item is { kind: 'older', before } when there is more above it.
+const TR_STEP = 4 * 1024 * 1024, TR_MAX = 48 * 1024 * 1024;
+function readTranscript(sessionId, max = 300, before = 0) {
   const f = transcriptPath(sessionId);
   if (!f) return [];
-  const size = fs.statSync(f).size, want = Math.min(size, 4 * 1024 * 1024);
-  const fd = fs.openSync(f, 'r'); const buf = Buffer.alloc(want);
-  fs.readSync(fd, buf, 0, want, size - want); fs.closeSync(fd);
-  let lines = buf.toString('utf8').split('\n'); if (want < size) lines = lines.slice(1);
+  const fd = fs.openSync(f, 'r');
+  try {
+    const size = fs.fstatSync(fd).size, end = before > 0 ? Math.min(before, size) : size;
+    let start = end, buf = Buffer.alloc(0), out = [];
+    while (start > 0 && end - start < TR_MAX) {
+      const n = Math.min(TR_STEP * (buf.length ? 2 : 1), start), more = Buffer.alloc(n);
+      fs.readSync(fd, more, 0, n, start - n); start -= n; buf = Buffer.concat([more, buf]);
+      out = parseTranscript(buf, start, sessionId);
+      if (out.length >= max && out.filter(i => i.kind === 'user').length >= 12) break;
+    }
+    // keep whole replies together: cut on a line's own start, so the next page picks up exactly there
+    const top = out.start0 || 0; let first = out[0]?.off ?? 0;
+    if (out.length > max * 2) { const cut = out[out.length - max * 2].off; out = out.filter(i => i.off >= cut); first = cut; }
+    if (start > 0 || first > top) { const at = out.length ? first : start; if (at > 0 && hasOlder(fd, at)) out.unshift({ kind: 'older', before: at, key: 'older', at: 0 }); }
+    for (const i of out) delete i.off;
+    return out;
+  } finally { fs.closeSync(fd); }
+}
+// anything worth showing above this point? (the top of a file is often only bookkeeping)
+function hasOlder(fd, at) {
+  const n = Math.min(at, 262144), b = Buffer.alloc(n); fs.readSync(fd, b, 0, n, at - n);
+  return at > n || b.includes('"role":"user"') || b.includes('"role":"assistant"');
+}
+const IMG_OK = /^image\/(png|jpeg|webp|gif)$/;
+function parseTranscript(buf, base, sessionId) {
   const out = [], tools = {};
-  for (const l of lines) {
-    let d; try { d = JSON.parse(l); } catch { continue; }
-    if (d.isSidechain || d.isMeta || !d.message) continue;
-    const at = Date.parse(d.timestamp) || 0;
+  let pos = 0;
+  if (base > 0) { const nl = buf.indexOf(10); pos = nl < 0 ? buf.length : nl + 1; } // the first line is cut in half
+  out.start0 = base + pos;
+  const shot = (off, n) => `/api/shot/${sessionId}/${off}/${n}`;
+  while (pos < buf.length) {
+    let nl = buf.indexOf(10, pos); if (nl < 0) nl = buf.length;
+    const line = buf.subarray(pos, nl), off = base + pos; pos = nl + 1;
+    if (!line.includes('"message"') && !line.includes('"queued_command"')) continue;
+    let d; try { d = JSON.parse(line.toString('utf8')); } catch { continue; }
+    if (d.isSidechain || d.isMeta) continue;
+    const at = Date.parse(d.timestamp) || 0, put = it => out.push(Object.defineProperty({ ...it, at }, 'off', { value: off, configurable: true, enumerable: true }));
+    const say = (blocks, id) => (blocks || []).forEach((b, n) => {
+      if (b.type === 'text') { const t = stripTags(b.text); if (t && !t.startsWith('<') && !t.startsWith('[Request interrupted')) put({ kind: 'user', text: t, key: `${id}:${n}` }); }
+      if (b.type === 'image' && b.source?.type === 'base64' && IMG_OK.test(b.source.media_type)) put({ kind: 'user', text: '', img: shot(off, n), key: `${id}:${n}` });
+    });
+    // a message sent while Claude was still working is saved as a queued one
+    const q = d.type === 'attachment' && d.attachment?.type === 'queued_command' ? d.attachment : null;
+    if (q) {
+      if (q.commandMode !== 'prompt' || q.isMeta) continue;
+      if (typeof q.prompt === 'string') say([{ type: 'text', text: q.prompt }], d.uuid); else say(q.prompt, d.uuid);
+      continue;
+    }
+    if (!d.message) continue;
     const content = d.message.content;
-    if (d.type === 'user' && d.isCompactSummary) { const t = typeof content === 'string' ? content : (content || []).map(b => b.text || '').join('\n'); out.push({ kind: 'memory', text: t, at, key: d.uuid }); continue; }
+    if (d.type === 'user' && d.isCompactSummary) { put({ kind: 'memory', text: typeof content === 'string' ? content : (content || []).map(b => b.text || '').join('\n'), key: d.uuid }); continue; }
     if (d.type === 'user') {
-      if (typeof content === 'string') { const t = stripTags(content); if (t && !t.startsWith('<')) out.push({ kind: 'user', text: t, at, key: d.uuid }); continue; }
-      for (const b of content || []) {
-        if (b.type === 'text') { const t = stripTags(b.text); if (t && !t.startsWith('<') && !t.startsWith('[Request interrupted')) out.push({ kind: 'user', text: t, at, key: d.uuid + out.length }); }
-        if (b.type === 'tool_result' && tools[b.tool_use_id]) {
-          let r = typeof b.content === 'string' ? b.content : (b.content || []).map(c => c.text || '').join('\n');
-          tools[b.tool_use_id].result = r.length > 3000 ? r.slice(0, 3000) + '\n…' : r;
-          tools[b.tool_use_id].isError = !!b.is_error;
-        }
+      if (typeof content === 'string') { say([{ type: 'text', text: content }], d.uuid); continue; }
+      say(content, d.uuid);
+      for (const b of content || []) if (b.type === 'tool_result' && tools[b.tool_use_id]) {
+        const r = typeof b.content === 'string' ? b.content : (b.content || []).map(c => c.text || '').join('\n');
+        tools[b.tool_use_id].result = r.length > 3000 ? r.slice(0, 3000) + '\n…' : r;
+        tools[b.tool_use_id].isError = !!b.is_error;
       }
     } else if (d.type === 'assistant') {
-      for (const b of content || []) {
-        if (b.type === 'text' && b.text.trim()) out.push({ kind: 'assistant', text: b.text, at, key: d.uuid + out.length });
-        if (b.type === 'tool_use') { const it = { kind: 'tool', toolId: b.id, name: b.name, input: b.input, at, key: b.id }; tools[b.id] = it; out.push(it); }
-      }
+      (content || []).forEach((b, n) => {
+        if (b.type === 'text' && b.text.trim()) put({ kind: 'assistant', text: b.text, key: `${d.uuid}:${n}` });
+        if (b.type === 'tool_use') { put({ kind: 'tool', toolId: b.id, name: b.name, input: b.input, key: b.id }); tools[b.id] = out.at(-1); }
+      });
     }
   }
-  const tail = out.slice(-max);
-  if (out.length > max || want < size) tail.unshift({ kind: 'system', text: 'Older messages are in the Claude app.', key: 'older', at: 0 });
-  return tail;
+  return out;
+}
+// a picture inside a chat: read straight from its line in the transcript
+function transcriptShot(sessionId, off, n) {
+  if (!/^[\w-]+$/.test(sessionId)) return null;
+  const f = transcriptPath(sessionId); if (!f) return null;
+  const fd = fs.openSync(f, 'r');
+  try {
+    const size = fs.fstatSync(fd).size; if (!(off >= 0 && off < size)) return null;
+    const b = Buffer.alloc(Math.min(size - off, 40 * 1024 * 1024)); fs.readSync(fd, b, 0, b.length, off);
+    const nl = b.indexOf(10), d = JSON.parse(b.toString('utf8', 0, nl < 0 ? b.length : nl));
+    const list = d.attachment?.type === 'queued_command' ? d.attachment.prompt : d.message?.content, x = Array.isArray(list) ? list[n] : null;
+    return x?.type === 'image' && IMG_OK.test(x.source?.media_type) ? { type: x.source.media_type, data: Buffer.from(x.source.data, 'base64') } : null;
+  } catch { return null; } finally { fs.closeSync(fd); }
 }
 
 // A seat is busy elsewhere if another process is running its session, or its transcript changed in the last 90s.
@@ -300,13 +395,28 @@ const linked = c => !!(c && (c.seat || c.imported));
 function busyElsewhere(chat) {
   if (runners[chat.id]) return false;
   try {
-    const ps = execFileSync('/bin/ps', ['-eo', 'command']).toString();
-    if (ps.includes(chat.sessionId)) return true;
+    const rows = execFileSync('/bin/ps', ['-eo', 'pid=,ppid=,command=']).toString().split('\n').map(l => l.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean);
+    for (const [, pid, , cmd] of rows) if (cmd.includes(chat.sessionId)) {
+      // the app this chat moved from keeps finished chats open: once the team runs here, one sitting quiet with nothing running is free
+      const idle = TM.on() && chat.loyaId && cmd.includes('/.loya-os/') && !rows.some(r => r[2] === pid && /\/(zsh|bash|sh) -c/.test(r[3]));
+      const f0 = idle && transcriptPath(chat.sessionId);
+      if (!(f0 && Date.now() - fs.statSync(f0).mtimeMs > 18e4)) return true;
+    }
   } catch {}
   const f = transcriptPath(chat.sessionId);
   try { if (f && Date.now() - fs.statSync(f).mtimeMs < 90000) return true; } catch {}
   return false;
 }
+
+// ---------- battery saver ----------
+let powerSig = '';
+const powerStatus = () => PW.status({ holding: Object.values(bgHeld).filter(h => h.length).length, ask: PW.status().onBattery && PW.status().mode === 'off' && !PW.askedRecently() });
+async function powerTick() {
+  await PW.read(); PW.tick();
+  const st = powerStatus(), sig = [st.onBattery, st.mode, st.until, st.level, st.pct, st.holding].join('|');
+  if (sig !== powerSig) { powerSig = sig; broadcast('power', st); P.keepAwake(settings().keepAwake && !PW.on() && busyCount() > 0); setTimeout(drain, 50); }
+}
+setTimeout(powerTick, 1500); setInterval(powerTick, 60000);
 
 // ---------- SSE ----------
 const clients = new Set();
@@ -314,8 +424,87 @@ function broadcast(event, data) {
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
   for (const res of clients) res.write(msg);
 }
-const pushList = () => broadcast('chats', chatList());
+const pushList = () => { broadcast('chats', chatList()); broadcast('asks', askList()); };
 
+// ---------- your asks: every message the owner types is tracked till it's done (going / waiting on you / done) ----------
+const ASKS_FILE = path.join(DATA, 'asks.json');
+let ASKS = []; try { ASKS = JSON.parse(fs.readFileSync(ASKS_FILE, 'utf8')); } catch {}
+const saveAsks = () => { try { fs.writeFileSync(ASKS_FILE, JSON.stringify(ASKS, null, 1)); } catch {} };
+const oneLine = (t, n) => { t = String(t || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
+function trackAsk(chat, text) {
+  const now = Date.now(), open = ASKS.find(a => a.chatId === chat.id && !a.doneAt && !a.hidden);
+  if (open) open.lastAt = now;
+  else ASKS.unshift({ id: crypto.randomUUID().slice(0, 8), chatId: chat.id, text: oneLine(text, 160), at: now, lastAt: now });
+  ASKS = ASKS.filter(a => !a.doneAt || now - a.doneAt < 7 * 864e5).slice(0, 200);
+  saveAsks(); broadcast('asks', askList());
+}
+// the question a message leaves the owner with ('' when it asks nothing), and what it says in one line (the answer comes first; lists of commands that were run are left out)
+const plainLines = t => String(t || '').replace(/```[\s\S]*?```/g, '\n').split('\n').map(l => l.replace(/[#*_`>|]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/^\s*(?:[-+•]|\d+[.)])\s+/, '').trim()).filter(Boolean);
+function askedIn(t) {
+  const l = plainLines(t), rb = l.findLast(x => /report back:/i.test(x)), i = l.indexOf(rb);
+  if (rb) return rb.replace(/^.*report back:\s*/i, '') || l[i + 1] || '';
+  const z = l.slice(-2).findLast(x => /\?\s*$/.test(x)); return z ? z.split(/(?<=[.!?])\s+/).at(-1) : '';
+}
+const gist = t => (plainLines(t).filter(x => !/^(commands?|what|here.s what|steps?)\b.{0,12}\b(ran|run)\b/i.test(x) && !/^[^.!?]{1,40}:$/.test(x))[0] || '').split(/(?<=[.!?])\s+(?=[A-Z])/)[0] || '';
+function askState(a) {
+  const c = chats[a.chatId]; if (!c) return null;
+  const r = runners[a.chatId], since = a.lastAt || a.at;
+  const lastSaid = items(a.chatId).filter(i => i.kind === 'assistant' && i.at >= since).at(-1)?.text || '';
+  const note = oneLine(askedIn(lastSaid) || gist(lastSaid), 120);
+  if (pendingAsk(a.chatId) || r?.status === 'waiting') return { state: 'waiting', note: note || 'Has a question for you' };
+  if ((r && r.status !== 'idle') || held[a.chatId]?.length || bgHeld[a.chatId]?.length || !(c.lastResultAt > since)) return { state: 'going', note: bgHeld[a.chatId]?.length ? 'Waits for power' : held[a.chatId]?.length ? 'Queued' : 'Working' };
+  if (c.blocked || /report back:|\?\s*$/i.test(lastSaid.trim()) || /\?\s*$/.test(note)) return { state: 'waiting', note: oneLine(c.blocked || note, 120) };
+  return { state: 'done', note: note || 'Finished' };
+}
+function askList() {
+  const now = Date.now(), out = []; let dirty = false;
+  for (const a of ASKS) {
+    if (a.hidden || (a.doneAt && now - a.doneAt > 864e5)) continue;
+    const st = askState(a); if (!st) continue;
+    if (st.state === 'done' && !a.doneAt) { a.doneAt = now; dirty = true; }
+    if (st.state !== 'done' && a.doneAt) { a.doneAt = null; dirty = true; }
+    const c = chats[a.chatId];
+    out.push({ id: a.id, chatId: a.chatId, text: a.text, chat: splitEmoji(c.title || 'Chat'), project: c.project, at: a.lastAt || a.at, doneAt: a.doneAt || null, ...st });
+  }
+  if (dirty) saveAsks();
+  out.push(...loyaWork().asks);
+  const rank = { waiting: 0, going: 1, done: 2 };
+  return out.sort((x, y) => rank[x.state] - rank[y.state] || y.at - x.at);
+}
+setInterval(() => broadcast('asks', askList()), 60000);
+
+// A yes/no card in plain words: one small Haiku call says what the step does. Only the words on the card change; the stop, and who answers it, do not.
+// the last things said in a chat, so a card's recommendation knows what the step is for
+function chatContext(id) {
+  let l = []; try { l = items(id).filter(i => ['user', 'assistant'].includes(i.kind) && i.text).slice(-10); } catch {}
+  return l.map(i => `${i.kind === 'user' ? (/^\s*\[(HQ|From HQ)/.test(i.text) ? 'Another chat or HQ itself' : `${O()} typed`) : 'The chat'}: ${String(i.text).slice(0, 900)}`).join('\n');
+}
+// the same, for the stops: HQ marks who said each line, so nothing said in a chat can pass for the owner
+function chatRecord(id) {
+  let l = []; try { l = items(id).slice(-60); } catch {}
+  return l.flatMap(i => {
+    const when = i.at ? new Date(i.at).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '', e = (from, text) => [{ from, at: i.at || 0, when, text }], t = String(i.text || '');
+    if (i.kind === 'user') return i.hidden ? [] : e(/^\s*\[From HQ Decisions\]/.test(t) || !/^\s*[\[(<]/.test(t) ? 'owner' : 'other', t);
+    if (i.kind === 'ask' && i.tool === 'AskUserQuestion' && i.answered && i.answers) return e('owner', 'Answered: ' + JSON.stringify(i.answers));
+    if (i.kind === 'assistant') return e('chat', t);
+    if (i.kind === 'tool') return e('chat', 'Ran: ' + toolLine(i.name || '', i.input || {}));
+    return [];
+  });
+}
+async function explainAsk(chatId, it) {
+  if (!it || it.kind !== 'ask' || it.tool === 'AskUserQuestion' || !SIGNED_IN || plainAsk(it).ro) return;
+  const plain = await PK.step({ tool: it.tool, input: it.input, label: it.input?.description, context: chatContext(chatId) }).catch(() => null);
+  if (it.answered) return;
+  updateItem(chatId, it.key, { plain: plain || { none: true } }); saveItems(chatId);
+}
+async function pickCard(id) {
+  const x = readItem(id + '.json'); if (!x || x.status !== 'open' || x.kind !== 'decide' || x.pick || x.picked) return;
+  const choices = x.opts?.length ? x.opts : [{ label: x.yes }, { label: x.no }];
+  const main = choices.find(o => o.main || /\(recommended\)|\bmy pick\b/i.test(o.label)), r = await PK.card({ title: x.title, why: x.why, choices, context: x.chatId && chats[x.chatId] ? chatContext(x.chatId) : '' }).catch(() => null);
+  const y = readItem(id + '.json'); if (!y || y.status !== 'open' || !r) return;
+  Object.assign(y, { picked: Date.now(), pick: main ? main.label : r.pick, pickWhy: main && r.pick !== main.label ? '' : r.why, does: r.does, extra: y.source === 'loya' || choices.length > 2 ? null : r.extra });
+  saveItem(y);
+}
 function addItem(chatId, item) {
   item.at = item.at || Date.now();
   item.key = item.key || crypto.randomUUID();
@@ -329,7 +518,7 @@ function updateItem(chatId, key, patch) {
   Object.assign(it, patch);
   broadcast('item', { chatId, item: it });
 }
-const pendingAsk = id => items(id).find(i => i.kind === 'ask' && !i.answered);
+const pendingAsk = id => (itemsCache[id] || (linked(chats[id]) ? [] : items(id))).find(i => i.kind === 'ask' && !i.answered);
 
 // ---------- runners (one claude process per active chat) ----------
 const runners = {};
@@ -337,12 +526,13 @@ function setStatus(chatId, status) {
   const r = runners[chatId]; if (r) r.status = status;
   broadcast('status', { chatId, status });
   pushList();
-  P.keepAwake(settings().keepAwake && busyCount() > 0);
+  P.keepAwake(settings().keepAwake && !PW.on() && busyCount() > 0);
 }
 const busyCount = () => Object.values(runners).filter(r => r.status !== 'idle').length;
 function drain() {
+  if (!PW.on()) for (const id of Object.keys(bgHeld)) { if (chats[id]) (held[id] ||= []).push(...bgHeld[id]); delete bgHeld[id]; }
   if (Date.now() < limitUntil) return;
-  const max = settings().maxRunning;
+  const max = PW.cap(settings().maxRunning);
   for (const id of Object.keys(held)) {
     const chat = chats[id], r = runners[id];
     if (!chat || !held[id]?.length) { delete held[id]; continue; }
@@ -354,7 +544,7 @@ function drain() {
     setStatus(id, 'working');
   }
 }
-setInterval(drain, 30000);
+setInterval(drain, 30000); setTimeout(drain, 8000);
 
 function systemPrompt(chat) {
   const p = projectOf(chat.project), o = O(), h = H.home();
@@ -362,33 +552,48 @@ function systemPrompt(chat) {
     `You are running inside HQ, ${o}'s own Mac app. ${o} sees your replies rendered as markdown in a Claude-style chat window.`,
     h.globalRules ? `Project: ${p.name}. Project home: ${p.dir}. Follow ~/.claude/CLAUDE.md rule 1 for this project (read its START.md and your role file).`
       : `Project: ${p.name}. Project home: ${p.dir}. Before you start, read START.md and memory/MEMORY.md there (and roles/<your role>.md if it exists). ${o}'s rules are in ${H.root()}/CLAUDE.md. After any decision or new fact, add one short line to START.md or memory/MEMORY.md the same turn.`,
-    `When you need ${o} to choose, use the AskUserQuestion tool: it shows as a tap card in HQ and the tap comes straight back to you.`,
+    `When you need ${o} to choose, use the AskUserQuestion tool: it shows as a tap card in HQ and the tap comes straight back to you. ${o} can't see your context, so give 2 to 4 real choices, put your pick first with "(Recommended)" on its label, and in each description say in plain words what happens, the upside and the downside.`,
     `HQ draws progress for you: a markdown task list (- [x] done, - [ ] open) shows as a checklist with an "N/M DONE" bar, and a fenced \`\`\`timeline block with one step per line ([x] done, [>] current, [ ] next) shows as connected step circles. Use them whenever work has steps.`,
     `Decisions, things to review and messages ${o} must send go in HQ's Decisions tab with the hq command: run \`~/HQ-App/bin/hq help\` to see how.`,
-    chat.project === 'ceo' ? `You are ${o}'s CEO: the one chat above every section and manager. Before anything else, read START.md and the files in memory/ in your home folder so you know ${o}, their goals and how they want you to work. You never build; you route to managers, check their work and bring ${o} decisions. Keep replies short. Pages for ${o} go in ~/HQ-Pages (see its README.md).` : '',
+    chat.project === 'ceo' && !/^🔁/u.test(chat.title || '') ? `You are ${o}'s CEO: the one chat above every section and manager. Before anything else, read START.md and the files in memory/ in your home folder so you know ${o}, their goals and how they want you to work. You never build; you route to managers, check their work and bring ${o} decisions. Keep replies short. Pages for ${o} go in ~/HQ-Pages (see its README.md).` : '',
     `Pages ${o} acts on (things to send, checklists, status) go in ~/HQ-Pages/<kind>/<name>.html, see ~/HQ-Pages/README.md. They show in HQ's Pages tab.`,
     `Make few pages. Before making one, look in ~/HQ-Pages for a page on the same topic or project and update it instead (same file name). One page per topic per project; add a section rather than a new page. Small answers, single facts and quick updates go in the chat, never a page. Only make a page when ${o} has to act on it or will come back to it.`,
     linked(chat) ? `This is your existing chat (${chat.title}), now continued from HQ instead of the Claude desktop app. Desktop-only tools (ccd_*, Artifact, wrap_up) are not available here; just answer in the chat.` : '',
     TL.promptLine(o),
+    PW.promptLine(o),
     AP.promptLine(o),
     ...P.promptLines(chat, settings(), { sectionId: sectionOf(chat.project) }),
+    ...TM.promptLines(chat),
   ].filter(Boolean).join('\n');
 }
 
-function startRunner(chat) {
+function startRunner(chat, back) {
+  // after a restart: the same Claude, still running, picked back up where HQ stopped reading
+  if (back) return wire(chat, { proc: KP.attach(back), status: back.status || 'idle', buf: '', live: null, lastUsed: Date.now(), tools: back.tools || {}, model: back.model, effort: back.effort, back: true });
   const p = projectOf(chat.project);
   const args = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose',
     '--include-partial-messages', '--permission-prompt-tool', 'stdio', '--append-system-prompt', systemPrompt(chat)];
   const prefs = settings(), setup = P.runnerSetup(chat, prefs);
+  if (TM.on()) {
+    args.push('--mcp-config', JSON.stringify({ mcpServers: { hq_team: { command: process.execPath, args: [path.join(ROOT, 'server/team-mcp.mjs')], env: { HQ_PORT: String(PORT), HQ_CHAT_ID: chat.id } } } }));
+    // one --settings only: add the guard that keeps moved chats off the old app's commands
+    const i = setup.args.indexOf('--settings'); if (i >= 0 && chat.loyaId) { const s = JSON.parse(setup.args[i + 1]); s.hooks = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: `"${process.execPath}" "${path.join(ROOT, 'server/old-app-guard.mjs')}"` }] }] }; setup.args[i + 1] = JSON.stringify(s); }
+  }
   args.push(...setup.args);
   for (const d of TL.folders()) args.push('--add-dir', d);  // folders on the Tools page
   if (!linked(chat)) args.push('--name', chat.title);
   if (chat.sessionId) args.push('--resume', chat.sessionId);
-  const bin = setup.nice ? '/usr/bin/nice' : CLAUDE, argv = setup.nice ? ['-n', String(setup.nice), CLAUDE, ...args] : args;
-  const proc = spawn(bin, argv, { cwd: chat.cwd || p.dir, env: { ...cleanEnv(), ...setup.env, HQ_CHAT_ID: chat.id, HQ_CHAT_NAME: String(chat.title || '').replace(/^\s*(🟢|🟡|🟠|⏸️?|🔴|🚨|🔥|✅|🔵)\s*/u, ''), HQ_PROJECT: chat.project }, stdio: ['pipe', 'pipe', 'pipe'] });
+  const claude = CC.pick(CLAUDE, prefs);  // the version that keeps Chrome when a chat reopens
+  const bin = setup.nice ? '/usr/bin/nice' : claude, argv = setup.nice ? ['-n', String(setup.nice), claude, ...args] : args;
+  const proc = KP.launch(chat.id, bin, argv, { cwd: chat.cwd || p.dir, env: { ...cleanEnv(), ...CC.runEnv(claude, CLAUDE), ...setup.env, HQ_CHAT_ID: chat.id, HQ_CHAT_NAME: String(chat.title || '').replace(/^\s*(🟢|🟡|🟠|⏸️?|🔴|🚨|🔥|✅|🔵)\s*/u, ''), HQ_PROJECT: chat.project }, stdio: ['pipe', 'pipe', 'pipe'] });
   const r = { proc, status: 'starting', buf: '', live: null, lastUsed: Date.now(), tools: {}, model: setup.model, effort: setup.effort };
-  runners[chat.id] = r;
   log('start', chat.id, chat.title, chat.sessionId || '(new)', setup.model, setup.effort);
+  return wire(chat, r);
+}
+function wire(chat, r) {
+  const proc = r.proc;
+  runners[chat.id] = r;
+  if (proc.kept) proc.info = () => ({ status: r.status, tools: r.tools, model: r.model, effort: r.effort });
   proc.stdout.on('data', d => {
     r.buf += d;
     let i;
@@ -401,6 +606,7 @@ function startRunner(chat) {
   });
   let errTail = '';
   proc.stderr.on('data', d => { errTail = (errTail + d).slice(-2000); });
+  if (!r.back) for (const it of items(chat.id)) if (it.kind === 'ask' && !it.answered) updateItem(chat.id, it.key, { answered: true, answer: 'expired' }); // left over from a process that is gone (a kept one still waits for its answer)
   proc.on('exit', code => {
     log('exit', chat.id, code);
     if (runners[chat.id] === r) delete runners[chat.id];
@@ -468,16 +674,32 @@ function onMessage(chat, r, m) {
       if (q.subtype === 'can_use_tool') {
         const prefs = settings(), tool = q.tool_name;
         const stopKind = tool === 'AskUserQuestion' ? null : P.stopFor(tool, q.input, prefs);
-        if (tool !== 'AskUserQuestion' && prefs.access === 'full' && !stopKind) {
+        const allow = () => {
           send(r, { type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { behavior: 'allow', updatedInput: q.input } } });
           if (prefs.showAutoYes) addItem(chat.id, { kind: 'auto', tool, text: toolLine(tool, q.input) });
+        };
+        const askOwner = () => {
+          const STOPNAME = { money: 'Money', sending: 'Sending as you', posting: 'Posting', deleting: 'Deleting' };
+          if (stopKind) P.logStop(stopKind, toolLine(tool, q.input), String(chat.title || ''));
+          addItem(chat.id, { kind: 'ask', requestId: m.request_id, tool, input: q.input, reason: stopKind ? `Your stop: ${STOPNAME[stopKind]}. HQ asks you even in Full access.` : (q.decision_reason || ''), stop: stopKind || null });
+          explainAsk(chat.id, items(chat.id).at(-1));
+          setStatus(chat.id, 'waiting');
+          if (prefs.notifyNeeds) P.banner('Needs you', String(chat.title || 'A chat'), prefs);
+        };
+        if (tool !== 'AskUserQuestion' && prefs.access === 'full' && !stopKind) { allow(); break; }
+        // a stop word came up: only a real send, post, payment or delete gets to the owner, and not twice for one yes. Unsure, or no answer in time, still asks.
+        if (stopKind && prefs.access === 'full' && prefs.smartStops) {
+          if (tool === 'Bash' && readOnly(q.input?.command)) { allow(); break; }
+          (async () => {
+            const v = await PK.gate({ tool, input: q.input, record: chatRecord(chat.id) }).catch(() => null);
+            if (runners[chat.id] !== r) return;
+            const falseAlarm = v && !v.real && tool === 'Bash', yesAlready = v?.real && v.approved && ['sending', 'posting', 'deleting'].includes(v.kind) && stopKind !== 'money' && v.kind !== 'money';
+            if (falseAlarm || yesAlready) { log('stop passed', falseAlarm ? 'not a real one' : 'already approved', stopKind, String(chat.title || ''), '|', v.why); P.logStop('passed', `${toolLine(tool, q.input)} (${v.why})`, String(chat.title || '')); allow(); }
+            else askOwner();
+          })();
           break;
         }
-        const STOPNAME = { money: 'Money', sending: 'Sending as you', posting: 'Posting', deleting: 'Deleting' };
-        if (stopKind) P.logStop(stopKind, toolLine(tool, q.input), String(chat.title || ''));
-        addItem(chat.id, { kind: 'ask', requestId: m.request_id, tool, input: q.input, reason: stopKind ? `Your stop: ${STOPNAME[stopKind]}. HQ asks you even in Full access.` : (q.decision_reason || ''), stop: stopKind || null });
-        setStatus(chat.id, 'waiting');
-        if (prefs.notifyNeeds) P.banner('Needs you', String(chat.title || 'A chat'), prefs);
+        askOwner();
       } else {
         send(r, { type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'not supported' } });
       }
@@ -491,6 +713,8 @@ function onMessage(chat, r, m) {
       }
       if (m.usage) chat.lastUsage = { in: m.usage.input_tokens + (m.usage.cache_read_input_tokens || 0) + (m.usage.cache_creation_input_tokens || 0), out: m.usage.output_tokens };
       chat.lastResultAt = Date.now();
+      // how long the job took and what it would have cost, on the reply it ended with
+      if (!r.compacting && m.duration_ms) { const last = [...items(chat.id)].reverse().find(x => x.kind === 'assistant'); if (last && !last.ran) last.ran = { ms: m.duration_ms, usd: +m.total_cost_usd || 0, turns: m.num_turns || 0 }; }
       saveIndex(); saveItems(chat.id);
       setStatus(chat.id, 'idle');
       const prefs = settings();
@@ -515,24 +739,44 @@ function ensureRunner(chat) { return runners[chat.id] || startRunner(chat); }
 
 function sendUser(chat, text, opts = {}) {
   if (linked(chat) && busyElsewhere(chat)) {
-    addItem(chat.id, { kind: 'system', text: 'This chat is open in the Claude app right now, so HQ will not write to it (the two would write over each other). Close or archive it there, or keep talking to it in the Claude app.' });
+    addItem(chat.id, { kind: 'system', text: chat.loyaId ? 'This chat is busy in LOYA right now, so HQ will not write to it yet (the two would write over each other). Try again a few minutes after it finishes there.' : 'This chat is open in the Claude app right now, so HQ will not write to it (the two would write over each other). Close or archive it there, or keep talking to it in the Claude app.' });
     return false;
   }
+  if (linked(chat) && !runners[chat.id]) try { itemsCache[chat.id] = readTranscript(chat.sessionId); } catch {}
   if (!opts.hidden) addItem(chat.id, { kind: 'user', text });
+  if (!opts.hidden) text += TM.riding(chat.id);
   if (!chat.titled && items(chat.id).filter(i => i.kind === 'user').length === 1) {
     chat.title = text.replace(/\s+/g, ' ').slice(0, 60); chat.titled = true;
   }
   chat.updatedAt = Date.now(); saveIndex(); saveItems(chat.id);
   if (!SIGNED_IN) findClaude();
-  const prefs = settings(), r0 = runners[chat.id];
-  if (r0 && r0.status !== 'idle' && prefs.msgWhileWorking === 'wait') {
+  const prefs = settings(), r0 = runners[chat.id], cap = PW.cap(prefs.maxRunning);
+  if (opts.bg && PW.on()) {
+    (bgHeld[chat.id] ||= []).push(text);
+    addItem(chat.id, { kind: 'system', text: 'Waits for power: battery saver is on, so this background job starts when the Mac is plugged in.', quiet: true });
+    broadcast('status', { chatId: chat.id, status: 'queued' }); pushList();
+    return true;
+  }
+  // it stopped to ask the owner something and they typed instead of tapping: that IS the reply, so it goes in now (a yes/no card counts as no)
+  const open = opts.owner && r0 ? items(chat.id).filter(i => i.kind === 'ask' && !i.answered && i.requestId) : [];
+  if (open.length) {
+    send(r0, { type: 'user', message: { role: 'user', content: text } });
+    for (const it of open) {
+      const q = it.tool === 'AskUserQuestion';
+      send(r0, { type: 'control_response', response: { subtype: 'success', request_id: it.requestId, response: { behavior: 'deny', message: `${O()} typed a message instead of ${q ? 'picking an answer' : 'saying yes, so this was not approved'}. Read it next and deal with it first.${q ? ' Then ask again only what it left open.' : ''}` } } });
+      updateItem(chat.id, it.key, { answered: true, typed: true, answer: 'You typed a reply' });
+    }
+    saveItems(chat.id); setStatus(chat.id, 'working');
+    return true;
+  }
+  if (r0 && r0.status !== 'idle' && prefs.msgWhileWorking === 'wait' && !opts.now) {
     (held[chat.id] ||= []).push(text);
     addItem(chat.id, { kind: 'system', text: 'Waits its turn: this goes in when the current reply ends.', quiet: true });
     return true;
   }
-  if ((!r0 || r0.status === 'idle') && (busyCount() >= prefs.maxRunning || Date.now() < limitUntil)) {
+  if ((!r0 || r0.status === 'idle') && (busyCount() >= cap || Date.now() < limitUntil)) {
     (held[chat.id] ||= []).push(text);
-    addItem(chat.id, { kind: 'system', text: Date.now() < limitUntil ? `Waiting for the plan to reset (${new Date(limitUntil).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}).` : `Queued: ${busyCount()} chats are already working (your limit is ${prefs.maxRunning}). This starts when one finishes.`, quiet: true });
+    addItem(chat.id, { kind: 'system', text: Date.now() < limitUntil ? `Waiting for the plan to reset (${new Date(limitUntil).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}).` : cap < prefs.maxRunning ? `Queued: battery saver lets ${cap} chat${cap === 1 ? '' : 's'} work at once on battery. This starts when one finishes.` : `Queued: ${busyCount()} chats are already working (your limit is ${prefs.maxRunning}). This starts when one finishes.`, quiet: true });
     broadcast('status', { chatId: chat.id, status: 'queued' }); pushList();
     return true;
   }
@@ -546,7 +790,14 @@ function answer(chat, key, body) {
   const it = items(chat.id).find(i => i.key === key);
   const r = runners[chat.id];
   if (!it || it.answered) return { ok: false, error: 'already answered' };
-  if (!r) { it.answered = true; it.answer = 'expired'; return { ok: false, error: 'chat restarted, send a new message' }; }
+  if (!r) { // HQ restarted while this card was open: the tap still counts, it goes in as a message
+    if (linked(chat)) { it.answered = true; it.answer = 'expired'; return { ok: false, error: 'chat restarted, send a new message' }; }
+    const q = it.tool === 'AskUserQuestion', said = body.allow ? (q && body.answers ? Object.entries(body.answers).map(([k, v]) => `${k} ${v}`).join(' | ') : 'yes') : `no${body.note ? ': ' + body.note : ''}`;
+    updateItem(chat.id, key, { answered: true, ...(body.allow && body.answers ? { answers: body.answers } : {}), answer: body.allow ? (body.answers ? Object.values(body.answers).join(', ') : 'allowed') : `no${body.note ? ': ' + body.note : ''}` });
+    saveItems(chat.id);
+    sendUser(chat, `[From HQ Decisions] ${O()} answered what you were waiting on when HQ restarted. ${q ? `Answer: ${said}` : `You asked: "${plainAsk(it).q}" (${toolLine(it.tool, it.input).slice(0, 300)}). ${O()} said ${said}`}. Carry on from there.`);
+    return { ok: true };
+  }
   let response;
   if (body.allow) {
     const input = { ...it.input };
@@ -557,7 +808,7 @@ function answer(chat, key, body) {
     response = { behavior: 'deny', message: body.note ? `${O()} said no: ${body.note}` : `${O()} said no.` };
   }
   send(r, { type: 'control_response', response: { subtype: 'success', request_id: it.requestId, response } });
-  updateItem(chat.id, key, { answered: true, answer: body.allow ? (body.answers ? Object.values(body.answers).join(', ') : 'allowed') : `no${body.note ? ': ' + body.note : ''}` });
+  updateItem(chat.id, key, { answered: true, ...(body.allow && body.answers ? { answers: body.answers } : {}), answer: body.allow ? (body.answers ? Object.values(body.answers).join(', ') : 'allowed') : `no${body.note ? ': ' + body.note : ''}` });
   saveItems(chat.id);
   setStatus(chat.id, 'working');
   return { ok: true };
@@ -580,6 +831,83 @@ setInterval(() => {
     if (r.status === 'idle' && Date.now() - r.lastUsed > IDLE_MS) { r.stopping = true; r.proc.stdin.end(); setTimeout(() => r.proc.kill(), 5000); }
   }
 }, 60000);
+
+// ---------- the team: chats message each other, routines start chats (see team.mjs; off until data/team.json turns it on) ----------
+TM.init(DATA, {
+  chats: () => chats, owner: O, log,
+  busy: c => runners[c.id] && runners[c.id].status !== 'idle' ? runners[c.id].status : held[c.id]?.length || bgHeld[c.id]?.length ? 'queued' : linked(c) && busyElsewhere(c) ? 'elsewhere' : 'idle',
+  room: () => Date.now() >= limitUntil && busyCount() < PW.cap(settings().maxRunning),
+  send: (c, text) => sendUser(c, text),
+  asking: c => !!pendingAsk(c.id),
+  start: ({ title, project, cwd, reportsTo }) => {
+    const id = crypto.randomUUID().slice(0, 8);
+    chats[id] = { id, title, titled: true, project: projectOf(project).id, cwd: cwd || undefined, reportsTo: reportsTo || '', model: settings().workerModel, modelSet: false, createdAt: Date.now(), updatedAt: Date.now() };
+    saveIndex(); pushList(); return chats[id];
+  },
+  close: c => { c.archived = true; c.archivedAt = Date.now(); runners[c.id]?.proc.kill(); saveIndex(); pushList(); },
+  // did this chat answer after a time? (a reply from Claude, not a system line)
+  answered: (c, since) => { try { return items(c.id).some(i => i.kind === 'assistant' && (i.at || 0) >= since - 1000) || (c.lastResultAt || 0) >= since; } catch { return true; } },
+  review: ({ title, why, chatId, from }) => addItem2({ kind: 'review', title, why, chatId, from, area: 'ceo', due: 'today' }),
+  clockCheck: alert => clockCheck(alert),
+});
+// the Mac clock (clock/clock.py, launchd com.bradyos.clock): ticks every 30s and runs schedule.txt
+const CLOCK_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'clock');
+function clockCheck(alert) {
+  let st; try { st = JSON.parse(fs.readFileSync(path.join(CLOCK_DIR, 'state.json'), 'utf8')); } catch { return; }
+  const tick = (st._tick?.at || 0) * 1000;
+  if (tick && Date.now() - tick > 10 * 6e4) alert('clock-stopped-' + new Date().toLocaleDateString('en-CA'), 'The Mac clock stopped', `It last ticked ${new Date(tick).toLocaleString('en-US')}. Clock jobs (daily video wake-up, car checks, comment sends) are not running. Tell the CTO.`);
+  // the old clock folder (before Dec 12 it lived in LOYA OS): a job added there would never run now
+  try { const o = `${HOME}/LOYA OS/Ventures/CTO/tools/clock/schedule.txt`, m = fs.statSync(o).mtimeMs; if (m > Date.parse('2026-12-12T21:00:00Z')) alert('oldclock-' + Math.round(m), 'A clock job was added to the old clock, which no longer runs', `Someone changed ${o}. Move the line into ~/HQ-App/clock/schedule.txt (or use ~/HQ-App/clock/clock add).`); } catch {}
+  // a job whose last run failed (rc not 0) in the last day
+  let names = []; try { names = fs.readdirSync(path.join(CLOCK_DIR, 'logs')).filter(f => f.endsWith('.log')); } catch {}
+  for (const f of names) {
+    let tail = ''; try { const b = fs.readFileSync(path.join(CLOCK_DIR, 'logs', f), 'utf8'); tail = b.slice(-3000); } catch { continue; }
+    const lines = tail.trim().split('\n'), last = [...lines].reverse().find(l => /\brc[= ]-?\d+/.test(l)); if (!last) continue;
+    const rc = +last.match(/\brc[= ](-?\d+)/)[1], when = Date.parse(last.slice(0, 19).replace(' ', 'T')) || 0;
+    if (rc !== 0 && when && Date.now() - when < 864e5) alert(`clockjob-${f}-${new Date().toLocaleDateString('en-CA')}`, `Clock job "${f.replace(/\.log$/, '')}" failed`, last.slice(0, 280));
+  }
+}
+function teamApi(p, b) {
+  if (p === '/api/team/tell') return TM.tell(b);
+  if (p === '/api/team/start') return TM.start(b);
+  if (p === '/api/team/wake') return TM.wake(b);
+  if (p === '/api/team/inbox') return { messages: TM.inbox(b.from || '') };
+  if (p === '/api/team/routine') return b.op === 'run' ? TM.run(b.id, b.why) : b.op === 'on' || b.op === 'off' ? TM.setRoutine(b.id, b.op === 'on') : { routines: TM.routines().map(({ job, ...r }) => r) };
+  if (p === '/api/team/read') {
+    const f = TM.find(b.to, chats[b.from]); if (f.error) return f;
+    const list = (linked(f.chat) || f.chat.sessionId) && transcriptPath(f.chat.sessionId) ? readTranscript(f.chat.sessionId, 120) : items(f.chat.id);
+    const n = Math.min(40, Math.max(1, +b.n || 8));
+    return { title: f.chat.title, id: f.chat.id, messages: list.filter(i => (i.kind === 'user' || i.kind === 'assistant') && i.text).slice(-n).map(i => ({ who: i.kind === 'user' ? (/^\[HQ /.test(i.text) ? 'another chat' : O()) : 'chat', at: i.at, text: i.text.slice(0, 6000) })) };
+  }
+  // hq chat rename|pin|unpin|unhide: tidy a chat so the owner can find it (big project = its own pinned chat)
+  if (p === '/api/team/chat') {
+    const t = String(b.to || '').trim(), bare = t.replace(/^local_(cp-)?/, ''), sl = s => String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+    const all = Object.values(chats).filter(c => c.kind !== 'retired');
+    let c = all.find(x => x.id === t || x.loyaId === t || x.sessionId === bare || (x.loyaId && x.loyaId.replace(/^local_(cp-)?/, '') === bare));
+    if (!c && t) { const hits = all.filter(x => sl(x.title) === sl(t) || sl(x.name) === sl(t)); const near = hits.length ? hits : all.filter(x => sl(x.title).includes(sl(t))); if (near.length > 1) return { error: `More than one chat matches: ${near.slice(0, 5).map(x => `${x.title} (${x.id})`).join(', ')}. Use the id.` }; c = near[0]; }
+    if (!c) return { error: `No chat called "${t}". See hq team.` };
+    if (b.op === 'rename') { const title = String(b.text || '').replace(/\s+/g, ' ').trim().slice(0, 80); if (!title) return { error: 'Give the new name.' }; c.title = title; c.titled = c.userTitled = true; }
+    else if (b.op === 'pin') c.pinned = true;
+    else if (b.op === 'unpin') c.pinned = false;
+    else if (b.op === 'unhide') { c.archived = false; c.done = false; c.autoArchived = false; c.loyaArch = true; c.archivedAt = undefined; }
+    else return { error: 'chat needs rename, pin, unpin or unhide.' };
+    c.updatedAt = Date.now(); saveIndex(); pushList();
+    return { ok: true, title: c.title, id: c.id };
+  }
+  if (p === '/api/team/close') {
+    const f = TM.find(b.to, chats[b.from]); if (f.error) return f;
+    const me = chats[b.from];
+    if (f.chat.kind === 'ceo') return { error: 'Managers are never put away.' };
+    if (f.chat.pinned) return { error: 'The owner pinned that chat.' };
+    if (me && me.id !== f.chat.id && me.project !== 'ceo' && TM.bossOf(f.chat)?.id !== me.id) return { error: 'That chat is not under you.' };
+    if (runners[f.chat.id] && runners[f.chat.id].status !== 'idle' && me?.id !== f.chat.id) return { error: 'It is still working.' };
+    if (pendingAsk(f.chat.id)) return { error: 'It is waiting on the owner.' };
+    const shut = () => { f.chat.archived = true; f.chat.archivedAt = Date.now(); runners[f.chat.id]?.proc.kill(); saveIndex(); pushList(); };
+    if (me?.id === f.chat.id) setTimeout(shut, 90000); else shut();
+    return { ok: true, title: f.chat.title };
+  }
+  return { error: 'unknown' };
+}
 
 // ---------- voice: local speech-to-text (whisper.cpp), nothing leaves the Mac ----------
 const WHISPER_PORT = 4810;
@@ -619,18 +947,25 @@ const VOCAB = () => H.words(sections()).join(', ');
 async function transcribe(audio, words) {
   if (!voiceReady()) throw new Error('Voice needs whisper-cpp and ffmpeg (brew install whisper-cpp ffmpeg).');
   if (!(await ensureWhisper())) throw new Error('Speech-to-text did not start.');
-  const wav = await toWav(audio);
+  return hearWav(await toWav(audio), (Array.isArray(words) && words.length ? words.slice(0, 60).join(', ') : VOCAB()).slice(0, 600) + '.');
+}
+async function hearWav(wav, hint) {
+  if (!(await ensureWhisper())) throw new Error('Speech-to-text did not start.');
   const fd = new FormData();
   fd.append('file', new Blob([wav], { type: 'audio/wav' }), 'voice.wav');
   fd.append('response_format', 'json');
   fd.append('temperature', '0');
   fd.append('language', 'en');
   // names he uses, so whisper spells them right
-  fd.append('prompt', (Array.isArray(words) && words.length ? words.slice(0, 60).join(', ') : VOCAB()).slice(0, 600) + '.');
-  const r = await fetch(`http://127.0.0.1:${WHISPER_PORT}/inference`, { method: 'POST', body: fd });
-  const j = await r.json();
+  fd.append('prompt', hint || '');
+  const r = await fetch(`http://127.0.0.1:${WHISPER_PORT}/inference`, { method: 'POST', body: fd, signal: AbortSignal.timeout(120000) });
+  const j = await r.json(); if (!r.ok || j.error) throw new Error(String(j.error || r.status));
   return String(j.text || '').replace(/\[(BLANK_AUDIO|MUSIC|Music)\]/g, '').replace(/\s+/g, ' ').trim();
 }
+PK.init({ claude: () => CLAUDE, env: cleanEnv, cwd: path.join(DATA, 'cleanup'), owner: O, signedIn: () => SIGNED_IN });
+setTimeout(() => { for (const x of listInbox()) pickCard(x.id); }, 45000); // open decisions that came without a pick
+VO.init({ dir: path.join(DATA, 'voice'), ready: () => { ensureWhisper(); }, hear: async (wav, hint) => (await hearWav(wav, hint)).replace(/\b(um+|uh+|erm)\b[,.]?\s*/gi, '').trim() });
+setTimeout(() => { if (voiceReady() && os.totalmem() > 15e9) ensureWhisper(); }, 6000); // warm, so the first words aren't slow
 // Dictation cleanup: Haiku turns raw speech into what the owner meant (drops "no wait" take-backs, filler, false starts).
 const CLEAN_RAW = fs.readFileSync(path.join(ROOT, 'server/dictation-prompt.txt'), 'utf8');
 const CLEAN_PROMPT = () => CLEAN_RAW.replace(/^Spell these names exactly like this:.*$/m, `Spell these names exactly like this: ${H.words(sections()).join(', ')}.`);
@@ -841,6 +1176,13 @@ function localPages() {
   }
   return out;
 }
+// a page saved again tells open windows, so a page shown beside its chat refreshes itself
+// a new screenshot on the Mac: the open chat on the Mac offers to add it (never sent anywhere by itself)
+const SHOT_DIR = (() => { try { const l = execFileSync('/usr/bin/defaults', ['read', 'com.apple.screencapture', 'location'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); if (l) return l.replace(/^~(?=\/)/, HOME); } catch {} return path.join(HOME, 'Desktop'); })();
+const shotSeen = new Set();
+try { fs.watch(SHOT_DIR, (ev, f) => { if (!f || !/^(Screenshot|Screen Shot|CleanShot).*\.(png|jpe?g)$/i.test(f) || shotSeen.has(f)) return; const full = path.join(SHOT_DIR, f); setTimeout(() => { try { const st = fs.statSync(full); if (Date.now() - st.birthtimeMs > 20000 || shotSeen.has(f)) return; shotSeen.add(f); broadcast('shot', { path: full, at: Date.now() }); } catch {} }, 700); }); } catch (e) { log('shot watch off', e.message); }
+let pageTick = null;
+try { fs.watch(PAGES_DIR, { recursive: true }, (ev, f) => { if (!f || !/\.html$/.test(f) || /(^|\/)(old|_kit)\//.test(f)) return; clearTimeout(pageTick); pageTick = setTimeout(() => broadcast('pages', { at: Date.now() }), 400); }); } catch (e) { log('page watch off', e.message); }
 // preview pictures of pages (taken by the Mac app) and names the owner gave pages
 const THUMBS = path.join(DATA, 'thumbs'); fs.mkdirSync(THUMBS, { recursive: true });
 const thumbName = id => crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 20) + '.jpg';
@@ -855,6 +1197,29 @@ function withExtras(list) {
     const fresh = st && st.mtimeMs >= (x.at || 0) - 1000;
     const chatId = x.fromId && chats[x.fromId] ? x.fromId : (Object.values(chats).find(c => !c.archived && x.from && splitEmoji(c.title).toLowerCase() === String(x.from).toLowerCase()) || {}).id || null;
     return { ...x, title: names[x.id] || x.title, thumb: st ? `/thumbs/${thumbName(x.id)}?v=${Math.round(st.mtimeMs)}` : null, needThumb: !fresh, chatId };
+  });
+}
+// HQ's own pages get their picture here, in headless Chrome, so every card has one even with the Mac app closed.
+// claude.ai pages need a signed-in browser, so the Mac app still takes those.
+const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const shotQueue = new Map(); let shooting = false;
+function queueShots(list) {
+  if (!fs.existsSync(CHROME)) return new Set();
+  for (const x of list) if (x.needThumb && !x.link && !x.hidden && x.url) shotQueue.set(x.id, x.url);
+  shootNext();
+  return new Set([...shotQueue.keys(), shooting].filter(Boolean));
+}
+function shootNext() {
+  if (shooting || !shotQueue.size) return;
+  const [id, url] = shotQueue.entries().next().value; shotQueue.delete(id); shooting = id;
+  const tmp = path.join(os.tmpdir(), `hq-shot-${thumbName(id)}`), png = tmp + '.png', jpg = tmp + '.jpg';
+  const done = ok => { if (ok) { try { fs.renameSync(jpg, path.join(THUMBS, thumbName(id))); broadcast('thumb', { id }); } catch {} } for (const f of [png, jpg]) try { fs.unlinkSync(f); } catch {} shooting = false; setTimeout(shootNext, 300); };
+  const c = spawn(CHROME, ['--headless=new', '--disable-gpu', '--hide-scrollbars', '--no-first-run', '--no-default-browser-check', `--user-data-dir=${path.join(DATA, 'shot-profile')}`, '--window-size=1280,800', '--virtual-time-budget=3000', `--screenshot=${png}`, url], { stdio: 'ignore' });
+  const kill = setTimeout(() => c.kill('SIGKILL'), 20000);
+  c.on('exit', () => {
+    clearTimeout(kill);
+    if (!fs.existsSync(png)) return done(false);
+    spawn('/usr/bin/sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '72', '--resampleWidth', '640', png, '--out', jpg], { stdio: 'ignore' }).on('exit', code => done(!code));
   });
 }
 const pagesServer = http.createServer((req, res) => {
@@ -919,7 +1284,7 @@ function listSkills() {
     for (const n of names) {
       const f = path.join(dir, n, 'SKILL.md'); if (!fs.existsSync(f)) continue;
       const fm = frontmatter(f), name = fm.name || n;
-      out.push({ name, description: fm.description || '', source, on: off[name] !== 'off', uses: use.counts[name] || 0, lastUsed: use.last[name] || null });
+      out.push({ name, description: fm.description || '', source, on: off[name] !== 'off', uses: use.counts[name] || 0, lastUsed: use.last[name] || null, file: f });
     }
   };
   add(`${CLAUDE_DIR}/skills`, 'yours');
@@ -991,34 +1356,25 @@ function gateSkills() {
   if (!fresh.length) return;
   for (const s of fresh) {
     seen.names.push(s.name);
-    if (settings().holdNewSkills && s.on) { try { setSkill(s.name, false); seen.held.push({ name: s.name, description: s.description, source: s.source, at: Date.now() }); } catch {} }
+    if (s.source === 'yours' && settings().ownSkillsOn) { (seen.lately ||= []).unshift({ name: s.name, at: Date.now(), how: 'own' }); continue; }
+    if (settings().holdNewSkills && s.on) { try { setSkill(s.name, false); seen.held.push({ name: s.name, description: s.description, source: s.source, file: s.file, at: Date.now() }); } catch {} }
   }
+  if (seen.lately) seen.lately = seen.lately.slice(0, 12);
   fs.writeFileSync(SEEN_FILE, JSON.stringify(seen));
   if (seen.held.length) broadcast('notice', { text: `${fresh.length} new skill${fresh.length > 1 ? 's' : ''} waiting for your yes in Settings > Skills.`, kind: 'skills' });
 }
 const heldSkills = () => { try { return JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8')).held || []; } catch { return []; } };
+const skillsLately = () => { try { return JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8')).lately || []; } catch { return []; } };
 function decideSkill(name, yes) {
   const seen = JSON.parse(fs.readFileSync(SEEN_FILE, 'utf8'));
-  seen.held = seen.held.filter(h => h.name !== name); fs.writeFileSync(SEEN_FILE, JSON.stringify(seen));
+  seen.held = seen.held.filter(h => h.name !== name); if (yes) seen.lately = [{ name, at: Date.now(), how: 'yes' }, ...(seen.lately || [])].slice(0, 12); fs.writeFileSync(SEEN_FILE, JSON.stringify(seen));
   if (yes) setSkill(name, true);
 }
 setTimeout(gateSkills, 8000); setInterval(gateSkills, 5 * 6e4);
 
-// Rules check-up: a System chat reads the last 30 days and suggests CLAUDE.md changes. It applies nothing without the owner's yes.
-const RULES_FILE = path.join(DATA, 'rules-checkup.json');
-function startRulesCheck() {
-  const id = crypto.randomUUID().slice(0, 8);
-  const c = { id, title: 'Rules check-up', titled: true, project: 'system', model: settings().workerModel, createdAt: Date.now(), updatedAt: Date.now() };
-  chats[id] = c; saveIndex(); pushList();
-  sendUser(c, `Rules check-up. Read ${O()}'s chats from the last 30 days (transcripts in ~/.claude/projects/*/*.jsonl, newest first; skim, do not read every line) and their rules in ~/.claude/CLAUDE.md${H.home().globalRules ? '' : ` and ${H.root()}/CLAUDE.md`}, the memory folder ~/.claude/projects/${HOME.replace(/\//g, '-')}/memory/ and each project's START.md. Find where they corrected a chat, repeated themselves, or a rule is stale or missing. Then suggest at most 8 small, exact changes, each with the file, the old line and the new line, and why (one line). Ask with AskUserQuestion which to apply. Before applying any, copy each file you change to ~/HQ-App/data/rules-backups/<date>/ so it can be undone. Apply nothing they did not pick.`);
-  fs.writeFileSync(RULES_FILE, JSON.stringify({ last: Date.now(), chatId: id }));
-  return c;
-}
-setInterval(() => {
-  if (!settings().rulesMonthly) return;
-  let last = 0; try { last = JSON.parse(fs.readFileSync(RULES_FILE, 'utf8')).last; } catch {}
-  if (Date.now() - last > 30 * 864e5) startRulesCheck();
-}, 60 * 6e4);
+// Rules check-up (server/rules.mjs): finds what the owner had to repeat and what is stale. It applies nothing without their tap.
+RU.init({ data: DATA, home: HOME, root: () => H.root(), dirs: () => PROJECTS.map(x => x.dir).filter(Boolean), chatDirs: () => [...new Set(Object.values(chats).filter(c => !c.archived && c.cwd).map(c => c.cwd))], teamRules: () => { try { return (JSON.parse(fs.readFileSync(path.join(DATA, 'team', 'rules.json'), 'utf8')).files || []).map(r => path.resolve(DATA, 'team', String(r.file).replace(/^~(?=\/)/, HOME))); } catch { return []; } }, owner: () => O(), claude: () => CLAUDE, env: cleanEnv, cwd: CLEAN_DIR, changed: () => broadcast('rules', { busy: RU.running() }) });
+setInterval(() => { if (settings().rulesMonthly && SIGNED_IN && !PW.on() && busyCount() === 0 && RU.due()) RU.check('monthly'); }, 60 * 6e4);
 
 // Evening recap: one Mac banner at the hour the owner picked (only if banners are on)
 let recapDay = '';
@@ -1031,13 +1387,19 @@ setInterval(() => {
   P.banner('Evening recap', `${today.length} chats worked today. ${open} decisions waiting.`, pr);
 }, 5 * 6e4);
 
+// every message, page by page, for exports
+function wholeTranscript(sid) {
+  let all = readTranscript(sid);
+  while (all[0]?.kind === 'older') { const b = all[0].before, more = readTranscript(sid, 300, b); if (!more.length || (more[0].kind === 'older' && more[0].before >= b)) { all.shift(); break; } all = more.concat(all.slice(1)); }
+  return all;
+}
 // Export chats to Markdown (Privacy & data)
 function exportChats() {
   const dir = path.join(HOME, 'HQ-Exports', new Date().toISOString().slice(0, 10));
   fs.mkdirSync(dir, { recursive: true });
   let n = 0;
   for (const c of Object.values(chats)) {
-    const list = linked(c) ? readTranscript(c.sessionId) : items(c.id);
+    const list = linked(c) ? wholeTranscript(c.sessionId) : items(c.id);
     if (!list?.length) continue;
     const md = [`# ${c.title}`, '', `Project: ${c.project}. Started ${new Date(c.createdAt || c.updatedAt).toLocaleString()}.`, '',
       ...list.filter(i => ['user', 'assistant'].includes(i.kind)).map(i => `**${i.kind === 'user' ? O() : 'Claude'}** (${new Date(i.at).toLocaleString()})\n\n${i.text}\n`)].join('\n');
@@ -1072,13 +1434,14 @@ function addItem2(b) {
     link: b.link || '', linkLabel: b.linkLabel || '', file: b.file || '',
     to: b.to || '', via: b.via || '', email: b.email || '', subject: b.subject || '', handle: b.handle || '', phone: b.phone || '', msg: b.msg || '',
     attach: Array.isArray(b.attach) ? b.attach : (b.attach ? [b.attach] : []), group: b.group || '',
-    opts: Array.isArray(b.opts) ? b.opts : null, files: Array.isArray(b.files) ? b.files : (b.file ? [b.file] : []),
+    opts: Array.isArray(b.opts) ? b.opts : Array.isArray(b.option) && b.option.length > 1 ? b.option.map(o => { const [l, ...d] = String(o).split('|'); return { label: l.trim().slice(0, 80), does: d.join('|').trim().slice(0, 200) }; }) : null,
+    pick: String(b.pick || '').slice(0, 80), pickWhy: String(b.pickWhy || '').slice(0, 300), files: Array.isArray(b.files) ? b.files : (b.file ? [b.file] : []),
     source: b.source || 'hq', loya: b.loya || null,
   };
   if (b.id) it.id = b.id;
   if (b.createdAt) it.createdAt = b.createdAt;
   it.auto = autoLink(it);
-  saveItem(it);
+  saveItem(it); pickCard(it.id);
   return it;
 }
 // The owner's answer goes straight back to the chat that asked (when HQ can reach it); otherwise it waits for `hq answers`.
@@ -1097,7 +1460,13 @@ function loyaAnswer() { return false; }
 // ---------- http ----------
 const TYPES = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.pdf': 'application/pdf',  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
 const okHost = h => /^(127\.0\.0\.1|localhost)(:\d+)?$/.test(h || '');
-function json(res, code, obj) { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(obj)); }
+// big answers go out squeezed when they travel (a phone on cell data), about 5 times smaller
+const squeeze = (res, n) => n > 2000 && /\bgzip\b/.test(res.req?.headers['accept-encoding'] || '') && !/^(::1|(::ffff:)?127\.)/.test(res.req.socket.remoteAddress || '');
+function json(res, code, obj) {
+  const b = JSON.stringify(obj);
+  if (!squeeze(res, b?.length || 0)) { res.writeHead(code, { 'content-type': 'application/json' }); return res.end(b); }
+  zlib.gzip(b, { level: 5 }, (e, z) => { if (e) { res.writeHead(code, { 'content-type': 'application/json' }); return res.end(b); } res.writeHead(code, { 'content-type': 'application/json', 'content-encoding': 'gzip' }); res.end(z); });
+}
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let b = ''; req.on('data', d => { b += d; if (b.length > 2e6) req.destroy(); });
@@ -1121,7 +1490,8 @@ function readTailscale() {
   }
   TS = { state: 'off', ip: null, name: null }; return TS;
 }
-let phoneServer = null, phoneIp = null;
+let phoneServer = null, phoneIp = null, phoneSeen = 0;
+const MAC_NAME = (() => { try { return execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], { timeout: 3000 }).toString().trim(); } catch { return os.hostname().replace(/\.local$/, ''); } })();
 function syncPhoneListener() {
   readTailscale();
   const want = TS.state === 'on' ? TS.ip : null;
@@ -1137,6 +1507,7 @@ function phoneHandler(req, res) {
     return res.end();
   }
   if (cookieOf(req, 'hq_phone') !== PHONE_TOKEN) { res.writeHead(401, { 'content-type': 'text/plain' }); return res.end('This phone is not paired. Scan the code in HQ on your Mac: Settings, Phone & voice.'); }
+  phoneSeen = Date.now();
   // pages are served sandboxed so a page can never reach HQ's controls
   if (url.pathname.startsWith('/hqpage/') || url.pathname.startsWith('/_kit/')) {
     const rel = url.pathname.startsWith('/_kit/') ? url.pathname : url.pathname.slice(8);
@@ -1147,6 +1518,10 @@ function phoneHandler(req, res) {
   }
   return handle(req, res, true);
 }
+const islandSince = new Map(); // chat -> when it started working, as the phone's island first saw it
+MC.init(DATA, PORT, log);
+// Mac Control answers the paired phone only: not this Mac's browser, not a chat on this Mac calling the phone's address
+const macPhone = (req, phone) => (phone && req.socket.remoteAddress !== TS.ip) || process.env.HQ_MACTEST === '1';
 setTimeout(syncPhoneListener, 2000);
 setInterval(syncPhoneListener, 60000);
 
@@ -1175,29 +1550,41 @@ const handle = async (req, res, phone = false) => {
     if (req.method === 'GET' && p === '/api/stream') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       res.write(`event: hello\ndata: ${JSON.stringify({ chats: chatList(), projects: PROJECTS, models: MODELS, signedIn: SIGNED_IN, voice: voiceReady(), prefs: settings(), home: homeInfo() })}\n\n`);
-      clients.add(res);
+      clients.add(res); setTimeout(loyaStatus, 30);
       const ping = setInterval(() => res.write(': ping\n\n'), 25000);
       req.on('close', () => { clients.delete(res); clearInterval(ping); });
       return;
     }
+    if (req.method === 'GET' && p === '/api/asks') return json(res, 200, askList());
+    if (req.method === 'GET' && p === '/week.html') { // the numbers ride along, so the page (and its preview picture) is never blank
+      const d = JSON.stringify(weekData(url.searchParams.get('w') || '')).replace(/</g, '\\u003c');
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' }); return res.end(fs.readFileSync(path.join(WEB, 'week.html'), 'utf8').replace('<script>', () => `<script>window.WK = ${d};`));
+    }
+    if (req.method === 'GET' && p === '/api/team') return json(res, 200, { on: TM.on(), routines: TM.routinesOn(), team: TM.team(), waiting: TM.waiting(), history: TM.history() });
+    if (req.method === 'GET' && p === '/api/routines') return json(res, 200, routineList());
+    if (req.method === 'GET' && p === '/api/week') { weekScan(); return json(res, 200, weekData(url.searchParams.get('w') || '')); }
     if (req.method === 'GET' && p === '/api/needs') {
       const out = [];
       for (const c of Object.values(chats)) {
         if (c.archived) continue;
         const a = pendingAsk(c.id);
-        if (a) out.push({ chatId: c.id, chat: splitEmoji(c.title), project: c.project, key: a.key, tool: a.tool, input: a.input, at: a.at, kind: a.tool === 'AskUserQuestion' ? 'question' : 'permission' });
+        if (a) out.push({ chatId: c.id, chat: splitEmoji(c.title), project: c.project, key: a.key, tool: a.tool, input: a.input, stop: a.stop || null, plain: a.plain || null, at: a.at, kind: a.tool === 'AskUserQuestion' ? 'question' : 'permission' });
+        else if (LST[c.id]?.st === 'you' && !runners[c.id] && !c.done && WHY[c.id]?.t) out.push({ chatId: c.id, chat: splitEmoji(c.title), project: c.project, kind: 'blocked', text: WHY[c.id].t, at: LST[c.id].at });
         else if (c.blocked && !runners[c.id] && !c.done && Date.now() - c.updatedAt < 10 * 864e5) out.push({ chatId: c.id, chat: splitEmoji(c.title), project: c.project, kind: 'blocked', text: c.blocked, at: c.updatedAt });
       }
+      const lw = loyaWork(); out.push(...lw.needs, ...lw.todo.map(t => ({ ...t, kind: 'todo' })));
       out.sort((a, b) => (b.kind !== 'blocked') - (a.kind !== 'blocked') || b.at - a.at);
       return json(res, 200, out);
     }
     if (req.method === 'GET' && p === '/api/pages') {
+      weekScan();
       // hidden pages still come back (flagged) so the Hidden list can bring them back; nothing is ever deleted
       const hidden = hiddenPages(), order = pageOrder(), pos = new Map(order.map((id, i) => [id, i]));
       const links = Object.values(pagesFound).filter(x => !TEST_PAGE.test(x.title)).map(x => ({ ...x, kind: 'links', link: true }));
-      const pages = withExtras(localPages().concat(links)).map(x => hidden.has(x.id) ? { ...x, hidden: true } : x)
+      const pages = withExtras(localPages().concat(weekPages(), links)).map(x => hidden.has(x.id) ? { ...x, hidden: true } : x)
         .sort((a, b) => (pos.has(a.id) ? 1 : 0) - (pos.has(b.id) ? 1 : 0) || (pos.has(a.id) ? pos.get(a.id) - pos.get(b.id) : b.at - a.at));
-      return json(res, 200, pages);
+      const mine = queueShots(pages); // the ones the server is taking itself, so the Mac app skips them
+      return json(res, 200, pages.map(x => mine.has(x.id) ? { ...x, needThumb: false } : x));
     }
     if (req.method === 'GET' && p.startsWith('/thumbs/')) {
       const f = path.join(THUMBS, path.basename(p));
@@ -1207,7 +1594,7 @@ const handle = async (req, res, phone = false) => {
     // archived chats (the count sits at the bottom of the sidebar; the list can restore them)
     if (req.method === 'GET' && p === '/api/archived') {
       const list = Object.values(chats).filter(c => c.archived && !c.seat && c.kind !== 'retired').sort((a, b) => (b.archivedAt || b.updatedAt) - (a.archivedAt || a.updatedAt));
-      return json(res, 200, { count: list.length, chats: list.slice(0, 500).map(c => ({ id: c.id, title: c.title, project: c.project, at: c.archivedAt || c.updatedAt, auto: !!c.autoArchived })) });
+      return json(res, 200, { count: list.length, chats: list.slice(0, 500).map(c => ({ id: c.id, title: c.title, project: c.project, at: c.archivedAt || c.updatedAt, auto: !!c.autoArchived, reportsTo: c.reportsTo || '' })) });
     }
     if (req.method === 'GET' && p === '/api/setup') { if (phone) return json(res, 403, {}); return json(res, 200, { state: setupState(), signedIn: SIGNED_IN, signinUrl, home: homeInfo(), hasClaude: fs.existsSync(CLAUDE) }); }
     if (req.method === 'GET' && (p === '/custom/custom.css' || p === '/custom/custom.js')) {
@@ -1215,34 +1602,109 @@ const handle = async (req, res, phone = false) => {
       res.writeHead(200, { 'content-type': p.endsWith('.css') ? 'text/css' : 'text/javascript', 'cache-control': 'no-store' });
       return res.end(fs.existsSync(f) ? fs.readFileSync(f) : '');
     }
+    // tabs a chat made: the page, its walled-off screen, and its list
+    if (req.method === 'GET' && p.startsWith('/tab/')) {
+      const [, , tid, part] = p.split('/'); const body = part === 'frame' ? TB.frame(decodeURIComponent(tid)) : TB.host(decodeURIComponent(tid));
+      if (!body) { res.writeHead(404); return res.end('No tab like that.'); }
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', ...(part === 'frame' ? { 'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob:; media-src data: blob:" } : {}) });
+      return res.end(body);
+    }
+    if (req.method === 'GET' && p === '/api/tabs') return json(res, 200, { tabs: TB.list().map(({ dir, data, ...t }) => t) });
     if (req.method === 'GET' && p === '/api/apps') {
       if (url.searchParams.get('fresh')) AP.refresh();
       const areas = PROJECTS.filter(x => x.id !== 'ceo').map(x => ({ id: x.id, name: x.name }));
       const apps = withExtras((await AP.list(areas)).map(a => ({ ...a, title: a.name, at: a.at || 0 }))).map(({ title, chatId, ...a }) => a);
       return json(res, 200, { apps, areas });
     }
+    // the phone sees key names, the last 4 and whether they work (read only, like LOYA); adding and removing stays on the Mac
+    if (req.method === 'GET' && p === '/api/keys') return json(res, 200, { keys: P.keysMeta(), phone: !!phone });
+    if (req.method === 'GET' && p === '/api/connect') { CX.setup(CLAUDE, cleanEnv()); return json(res, 200, await CX.state(url.searchParams.has('fresh') && !phone)); }
+    if (req.method === 'GET' && p === '/api/connect/browse') { if (phone) return json(res, 403, {}); CX.setup(CLAUDE, cleanEnv()); return json(res, 200, { list: await CX.browse(url.searchParams.get('q')) }); }
     if (req.method === 'GET' && p === '/api/tools') return json(res, 200, { tools: TL.list(), suggestions: TL.suggestions(), line: TL.promptLine(O()), chrome: !!settings().toolBrowser });
     if (req.method === 'GET' && p === '/api/feedback') return json(res, 200, { items: F.list(), sharedBy: F.sharedBy(), connected: F.connected(), owner: fs.existsSync(path.join(ROOT, '.git')) });
     if (req.method === 'GET' && p === '/api/update') return json(res, 200, U.state());
-    if (req.method === 'GET' && p === '/api/inbox') return json(res, 200, listInbox());
+    // a card whose chat you've written to since it came in is probably answered there (the owner 12-13): say so on the card
+    if (req.method === 'GET' && p === '/api/inbox') return json(res, 200, listInbox().map(x => { const y = x.status === 'open' && chats[x.chatId]?.youAt; return y && y > x.createdAt ? { ...x, talkedSince: y } : x; }));
     if (req.method === 'GET' && p === '/api/account') { refreshUsage(); return json(res, 200, { account: ACCOUNT, usage: USAGE, running: Object.values(runners).filter(r => r.status !== 'idle').length }); }
+    // the iPhone's money widget: MONEY's own numbers, passed through untouched
+    if (req.method === 'GET' && p === '/api/money') return json(res, 200, MN.get());
+    // the iPhone's Dynamic Island and lock screen card
+    if (req.method === 'GET' && p === '/api/island') {
+      loyaStatus(); const needs = [], seen = new Set(), trim = t => t.length > 60 ? t.slice(0, 59) + '…' : t, name = t => trim(String(t?.title ?? t ?? '').trim() || 'Chat');
+      const ttl = id => name(chats[id]?.title || '');
+      for (const c of Object.values(chats)) { if (c.archived) continue; const a = pendingAsk(c.id); if (a && !seen.has(c.id)) { seen.add(c.id); needs.push({ id: c.id, name: ttl(c.id), need: true, word: a.tool === 'AskUserQuestion' ? 'asks you' : 'needs a yes' }); } }
+      for (const n of loyaWork().needs) { const id = n.chatId || ''; if (!id || !chats[id] || seen.has(id)) continue; seen.add(id); needs.push({ id, name: ttl(id), need: true, word: n.kind === 'permission' ? 'needs a yes' : 'asks you' }); }
+      const work = chatList().filter(c => c.status && c.status !== 'idle' && c.status !== 'queued' && !c.waiting && !c.archived && !c.done && !seen.has(c.id));
+      for (const id of islandSince.keys()) if (!work.some(c => c.id === id)) islandSince.delete(id);
+      for (const c of work) if (!islandSince.has(c.id)) islandSince.set(c.id, Date.now());
+      const w = work.map(c => ({ id: c.id, name: ttl(c.id), need: false, word: '', since: islandSince.get(c.id) / 1000 })).sort((a, b) => b.since - a.since);
+      const room = needs.length ? Math.max(2, 4 - needs.length) : 4;
+      // badge: the red number on the iPhone icon. Chats asking you, plus open Decide cards (Review and To Send would make it 80+)
+      const badge = needs.length + listInbox().filter(x => x.status === 'open' && x.kind === 'decide').length;
+      return json(res, 200, { rows: [...w.slice(0, room), ...needs].slice(0, 4), working: w.length, needs: needs.length, badge, at: Date.now() / 1000 });
+    }
+    if (req.method === 'GET' && p === '/api/mac') return json(res, 200, phone ? MC.state() : await MC.check());
+    if (req.method === 'GET' && (p === '/api/mac/apps' || p === '/api/mac/icon')) { if (!macPhone(req, phone)) return json(res, 403, {}); return p.endsWith('apps') ? json(res, 200, await MC.apps()) : await MC.icon(url.searchParams.get('id') || '', res); }
+    if (req.method === 'GET' && p === '/api/mac/frame') { if (!macPhone(req, phone)) return json(res, 403, {}); return await MC.frame(url, req, res); }
     if (req.method === 'GET' && p === '/api/phone') {
       if (phone) return json(res, 403, {});
       syncPhoneListener();
       const host = TS.ip || TS.name; // the number works even when the phone's MagicDNS is off
       return json(res, 200, { tailscale: TS.state, ip: TS.ip, name: TS.name, url: host ? `http://${host}:${PORT}/?pair=${PHONE_TOKEN}` : null });
     }
+    // Network page: this Mac and the paired phone
+    if (req.method === 'GET' && p === '/api/network') { if (phone) return json(res, 403, {}); return json(res, 200, { mac: { name: MAC_NAME, running: busyCount() }, phone: { tailscale: TS.state, seen: phoneSeen }, now: Date.now() }); }
+    if (req.method === 'GET' && p === '/api/power') return json(res, 200, powerStatus());
+    // Files panel: a chat's folder, read only, Mac only
+    if (req.method === 'GET' && (p === '/api/files' || p === '/api/file')) {
+      // the paired phone may read too (read only); Show in Finder stays Mac only
+      const c = chats[url.searchParams.get('chat')]; if (!c) return json(res, 404, { error: 'no chat' });
+      const root = c.cwd || projectOf(c.project).dir; if (!root) return json(res, 200, { error: 'This chat has no folder yet.' });
+      return json(res, 200, p === '/api/files' ? FL.list(root, url.searchParams.get('rel') || '', H.root()) : FL.read(root, url.searchParams.get('rel') || ''));
+    }
+    // a picture or video a chat made, shown in the chat (and Review). Only media files in your home folder, never hidden or Library folders
+    if (req.method === 'GET' && p === '/api/media') {
+      const MT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
+      let f = String(url.searchParams.get('path') || '').replace(/^~(?=\/)/, HOME); try { f = fs.realpathSync(path.resolve(f)); } catch { return json(res, 404, { error: 'not found' }); }
+      const type = MT[path.extname(f).toLowerCase()], rel = path.relative(HOME, f);
+      if (!type || rel.startsWith('..') || path.isAbsolute(rel) || /(^|\/)\.|^Library\//.test(rel)) return json(res, 403, { error: 'not allowed' });
+      const st = fs.statSync(f); if (!st.isFile()) return json(res, 404, {});
+      if (url.searchParams.get('info')) return json(res, 200, { size: st.size, at: st.mtimeMs, type });
+      const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || '');
+      if (range) {
+        const a = range[1] ? +range[1] : Math.max(0, st.size - +range[2]), b = range[1] && range[2] ? Math.min(+range[2], st.size - 1) : st.size - 1;
+        if (a > b || a >= st.size) { res.writeHead(416, { 'content-range': `bytes */${st.size}` }); return res.end(); }
+        res.writeHead(206, { 'content-type': type, 'content-length': b - a + 1, 'content-range': `bytes ${a}-${b}/${st.size}`, 'accept-ranges': 'bytes', 'cache-control': 'no-cache' });
+        return fs.createReadStream(f, { start: a, end: b }).pipe(res);
+      }
+      res.writeHead(200, { 'content-type': type, 'content-length': st.size, 'accept-ranges': 'bytes', 'cache-control': 'no-cache' });
+      return fs.createReadStream(f).pipe(res);
+    }
     if (req.method === 'GET' && p === '/api/skills') return json(res, 200, listSkills());
+    if (req.method === 'GET' && p === '/api/skill/text') { const n = url.searchParams.get('name'), f = listSkills().skills.find(x => x.name === n)?.file || heldSkills().find(x => x.name === n)?.file; let text = ''; try { text = fs.readFileSync(f, 'utf8').slice(0, 60000); } catch {} return json(res, 200, { text }); }
     if (req.method === 'GET' && p === '/api/settings') {
       return json(res, 200, { settings: settings(), schema: P.SCHEMA, goals: P.goals(), business: P.business(), profile: phone ? null : P.profile(), owners: P.owners(),
-        keys: P.keysMeta(), stops: P.stopLog().slice(0, 50), version: P.version(ROOT), disk: P.disk(), awake: P.awake(), heldSkills: heldSkills(),
+        keys: P.keysMeta(), stops: P.stopLog().slice(0, 50), version: P.version(ROOT), disk: P.disk(), awake: P.awake(), heldSkills: heldSkills(), skillsLately: skillsLately(), rules: RU.state(),
         archived: Object.values(chats).filter(c => c.archived && !c.seat).length, running: busyCount(), queued: Object.values(held).filter(h => h.length).length,
         mac: macStatus(), account: ACCOUNT, usage: USAGE, sections: sections(), models: MODELS, projects: PROJECTS.map(({ id, name }) => ({ id, name })), port: PORT });
     }
+    if (req.method === 'GET' && p === '/api/voice') return json(res, 200, VO.list());
+    if (req.method === 'GET' && p === '/api/rules') return json(res, 200, RU.state());
     if (req.method === 'GET' && p === '/api/sections') return json(res, 200, sections());
+    if (req.method === 'GET' && p.startsWith('/api/shot/')) {
+      const [, , , sid, off, n] = p.split('/'), x = transcriptShot(sid, +off, +n);
+      if (!x) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'content-type': x.type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' }); return res.end(x.data);
+    }
     if (req.method === 'GET' && p.startsWith('/api/chat/')) {
       const id = p.split('/')[3];
       if (!chats[id]) return json(res, 404, { error: 'no chat' });
+      // one chat as plain text, for the phone sheet's Export chat (like LOYA)
+      if (p.endsWith('/export')) { const c = chats[id], list = (linked(c) ? wholeTranscript(c.sessionId) : items(c.id)) || [];
+        const md = [`# ${c.title}`, '', ...list.filter(i => ['user', 'assistant'].includes(i.kind)).map(i => `**${i.kind === 'user' ? O() : 'Claude'}** (${new Date(i.at).toLocaleString()})\n\n${i.text}\n`)].join('\n');
+        res.writeHead(200, { 'content-type': 'text/markdown; charset=utf-8' }); return res.end(md); }
+      const before = +url.searchParams.get('before') || 0;
+      if (before) return json(res, 200, { items: linked(chats[id]) ? readTranscript(chats[id].sessionId, 300, before) : [] });
       if (linked(chats[id]) && !runners[id]) itemsCache[id] = readTranscript(chats[id].sessionId);
       const lastA = [...items(id)].reverse().find(i => i.kind === 'assistant');
       const lw = runners[id] || !linked(chats[id]) ? (lastA ? { text: lastA.text, at: lastA.at } : null) : (chats[id].lastWord ? { text: chats[id].lastWord, at: chats[id].lastWordAt } : (lastA ? { text: lastA.text, at: lastA.at } : null));
@@ -1250,6 +1712,13 @@ const handle = async (req, res, phone = false) => {
     }
     if (req.method === 'POST' && p.startsWith('/api/')) {
       if (req.headers['x-hq'] !== '1') { res.writeHead(403); return res.end(); }
+      if (p.startsWith('/api/team/')) { if (phone) return json(res, 403, {}); return json(res, 200, teamApi(p, await readBody(req))); }
+      if (p === '/api/money/limits') return json(res, 200, await MN.setLimits(await readBody(req)));
+      if (p.startsWith('/api/tab/')) {
+        const b = JSON.parse((await readRaw(req, 20e6)).toString() || '{}');
+        try { return json(res, 200, { value: TB.call(decodeURIComponent(p.slice(9)), String(b.op || ''), b.args || {}) }); }
+        catch (e) { return json(res, 200, { error: String(e.message || e) }); }
+      }
       if (p.startsWith('/api/feedback/')) {
         if (phone) return json(res, 403, {});
         const b = JSON.parse((await readRaw(req, 1e5)).toString() || '{}');
@@ -1274,6 +1743,10 @@ const handle = async (req, res, phone = false) => {
         }
         return json(res, 404, {});
       }
+      if (p === '/api/phonefit') { const b = await readBody(req); fs.writeFileSync(path.join(DATA, 'phone-fit.json'), JSON.stringify({ at: new Date().toISOString(), ...b }).slice(0, 2000)); return json(res, 200, {}); }
+      if (p === '/api/mac/input') { if (!macPhone(req, phone)) return json(res, 403, {}); return json(res, 200, MC.input(await readBody(req))); }
+      if (p === '/api/mac/open') { if (!macPhone(req, phone)) return json(res, 403, {}); return json(res, 200, await MC.openApp(String((await readBody(req)).id || ''))); }
+      if (p === '/api/mac/set') { if (phone) return json(res, 403, {}); const body = await readBody(req); if (body.ask) { MC.ask(); return json(res, 200, await MC.check()); } return json(res, 200, await MC.set(body.on === true)); }
       if (p === '/api/update/check') { if (phone) return json(res, 403, {}); return json(res, 200, await U.check()); }
       if (p === '/api/update/apply') {
         if (phone) return json(res, 403, {});
@@ -1300,6 +1773,8 @@ const handle = async (req, res, phone = false) => {
         try { fs.writeFileSync(f, await readRaw(req, 300e6)); return json(res, 200, { path: f }); }
         catch (e) { return json(res, 413, { error: 'That file is too big (300 MB max).' }); }
       }
+      if (p === '/api/voice/chunk') { try { return json(res, 200, VO.chunk(url.searchParams.get('id'), Math.max(0, +url.searchParams.get('at') || 0), await readRaw(req))); } catch (e) { return json(res, 500, { error: String(e.message || e) }); } }
+      if (p === '/api/voice/finish') { await readRaw(req); return json(res, 200, await VO.finish(url.searchParams.get('id'), +url.searchParams.get('len') || 0)); }
       if (p === '/api/transcribe') {
         // quick=1: live words while he is still talking (no tidy)
         if (url.searchParams.get('quick')) { try { return json(res, 200, { text: await transcribe(await readRaw(req)) }); } catch (e) { return json(res, 200, { error: String(e.message || e) }); } }
@@ -1308,6 +1783,8 @@ const handle = async (req, res, phone = false) => {
       }
       const body = await readBody(req);
       const chat = body.chatId ? chats[body.chatId] : null;
+      if (p === '/api/voice/begin') return json(res, 200, VO.begin(body.id, body.words));
+      if (p === '/api/voice/redo') return json(res, 200, await VO.redo(body.id));
       // first-run setup (only until it is finished)
       if (p.startsWith('/api/setup/')) {
         if (phone) return json(res, 403, {});
@@ -1358,9 +1835,8 @@ const handle = async (req, res, phone = false) => {
       if (p === '/api/transcribe-file') {
         const dir = path.join(DATA, 'dict'), f = path.resolve(String(body.file || ''));
         if (path.dirname(f) !== dir || !fs.existsSync(f)) return json(res, 400, { error: 'no audio' });
-        try { return json(res, 200, { text: await transcribe(f, body.words) }); }
-        catch (e) { return json(res, 200, { error: String(e.message || e) }); }
-        finally { if (!body.live) fs.rmSync(f, { force: true }); }
+        try { const t = await transcribe(f, body.words); if (!body.live && t) fs.rmSync(f, { force: true }); return json(res, 200, { text: t }); }
+        catch (e) { return json(res, 200, { error: String(e.message || e) }); } // the recording stays if it could not be written down
       }
       if (p === '/api/inbox/add') { if (phone) return json(res, 403, {}); return json(res, 200, { item: addItem2(body) }); }
       if (p === '/api/inbox/answer') {
@@ -1389,6 +1865,16 @@ const handle = async (req, res, phone = false) => {
       }
       if (p === '/api/skill') { try { setSkill(String(body.name), !!body.on); return json(res, 200, { ok: true }); } catch (e) { return json(res, 200, { error: String(e.message) }); } }
       // New section pop-up: a rail section, plus its own project folder in the owner's home (START.md + memory/) unless an existing folder is picked
+      // tidy: take groups with no open chats out of the sidebar (their folders and files stay as they are; a copy of the old layout is kept)
+      if (p === '/api/folders/tidy') {
+        if (phone) return json(res, 403, {});
+        const want = new Set((body.projects || []).map(String)), live = new Set(Object.values(chats).filter(c => !c.archived).map(c => c.project));
+        const secs = sections(); let n = 0;
+        try { fs.copyFileSync(SECTIONS_FILE, SECTIONS_FILE + '.before-tidy'); } catch {}
+        for (const sec of secs) { const keep = sec.folders.filter(f => !(want.has(f.project) && !live.has(f.project))); if (keep.length && keep.length < sec.folders.length) { n += sec.folders.length - keep.length; sec.folders = keep; } }
+        fs.writeFileSync(SECTIONS_FILE, JSON.stringify(secs, null, 2)); broadcast('sections', secs);
+        return json(res, 200, { ok: true, removed: n });
+      }
       if (p === '/api/section/add') {
         const name = String(body.name || '').replace(/[^\w &'-]/g, '').trim().slice(0, 28);
         if (!name) return json(res, 400, { error: 'Give the section a name' });
@@ -1409,11 +1895,24 @@ const handle = async (req, res, phone = false) => {
         broadcast('sections', secs);
         return json(res, 200, { ok: true, id, sections: secs, projects: PROJECTS });
       }
+      // New group: a folder inside a section, with its own project folder
+      if (p === '/api/group/add') {
+        const name = String(body.name || '').replace(/[^\w &'-]/g, '').trim().slice(0, 28);
+        const secs = sections(), s = secs.find(x => x.id === body.section);
+        if (!name || !s) return json(res, 400, { error: 'Give the group a name' });
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'group';
+        let pid = slug, k = 1; while (PROJECTS.some(x => x.id === pid)) pid = `${slug}-${++k}`;
+        const dir = path.join(H.root(), pid === slug ? name : `${name} ${k}`);
+        H.makeProjectDir(dir, name); H.addProject({ id: pid, name, dir });
+        s.folders.push({ project: pid, name });
+        fs.writeFileSync(SECTIONS_FILE, JSON.stringify(secs, null, 2)); broadcast('sections', secs);
+        return json(res, 200, { ok: true, id: pid, sections: secs, projects: PROJECTS });
+      }
       if (p === '/api/settings') {
         const { prefs, changed } = P.save(body);
-        if (Array.isArray(body.sections)) fs.writeFileSync(SECTIONS_FILE, JSON.stringify(body.sections, null, 2));
+        if (Array.isArray(body.sections) && body.sections.length && body.sections.every(x => x && typeof x.id === 'string' && typeof x.name === 'string' && Array.isArray(x.folders))) { fs.writeFileSync(SECTIONS_FILE, JSON.stringify(body.sections, null, 2)); broadcast('sections', body.sections); }
         if (changed.includes('keepChatsDays')) P.setClaudeSetting('cleanupPeriodDays', prefs.keepChatsDays);
-        if (changed.includes('keepAwake')) P.keepAwake(prefs.keepAwake && busyCount() > 0);
+        if (changed.includes('keepAwake')) P.keepAwake(prefs.keepAwake && !PW.on() && busyCount() > 0);
         if (changed.includes('maxRunning')) setTimeout(drain, 50);
         if (changed.length) broadcast('prefs', prefs);
         return json(res, 200, { ok: true, settings: prefs, changed });
@@ -1443,25 +1942,29 @@ const handle = async (req, res, phone = false) => {
           if (body.op === 'remove') return json(res, 200, { tools: TL.remove(k) });
           if (body.op === 'allow') return json(res, 200, { tool: TL.allow(k, body.yes !== false) });
           if (body.op === 'used') return json(res, 200, { tool: TL.used(k) });
+          if (body.op === 'asked') return json(res, 200, { tool: TL.asked(k, body.by) });
           if (body.op === 'note') return json(res, 200, { tool: TL.setNote(k, body.note) });
         } catch (e) { return json(res, 200, { error: String(e.message) }); }
         return json(res, 400, { error: 'op?' });
       }
+      // the phone may only Connect one of the listed apps (a known address); everything else stays on the Mac
+      if (p === '/api/connect') { if (phone && !(body.op === 'mcpadd' && CX.CATALOG.some(c => c.id === body.name && c.url === body.url))) return json(res, 403, {}); CX.setup(CLAUDE, cleanEnv()); try { return json(res, 200, await CX.op(body)); } catch (e) { return json(res, 200, { error: String(e.message) }); } }
       if (p === '/api/keys') {
         if (phone) return json(res, 403, {});
         try {
           if (body.op === 'add') return json(res, 200, { keys: P.addKey(body) });
           if (body.op === 'remove') return json(res, 200, { keys: P.removeKey(body) });
-          if (body.op === 'check') return json(res, 200, { keys: P.checkKeys() });
+          if (body.op === 'check') return json(res, 200, { keys: await P.checkKeys() });
         } catch (e) { return json(res, 200, { error: String(e.message) }); }
         return json(res, 400, { error: 'op?' });
       }
       if (p === '/api/login-item') { if (phone) return json(res, 403, {}); try { return json(res, 200, { on: body.on === undefined ? P.loginItem() : P.loginItem(!!body.on) }); } catch (e) { return json(res, 200, { error: String(e.message) }); } }
       if (p === '/api/export') { if (phone) return json(res, 403, {}); const r = exportChats(); spawn('/usr/bin/open', [r.dir]); return json(res, 200, r); }
       if (p === '/api/testbuzz') return json(res, 200, { ok: P.banner('Test buzz', 'This is what a Mac banner from HQ looks like.', settings(), true) });
-      if (p === '/api/rulescheck') return json(res, 200, { chat: startRulesCheck() });
+      if (p === '/api/rulescheck') { if (!SIGNED_IN) return json(res, 200, { error: 'Sign in to Claude first.' }); RU.check(); return json(res, 200, RU.state()); }
+      if (p === '/api/rules') return json(res, 200, RU.act(String(body.op), String(body.id)));
       if (p === '/api/skill/decide') { try { decideSkill(String(body.name), !!body.yes); return json(res, 200, { ok: true }); } catch (e) { return json(res, 200, { error: String(e.message) }); } }
-      if (p === '/api/reveal') { if (phone) return json(res, 403, {}); const where = { data: DATA, transcripts: `${HOME}/.claude/projects`, exports: `${HOME}/HQ-Exports`, pages: `${HOME}/HQ-Pages`, team: H.root(), logs: path.join(DATA, '..'), folder: chat ? projectOf(chat.project).dir : null }[body.what]; if (where) { fs.mkdirSync(where, { recursive: true }); spawn('/usr/bin/open', [where]); } return json(res, 200, { ok: !!where }); }
+      if (p === '/api/reveal') { if (phone) return json(res, 403, {}); const where = { data: DATA, transcripts: `${HOME}/.claude/projects`, exports: `${HOME}/HQ-Exports`, pages: `${HOME}/HQ-Pages`, team: H.root(), logs: path.join(DATA, '..'), folder: chat ? (chat.cwd || projectOf(chat.project).dir) : null }[body.what]; if (body.what === 'file' && chat) { const fp = FL.inside(chat.cwd || projectOf(chat.project).dir, body.rel); if (fp) spawn('/usr/bin/open', ['-R', fp]); return json(res, 200, { ok: !!fp }); } if (where) { fs.mkdirSync(where, { recursive: true }); spawn('/usr/bin/open', [where]); } return json(res, 200, { ok: !!where }); }
       if (p === '/api/ceo') {
         if (!PROJECTS.some(x => x.id === 'ceo')) return json(res, 409, { error: 'Finish setup first.' });
         let c = Object.values(chats).find(x => x.project === 'ceo' && x.kind === 'ceo' && !x.archived);
@@ -1472,21 +1975,32 @@ const handle = async (req, res, phone = false) => {
       if (p === '/api/openurl') { if (phone) return json(res, 403, {}); const u = String(body.url || ''); if (!/^https?:\/\//.test(u)) return json(res, 400, {}); spawn('/usr/bin/open', [u]); return json(res, 200, { ok: true }); }
       if (p === '/api/page/order') { const ids = Array.isArray(body.ids) ? body.ids.filter(x => typeof x === 'string').slice(0, 5000) : []; fs.writeFileSync(ORDER_FILE, JSON.stringify(ids)); return json(res, 200, { ok: true }); }
       if (p === '/api/hidepage') { const h = hiddenPages(); body.hide ? h.add(body.id) : h.delete(body.id); fs.writeFileSync(HIDDEN_FILE, JSON.stringify([...h])); return json(res, 200, { ok: true }); }
+      if (p === '/api/power') {
+        try { if (body.op === 'asked') PW.asked(); else PW.set(body.mode, body.until); } catch (e) { return json(res, 400, { error: e.message }); }
+        powerSig = ''; await powerTick(); return json(res, 200, powerStatus());
+      }
+      if (p === '/api/asks/hide' && /^(a-|act_|toolu_)/.test(body.id || '')) { mirrorHidden.add(body.id); fs.writeFileSync(MIRROR_HIDE, JSON.stringify([...mirrorHidden].slice(-500))); broadcast('asks', askList()); return json(res, 200, { ok: true }); }
+      if (p === '/api/asks/hide') { const a = ASKS.find(x => x.id === body.id); if (a) { a.hidden = true; saveAsks(); broadcast('asks', askList()); } return json(res, 200, { ok: !!a }); }
       if (p === '/api/new') {
         const id = crypto.randomUUID().slice(0, 8);
         const pickedModel = MODELS.some(m => m.id === body.model);
         const c = { id, title: 'New chat', project: projectOf(body.project).id, model: pickedModel ? body.model : settings().workerModel, modelSet: pickedModel, createdAt: Date.now(), updatedAt: Date.now() };
         chats[id] = c; saveIndex(); pushList();
-        if (body.text) sendUser(c, body.text);
+        if (body.text && sendUser(c, body.text) !== false) trackAsk(c, body.text);
         return json(res, 200, { chat: c });
       }
       if (!chat) return json(res, 404, { error: 'no chat' });
-      if (p === '/api/send') { if (!body.text?.trim()) return json(res, 400, { error: 'empty' }); sendUser(chat, body.text); return json(res, 200, { ok: true }); }
+      if (p === '/api/send') { if (!body.text?.trim()) return json(res, 400, { error: 'empty' }); chat.youAt = Date.now(); try { fs.appendFileSync(path.join(DATA, 'typed.jsonl'), JSON.stringify({ at: Date.now(), h: RU.typedKey(body.text) }) + '\n'); } catch {} if (sendUser(chat, body.text, { owner: true, now: body.now === true }) !== false && !body.noTrack) trackAsk(chat, body.text); return json(res, 200, { ok: true }); }
       if (p === '/api/answer') return json(res, 200, answer(chat, body.key, body));
       if (p === '/api/stop') { stop(chat); return json(res, 200, { ok: true }); }
       if (p === '/api/rename') { chat.title = String(body.title || '').slice(0, 80) || chat.title; chat.titled = true; chat.userTitled = true; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
       if (p === '/api/opened') { chat.openedAt = Date.now(); saveIndex(); return json(res, 200, { ok: true }); }
       if (p === '/api/pin') { chat.pinned = !!body.pinned; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
+      // "Send this chat to HQ" and "Feedback" from the phone sheet: notes for the nightly HQ checkup (data/nightly/notes.jsonl)
+      if (p === '/api/nightly/note') { fs.mkdirSync(path.join(DATA, 'nightly'), { recursive: true }); fs.appendFileSync(path.join(DATA, 'nightly', 'notes.jsonl'), JSON.stringify({ at: Date.now(), chatId: chat.id, title: chat.title, rating: String(body.rating || '').slice(0, 10), text: String(body.text || '').slice(0, 4000) }) + '\n'); return json(res, 200, { ok: true }); }
+      // the chat's mark (urgent, normal, low) and "show in every section", from the phone sheet like LOYA
+      if (p === '/api/mark') { const m = ['urgent', 'normal', 'low'].includes(body.mark) ? body.mark : null; if (m) chat.mark = m; else delete chat.mark; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
+      if (p === '/api/everywhere') { if (body.on) chat.everywhere = true; else delete chat.everywhere; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
       if (p === '/api/unarchive') { chat.archived = false; delete chat.archivedAt; delete chat.autoArchived; chat.updatedAt = Date.now(); saveIndex(); pushList(); return json(res, 200, { ok: true }); }
       // ---------- right-click menu: move, put under, details ----------
       if (p === '/api/move') { if (!PROJECTS.some(x => x.id === body.project)) return json(res, 400, { error: 'no such folder' }); if (!chat.cwd) chat.cwd = projectOf(chat.project).dir; /* keep running in the same folder so its history still resumes */ chat.project = body.project; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
@@ -1497,10 +2011,12 @@ const handle = async (req, res, phone = false) => {
         if (boss && !boss.name) { boss.name = chat.reportsTo; }
         saveIndex(); pushList(); return json(res, 200, { ok: true, reportsTo: chat.reportsTo });
       }
+      // drag in the sidebar: the order of one branch, top to bottom (chat.order, smaller is higher)
+      if (p === '/api/order') { (Array.isArray(body.ids) ? body.ids : []).slice(0, 500).forEach((id, i) => { if (chats[id]) chats[id].order = i; }); saveIndex(); pushList(); return json(res, 200, { ok: true }); }
       if (p === '/api/chatinfo') return json(res, 200, chatInfo(chat));
       if (p === '/api/chatinfo/open') { if (phone) return json(res, 403, {}); const f = chatInfo(chat).rules[+body.i]?.file; if (f) spawn('/usr/bin/open', ['-t', f]); return json(res, 200, { ok: !!f }); }
       if (p === '/api/archive') { chat.archived = true; chat.archivedAt = Date.now(); runners[chat.id]?.proc.kill(); saveIndex(); pushList(); return json(res, 200, { ok: true }); }
-      if (p === '/api/done') { chat.done = !!body.done; chat.doneAt = chat.done ? Date.now() : null; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
+      if (p === '/api/done') { chat.done = !!body.done; chat.doneTouched = Date.now(); delete LST[chat.id]; loyaStatus.sig = ''; chat.doneAt = chat.done ? Date.now() : null; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
       if (p === '/api/model') { const EFFS = ['low', 'medium', 'high', 'xhigh', 'max']; if (EFFS.includes(body.effort)) { chat.effort = body.effort; saveIndex(); const r = runners[chat.id]; if (r && r.status === 'idle') { r.stopping = true; r.proc.kill(); } pushList(); }
         if (MODELS.some(m => m.id === body.model)) { chat.model = body.model; chat.modelSet = true; saveIndex(); const r = runners[chat.id]; if (r && r.status === 'idle') { r.stopping = true; r.proc.kill(); } pushList(); } return json(res, 200, { ok: true }); }
       return json(res, 404, { error: 'unknown' });
@@ -1508,7 +2024,10 @@ const handle = async (req, res, phone = false) => {
     if (req.method === 'GET') {
       let f = path.normalize(path.join(WEB, p === '/' ? 'index.html' : p));
       if (!f.startsWith(WEB) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) f = path.join(WEB, 'index.html');
-      res.writeHead(200, { 'content-type': TYPES[path.extname(f)] || 'application/octet-stream', 'cache-control': 'no-cache' });
+      const st = fs.statSync(f), tag = `"${st.size.toString(36)}-${Math.round(st.mtimeMs).toString(36)}"`, head = { 'content-type': TYPES[path.extname(f)] || 'application/octet-stream', 'cache-control': 'no-cache', etag: tag, vary: 'accept-encoding' };
+      if (req.headers['if-none-match'] === tag) { res.writeHead(304, head); return res.end(); } // the phone already has this exact file
+      if (/\.(html|m?js|css|svg|json)$/.test(f) && squeeze(res, st.size)) { res.writeHead(200, { ...head, 'content-encoding': 'gzip' }); return fs.createReadStream(f).pipe(zlib.createGzip({ level: 6 })).pipe(res); }
+      res.writeHead(200, head);
       return fs.createReadStream(f).pipe(res);
     }
     res.writeHead(405); res.end();
@@ -1516,7 +2035,18 @@ const handle = async (req, res, phone = false) => {
     log('http error', e); json(res, 500, { error: String(e.message || e) });
   }
 };
+// chats that were running when HQ last stopped: pick up the live ones; a gone one that was mid-reply says so
+KP.setup(path.join(DATA, 'run'));
+for (const m of KP.leftovers()) {
+  const c = chats[m.id], was = m.status && !['idle', 'starting'].includes(m.status);
+  if (!c || c.archived || !m.alive || runners[m.id]) {
+    KP.clear(m);
+    if (c && !c.archived && was && !m.alive) addItem(c.id, { kind: 'system', text: 'HQ restarted while this was working and the reply was cut off. Say "carry on" to pick it back up.' });
+    continue;
+  }
+  startRunner(c, m); setStatus(c.id, m.status || 'idle'); log('kept running through the restart', c.id, c.title, m.status);
+}
 const server = http.createServer((req, res) => handle(req, res, false));
 server.listen(PORT, '127.0.0.1', () => log(`HQ on http://127.0.0.1:${PORT}`));
-const shutdown = () => { P.keepAwake(false); whisper?.kill(); for (const r of Object.values(runners)) { r.stopping = true; r.proc.kill(); } process.exit(0); };
+const shutdown = () => { P.keepAwake(false); try { const h = Object.fromEntries(Object.entries(held).filter(([, v]) => v?.length)); if (Object.keys(h).length) fs.writeFileSync(path.join(DATA, "held.json"), JSON.stringify(h)); } catch {} whisper?.kill(); for (const [cid, r] of Object.entries(runners)) { if (r.proc.kept && !r.stopping) { r.proc.stdout.read(); try { saveItems(cid); } catch {} r.proc.save({ status: r.status, tools: r.tools, model: r.model, effort: r.effort }); continue; } r.stopping = true; r.proc.kill(); } process.exit(0); };
 process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
