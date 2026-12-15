@@ -1,6 +1,7 @@
 // HQ App server. Runs Claude Code headless (one process per chat) on the owner's own
 // Claude login and streams it to the HQ window over Server-Sent Events.
 // Local only: binds 127.0.0.1, checks Host, and every write needs the x-hq header.
+import { OSDIR, MOVED } from './osdir.mjs';
 import * as MC from './mac.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
@@ -30,6 +31,7 @@ import * as PW from './power.mjs';
 import * as CX from './connect.mjs';
 import * as TM from './team.mjs';
 import * as CC from './chrome-claude.mjs';
+import * as SR from './search.mjs'; // search inside messages
 import * as KP from './keep.mjs'; // chats that keep going when HQ restarts
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -43,12 +45,19 @@ const IDLE_MS = 10 * 60 * 1000;
 // messages waiting: for a free spot (Chats at once), for the reply to end (Waits its turn), or for the plan to reset
 const held = (() => { const f = path.join(DATA, 'held.json'); try { const h = JSON.parse(fs.readFileSync(f, 'utf8')); fs.unlinkSync(f); return h; } catch { return {}; } })(); // kept over a restart
 const bgHeld = {}; // background work held by battery saver till the Mac is on power
+// the queue's order: urgent chats first, then when each joined ("Go next" puts one in front; the owner 12-13)
+const qAt = {};
+const queueOrder = () => { const ids = [...new Set([...Object.keys(held), ...Object.keys(bgHeld)])].filter(id => held[id]?.length || bgHeld[id]?.length); ids.forEach((id, i) => { qAt[id] ??= Date.now() + i; }); return ids.sort((a, b) => qKey(a) - qKey(b)); };
+const qKey = id => qAt[id] - (chats[id]?.mark === 'urgent' ? 1e13 : 0);
 let limitUntil = 0;
+const sentMids = new Set(); // a message the app had to send again (lost connection) only counts once
 fs.mkdirSync(CHATS_DIR, { recursive: true });
 
 const log = (...a) => console.log(new Date().toISOString(), ...a);
+const logErr = (...a) => { log(...a); try { F.noteError('server', a.map(x => x && x.message ? x.message : String(x)).join(' ')); } catch {} };
+process.on('uncaughtExceptionMonitor', e => { try { F.noteError('server crash', (e && e.stack || String(e)).split('\n').slice(0, 2).join(' ')); } catch {} });
 U.init(ROOT, log);
-F.init(ROOT, log); TL.init(DATA); AP.init(DATA); TB.init(DATA, { decisions: () => loyaTab() });
+F.init(ROOT, log); F.setProblems({ on: () => P.load().problemReports, health: async () => { let free = null; try { const st = await fs.promises.statfs(os.homedir()); free = Math.round(st.bavail * st.bsize / 1e9); } catch {} return { online: true, signedIn: !!ACCOUNT.signedIn, plan: ACCOUNT.plan || '', weekUsed: USAGE?.week?.utilization ?? null, fiveHourUsed: USAGE?.fiveHour?.utilization ?? null, diskFreeGB: free }; } }); TL.init(DATA); AP.init(DATA); TB.init(DATA, { decisions: () => loyaTab() });
 MN.init({ dir: () => settings().moneyDir, logger: log });
 
 // ---------- projects (folders), from data/projects.json; see home.mjs ----------
@@ -194,9 +203,9 @@ function chatInfo(c) {
     jobs: kids.filter(x => !x.done).map(x => ({ id: x.id, title: x.title, status: runners[x.id]?.status || 'idle' })), first: firstTurn(c), hooks: { own: path.resolve(cwd) === HOME ? 0 : hookCount(path.join(cwd, '.claude', 'settings.json')), all: hookCount(`${CLAUDE_DIR}/settings.json`) },
     skills: listSkills().skills.filter(x => x.on).length, tools: TL.list().filter(t => t.status !== 'missing').length };
 }
-const chatList = () => Object.values(chats).filter(c => !c.archived && c.kind !== 'retired').sort((a, b) => b.updatedAt - a.updatedAt)
+const chatList = (q = queueOrder()) => Object.values(chats).filter(c => !c.archived && c.kind !== 'retired').sort((a, b) => b.updatedAt - a.updatedAt)
   .map(({ id, title, project, model, updatedAt, seat, kind, role, reportsTo, name, fullName, blocked, done }) =>
-    ({ id, title, project, model, updatedAt, seat, kind, role, reportsTo, name, fullName, blocked: runners[id] ? null : blocked, done: !!done, status: runners[id]?.status || (held[id]?.length || bgHeld[id]?.length ? 'queued' : 'idle'), waiting: !!pendingAsk(id), pinned: !!chats[id].pinned, mark: chats[id].mark || null, everywhere: !!chats[id].everywhere, effort: chats[id].effort || null, ...loyaLook(id) }));
+    ({ id, title, project, model, updatedAt, seat, kind, role, reportsTo, name, fullName, blocked: runners[id] ? null : blocked, done: !!done, status: runners[id]?.status || (held[id]?.length || bgHeld[id]?.length ? 'queued' : 'idle'), waiting: !!pendingAsk(id), pinned: !!chats[id].pinned, mark: chats[id].mark || null, everywhere: !!chats[id].everywhere, effort: chats[id].effort || null, ...(q.includes(id) && !(runners[id] && runners[id].status !== 'idle') ? { qpos: q.indexOf(id) + 1, power: !held[id]?.length } : {}), ...loyaLook(id) }));
 // what LOYA says about this chat (see loyaStatus): l = work / you / going / done, lseen = when the owner last read it there
 function loyaLook(id) { const x = LST[id]; if (!x || runners[id]) return {}; return { l: x.st, ...(x.st === 'you' && WHY[id]?.t ? { why: WHY[id].t } : {}), lseen: x.seen, updatedAt: Math.max(chats[id].updatedAt || 0, x.at), ...(x.st === 'done' ? { done: true } : x.st ? { done: false } : {}) }; }
 
@@ -365,6 +374,8 @@ function parseTranscript(buf, base, sessionId) {
         const r = typeof b.content === 'string' ? b.content : (b.content || []).map(c => c.text || '').join('\n');
         tools[b.tool_use_id].result = r.length > 3000 ? r.slice(0, 3000) + '\n…' : r;
         tools[b.tool_use_id].isError = !!b.is_error;
+        const pics = (Array.isArray(b.content) ? b.content : []).filter(c => c.type === 'image' && c.source?.type === 'base64' && IMG_OK.test(c.source.media_type));
+        if (pics.length) tools[b.tool_use_id].shots = pics.map((c, i) => shot(off, `t.${i}.${b.tool_use_id}`));
       }
     } else if (d.type === 'assistant') {
       (content || []).forEach((b, n) => {
@@ -375,6 +386,21 @@ function parseTranscript(buf, base, sessionId) {
   }
   return out;
 }
+// screenshots a step took, kept two weeks in data/shots so they show in the steps (like LOYA)
+const STEP_PICS = path.join(DATA, 'shots');
+function keepShots(content) {
+  const out = [];
+  for (const c of Array.isArray(content) ? content : []) {
+    if (c.type !== 'image' || c.source?.type !== 'base64' || !IMG_OK.test(c.source.media_type) || out.length >= 4) continue;
+    try {
+      const buf = Buffer.from(c.source.data, 'base64'), name = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 20) + '.' + c.source.media_type.split('/')[1];
+      fs.mkdirSync(STEP_PICS, { recursive: true }); fs.writeFileSync(path.join(STEP_PICS, name), buf); out.push('/api/toolshot/' + name);
+    } catch {}
+  }
+  return out;
+}
+setTimeout(() => { try { for (const f of fs.readdirSync(STEP_PICS)) { const p = path.join(STEP_PICS, f); if (Date.now() - fs.statSync(p).mtimeMs > 14 * 864e5) fs.unlinkSync(p); } } catch {} }, 5000);
+
 // a picture inside a chat: read straight from its line in the transcript
 function transcriptShot(sessionId, off, n) {
   if (!/^[\w-]+$/.test(sessionId)) return null;
@@ -384,7 +410,9 @@ function transcriptShot(sessionId, off, n) {
     const size = fs.fstatSync(fd).size; if (!(off >= 0 && off < size)) return null;
     const b = Buffer.alloc(Math.min(size - off, 40 * 1024 * 1024)); fs.readSync(fd, b, 0, b.length, off);
     const nl = b.indexOf(10), d = JSON.parse(b.toString('utf8', 0, nl < 0 ? b.length : nl));
-    const list = d.attachment?.type === 'queued_command' ? d.attachment.prompt : d.message?.content, x = Array.isArray(list) ? list[n] : null;
+    const list = d.attachment?.type === 'queued_command' ? d.attachment.prompt : d.message?.content;
+    // a picture from a step (a screenshot): n is "t.<which>.<step id>"
+    const [t, i, id] = String(n).split('.'), x = !Array.isArray(list) ? null : t === 't' ? (list.find(c => c.type === 'tool_result' && c.tool_use_id === id)?.content || []).filter(c => c.type === 'image')[+i] : list[+n];
     return x?.type === 'image' && IMG_OK.test(x.source?.media_type) ? { type: x.source.media_type, data: Buffer.from(x.source.data, 'base64') } : null;
   } catch { return null; } finally { fs.closeSync(fd); }
 }
@@ -433,7 +461,7 @@ const saveAsks = () => { try { fs.writeFileSync(ASKS_FILE, JSON.stringify(ASKS, 
 const oneLine = (t, n) => { t = String(t || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*_`>|]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n) + '…' : t; };
 function trackAsk(chat, text) {
   const now = Date.now(), open = ASKS.find(a => a.chatId === chat.id && !a.doneAt && !a.hidden);
-  if (open) open.lastAt = now;
+  if (open) { open.lastAt = now; open.text = oneLine(text, 160); } // the owner 12-13: the row kept an old message's words
   else ASKS.unshift({ id: crypto.randomUUID().slice(0, 8), chatId: chat.id, text: oneLine(text, 160), at: now, lastAt: now });
   ASKS = ASKS.filter(a => !a.doneAt || now - a.doneAt < 7 * 864e5).slice(0, 200);
   saveAsks(); broadcast('asks', askList());
@@ -451,7 +479,8 @@ function askState(a) {
   const r = runners[a.chatId], since = a.lastAt || a.at;
   const lastSaid = items(a.chatId).filter(i => i.kind === 'assistant' && i.at >= since).at(-1)?.text || '';
   const note = oneLine(askedIn(lastSaid) || gist(lastSaid), 120);
-  if (pendingAsk(a.chatId) || r?.status === 'waiting') return { state: 'waiting', note: note || 'Has a question for you' };
+  const openQ = items(a.chatId).findLast(i => i.kind === 'ask' && !i.answered), qText = openQ?.input?.questions?.[0]?.question;
+  if (pendingAsk(a.chatId) || r?.status === 'waiting') return { state: 'waiting', note: oneLine(qText || '', 120) || note || 'Has a question for you' };
   if ((r && r.status !== 'idle') || held[a.chatId]?.length || bgHeld[a.chatId]?.length || !(c.lastResultAt > since)) return { state: 'going', note: bgHeld[a.chatId]?.length ? 'Waits for power' : held[a.chatId]?.length ? 'Queued' : 'Working' };
   if (c.blocked || /report back:|\?\s*$/i.test(lastSaid.trim()) || /\?\s*$/.test(note)) return { state: 'waiting', note: oneLine(c.blocked || note, 120) };
   return { state: 'done', note: note || 'Finished' };
@@ -464,7 +493,8 @@ function askList() {
     if (st.state === 'done' && !a.doneAt) { a.doneAt = now; dirty = true; }
     if (st.state !== 'done' && a.doneAt) { a.doneAt = null; dirty = true; }
     const c = chats[a.chatId];
-    out.push({ id: a.id, chatId: a.chatId, text: a.text, chat: splitEmoji(c.title || 'Chat'), project: c.project, at: a.lastAt || a.at, doneAt: a.doneAt || null, ...st });
+    const lastYou = items(a.chatId).findLast(i => i.kind === 'user' && i.at >= (a.at || 0) - 6e4 && String(i.text || '').trim());
+    out.push({ id: a.id, chatId: a.chatId, text: lastYou ? oneLine(lastYou.text, 160) : a.text, chat: splitEmoji(c.title || 'Chat'), project: c.project, at: a.lastAt || a.at, doneAt: a.doneAt || null, ...st });
   }
   if (dirty) saveAsks();
   out.push(...loyaWork().asks);
@@ -528,21 +558,27 @@ function setStatus(chatId, status) {
   pushList();
   P.keepAwake(settings().keepAwake && !PW.on() && busyCount() > 0);
 }
-const busyCount = () => Object.values(runners).filter(r => r.status !== 'idle').length;
+// a chat sitting on a question for the owner isn't working, so it doesn't hold one of the run slots (a few open cards were blocking every routine, 12-14)
+const busyCount = () => Object.values(runners).filter(r => r.status !== 'idle' && r.status !== 'waiting').length;
 function drain() {
   if (!PW.on()) for (const id of Object.keys(bgHeld)) { if (chats[id]) (held[id] ||= []).push(...bgHeld[id]); delete bgHeld[id]; }
   if (Date.now() < limitUntil) return;
   const max = PW.cap(settings().maxRunning);
-  for (const id of Object.keys(held)) {
+  for (const id of queueOrder().filter(id => held[id])) {
     const chat = chats[id], r = runners[id];
-    if (!chat || !held[id]?.length) { delete held[id]; continue; }
+    if (!chat || !held[id]?.length) { delete held[id]; delete qAt[id]; continue; }
     if (r && r.status !== 'idle') continue;
     if (!r && busyCount() >= max) break;
-    const text = held[id].join('\n\n'); delete held[id];
-    const rr = ensureRunner(chat);
-    send(rr, { type: 'user', message: { role: 'user', content: text } });
-    setStatus(id, 'working');
+    startHeld(id);
   }
+}
+function startHeld(id) {
+  const chat = chats[id]; if (bgHeld[id]?.length) (held[id] ||= []).push(...bgHeld[id]); delete bgHeld[id];
+  if (!chat || !held[id]?.length) { delete held[id]; delete qAt[id]; return false; }
+  const text = held[id].join('\n\n'); delete held[id]; delete qAt[id];
+  send(ensureRunner(chat), { type: 'user', message: { role: 'user', content: text } });
+  setStatus(id, 'working');
+  return true;
 }
 setInterval(drain, 30000); setTimeout(drain, 8000);
 
@@ -601,7 +637,7 @@ function wire(chat, r) {
       const line = r.buf.slice(0, i); r.buf = r.buf.slice(i + 1);
       if (!line.trim()) continue;
       let m; try { m = JSON.parse(line); } catch { continue; }
-      try { onMessage(chat, r, m); } catch (e) { log('onMessage error', e); }
+      try { onMessage(chat, r, m); } catch (e) { logErr('onMessage error', e); }
     }
   });
   let errTail = '';
@@ -645,7 +681,7 @@ function onMessage(chat, r, m) {
       if (m.parent_tool_use_id) break;
       if (m.error || m.is_api_error_message) {
         const t = (m.message?.content || []).map(b => b.text).join(' ');
-        addItem(chat.id, { kind: 'system', text: t || 'Claude returned an error.' });
+        addItem(chat.id, { kind: 'system', text: t || 'Claude returned an error.', err: true });
         if (/authenticat|log ?in/i.test(t)) { SIGNED_IN = false; broadcast('auth', { signedIn: false }); }
         break;
       }
@@ -664,7 +700,8 @@ function onMessage(chat, r, m) {
         if (b.type === 'tool_result' && r.tools[b.tool_use_id]) {
           let out = typeof b.content === 'string' ? b.content : (b.content || []).map(c => c.text || (c.type === 'image' ? '[image]' : '')).join('\n');
           if (out.length > 6000) out = out.slice(0, 6000) + '\n…';
-          updateItem(chat.id, r.tools[b.tool_use_id], { result: out, isError: !!b.is_error });
+          const shots = keepShots(b.content);
+          updateItem(chat.id, r.tools[b.tool_use_id], { result: out, isError: !!b.is_error, ...(shots.length ? { shots } : {}) });
         }
       }
       break;
@@ -699,6 +736,18 @@ function onMessage(chat, r, m) {
           })();
           break;
         }
+        // a question the owner already answered, here or in another chat or on a card: the chat gets that answer, the owner isn't asked again
+        if (tool === 'AskUserQuestion' && (q.input?.questions || []).length) {
+          (async () => {
+            const was = await settledBefore(q.input.questions.map(askQ).join(' | '), 20000);
+            if (runners[chat.id] !== r) return;
+            if (!was) return askOwner();
+            send(r, { type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { behavior: 'deny', message: `Not asked: ${alreadyLine(was)}. Use that answer and carry on; don't ask ${O()} this again. Only if something really changed since, ask again and say what changed.` } } });
+            addItem(chat.id, { kind: 'system', text: `Not asked again: you already answered this${was.chat ? ` in ${was.chat}` : ''} (${was.a}).`, quiet: true });
+            log('answer book: ask not shown in', String(chat.title || ''), '|', oneLine(was.a, 80));
+          })();
+          break;
+        }
         askOwner();
       } else {
         send(r, { type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'not supported' } });
@@ -709,7 +758,7 @@ function onMessage(chat, r, m) {
     case 'result': {
       chat.updatedAt = Date.now();
       if (m.is_error && m.result && !items(chat.id).slice(-1)[0]?.text?.includes(m.result)) {
-        addItem(chat.id, { kind: 'system', text: m.result });
+        addItem(chat.id, { kind: 'system', text: m.result, err: true });
       }
       if (m.usage) chat.lastUsage = { in: m.usage.input_tokens + (m.usage.cache_read_input_tokens || 0) + (m.usage.cache_creation_input_tokens || 0), out: m.usage.output_tokens };
       chat.lastResultAt = Date.now();
@@ -726,7 +775,7 @@ function onMessage(chat, r, m) {
           addItem(chat.id, { kind: 'system', text: `Plan limit reached. HQ will carry on by itself at ${new Date(reset).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}.` });
           setTimeout(drain, reset - Date.now() + 5000);
         } else addItem(chat.id, { kind: 'system', text: 'Plan limit reached. Stopped here. Send a message when you want it to carry on.' });
-        if (prefs.notifyError) P.banner('Plan limit', String(chat.title || ''), prefs);
+        /* a plan limit always buzzes (the owner 12-14, like LOYA) */ P.banner('Plan limit', String(chat.title || ''), prefs);
       } else if (m.is_error) { if (prefs.notifyError) P.banner('Stopped with an error', String(chat.title || ''), prefs); }
       else if (prefs.notifyDone && !held[chat.id]?.length) P.banner('Done', String(chat.title || ''), prefs);
       setTimeout(drain, 50);
@@ -749,6 +798,7 @@ function sendUser(chat, text, opts = {}) {
     chat.title = text.replace(/\s+/g, ' ').slice(0, 60); chat.titled = true;
   }
   chat.updatedAt = Date.now(); saveIndex(); saveItems(chat.id);
+  if (opts.owner) setTimeout(() => typedAnswers(chat, text), 100);
   if (!SIGNED_IN) findClaude();
   const prefs = settings(), r0 = runners[chat.id], cap = PW.cap(prefs.maxRunning);
   if (opts.bg && PW.on()) {
@@ -765,6 +815,7 @@ function sendUser(chat, text, opts = {}) {
       const q = it.tool === 'AskUserQuestion';
       send(r0, { type: 'control_response', response: { subtype: 'success', request_id: it.requestId, response: { behavior: 'deny', message: `${O()} typed a message instead of ${q ? 'picking an answer' : 'saying yes, so this was not approved'}. Read it next and deal with it first.${q ? ' Then ask again only what it left open.' : ''}` } } });
       updateItem(chat.id, it.key, { answered: true, typed: true, answer: 'You typed a reply' });
+      if (q) noteAnswer({ q: (it.input?.questions || []).map(askQ).join(' | '), a: text, chatId: chat.id, ref: it.key });
     }
     saveItems(chat.id); setStatus(chat.id, 'working');
     return true;
@@ -810,6 +861,8 @@ function answer(chat, key, body) {
   send(r, { type: 'control_response', response: { subtype: 'success', request_id: it.requestId, response } });
   updateItem(chat.id, key, { answered: true, ...(body.allow && body.answers ? { answers: body.answers } : {}), answer: body.allow ? (body.answers ? Object.values(body.answers).join(', ') : 'allowed') : `no${body.note ? ': ' + body.note : ''}` });
   saveItems(chat.id);
+  if (it.tool === 'AskUserQuestion' && body.allow && body.answers) for (const v of Object.values(body.answers)) closeTwinDecision(chat.id, v);
+  if (it.tool === 'AskUserQuestion' && body.allow && body.answers) for (const q of it.input?.questions || []) if (body.answers[q.question]) noteAnswer({ q: askQ(q), a: body.answers[q.question], chatId: chat.id, ref: it.key });
   setStatus(chat.id, 'working');
   return { ok: true };
 }
@@ -819,6 +872,12 @@ function stop(chat) {
   if (!r) return;
   send(r, { type: 'control_request', request_id: crypto.randomUUID(), request: { subtype: 'interrupt' } });
   addItem(chat.id, { kind: 'system', text: 'Stopped.' });
+  // a hung tool call can ignore the interrupt (Daily briefing 12-14 ran on 90 min after Stop): still busy after 30s, end the process; the next message resumes the chat
+  setTimeout(() => {
+    if (runners[chat.id] !== r || r.status === 'idle') return;
+    log('stop: interrupt ignored, ending', chat.id);
+    r.stopping = true; r.proc.kill(); setTimeout(() => { if (runners[chat.id] === r) r.proc.kill('SIGKILL'); }, 5000);
+  }, 30000);
 }
 
 // let idle processes go; resume picks the chat back up on the next message
@@ -847,7 +906,7 @@ TM.init(DATA, {
   close: c => { c.archived = true; c.archivedAt = Date.now(); runners[c.id]?.proc.kill(); saveIndex(); pushList(); },
   // did this chat answer after a time? (a reply from Claude, not a system line)
   answered: (c, since) => { try { return items(c.id).some(i => i.kind === 'assistant' && (i.at || 0) >= since - 1000) || (c.lastResultAt || 0) >= since; } catch { return true; } },
-  review: ({ title, why, chatId, from }) => addItem2({ kind: 'review', title, why, chatId, from, area: 'ceo', due: 'today' }),
+  review: ({ title, why, chatId, from }) => { const it = addItem2({ kind: 'review', title, why, chatId, from, area: 'ceo', due: 'today' }); if (it && from === 'HQ watch') { it.status = 'fyi'; saveItem(it); } return it; },
   clockCheck: alert => clockCheck(alert),
 });
 // the Mac clock (clock/clock.py, launchd com.bradyos.clock): ticks every 30s and runs schedule.txt
@@ -981,6 +1040,25 @@ function cleanup(text) {
     p.on('error', () => { clearTimeout(t); resolve(text); });
     p.stdin.end(text);
   });
+}
+
+// Talk to Claude on the client page: the page's claude.use('sample'), answered by Haiku on this Mac's own Claude. No tools, one at a time.
+let sampleBusy = false;
+function clientSample(msgs, res) {
+  if (!SIGNED_IN) return json(res, 503, { code: 'not_granted' });
+  if (!Array.isArray(msgs) || !msgs.length) return json(res, 400, { code: 'error' });
+  if (sampleBusy) return json(res, 429, { code: 'rate_limited' });
+  const prompt = msgs.slice(-14).map(m => (m.role === 'user' ? 'USER: ' : 'ASSISTANT: ') + String(m.content || '').slice(0, 200000)).join('\n\n') + '\n\nASSISTANT:';
+  sampleBusy = true;
+  const p = spawn(CLAUDE, ['-p', '--model', 'claude-haiku-5-5', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--no-session-persistence'], { cwd: CLEAN_DIR, env: cleanEnv() });
+  let out = '', done = false;
+  const end = (code, body) => { if (done) return; done = true; sampleBusy = false; clearTimeout(t); json(res, code, body); };
+  const t = setTimeout(() => { p.kill(); end(504, { code: 'error' }); }, 120000);
+  p.stdout.on('data', d => out += d);
+  p.on('close', c => out.trim() && !c ? end(200, { text: out.trim() }) : end(500, { code: 'error' }));
+  p.on('error', () => end(500, { code: 'error' }));
+  res.on('close', () => { if (!done) { p.kill(); done = true; sampleBusy = false; clearTimeout(t); } });
+  p.stdin.end(prompt);
 }
 
 // ---------- first-run setup (a new install): sign in, tell HQ about you, plan, build ----------
@@ -1413,6 +1491,8 @@ function exportChats() {
 const INBOX = path.join(DATA, 'inbox'); fs.mkdirSync(INBOX, { recursive: true });
 const RIGHT_NOW = `${HOME}/Desktop/Right Now`;
 const readItem = f => { try { return JSON.parse(fs.readFileSync(path.join(INBOX, f), 'utf8')); } catch { return null; } };
+// the owner 12-14: HQ watch notes already sitting in Review become notes (Settings > Rules check-up)
+setTimeout(() => { try { for (const it of listInbox()) if (it.from === 'HQ watch' && it.status === 'open') { it.status = 'fyi'; saveItem(it); } } catch {} }, 5000);
 const listInbox = () => fs.readdirSync(INBOX).filter(f => f.endsWith('.json')).map(readItem).filter(Boolean).sort((a, b) => b.createdAt - a.createdAt);
 const saveItem = it => { fs.writeFileSync(path.join(INBOX, it.id + '.json'), JSON.stringify(it, null, 1)); broadcast('inbox', { id: it.id }); };
 const enc = encodeURIComponent;
@@ -1445,17 +1525,329 @@ function addItem2(b) {
   return it;
 }
 // The owner's answer goes straight back to the chat that asked (when HQ can reach it); otherwise it waits for `hq answers`.
+// the same question can sit in the chat and in Decisions: answering either one answers both (the owner 12-13: he answered a card and it came right back)
+const optKey = s => String(s || '').replace(/\s*\(recommended\)/i, '').trim().toLowerCase();
+function answerTwinInChat(c, it) {
+  const a = it.answer; if (!runners[c.id] || it.kind !== 'decide' || !a || !['pick', 'yes', 'no'].includes(a.choice)) return false;
+  const want = optKey(a.label || (a.choice === 'yes' ? it.yes : a.choice === 'no' ? it.no : ''));
+  for (const q of items(c.id).filter(i => i.kind === 'ask' && !i.answered && i.requestId && i.tool === 'AskUserQuestion')) {
+    const qs = q.input?.questions || [], o = qs.length === 1 && (qs[0].options || []).find(o => optKey(o.label) === want);
+    if (o) return answer(c, q.key, { allow: true, answers: { [qs[0].question]: o.label } }).ok;
+  }
+  return false;
+}
+function closeTwinDecision(chatId, label) {
+  const want = optKey(label); if (!want) return;
+  for (const x of listInbox()) {
+    if (x.chatId !== chatId || x.kind !== 'decide' || x.status !== 'open') continue;
+    const opts = x.opts?.length ? x.opts.map(o => o.label) : [x.yes, x.no];
+    if (!opts.some(l => optKey(l) === want)) continue;
+    Object.assign(x, { status: 'answered', answer: { choice: 'pick', label: opts.find(l => optKey(l) === want), note: 'Answered in the chat', at: Date.now() }, delivered: Date.now() }); saveItem(x);
+  }
+}
 function deliverAnswer(it) {
   const c = it.chatId && chats[it.chatId];
   if (!c || (linked(c) && busyElsewhere(c))) return false;
+  if (answerTwinInChat(c, it)) { it.delivered = Date.now(); return true; }
   const a = it.answer;
-  const words = it.kind === 'send' ? (a.choice === 'sent' ? 'sent it' : 'marked it handled') : a.choice === 'handled' ? 'marked it already handled' : `chose "${a.label || a.choice}"`;
-  const text = `[From HQ Decisions] ${O()} ${words} on: "${it.title}"${a.note ? `. Their note: ${a.note}` : ''}. Carry on from here.`;
+  const words = it.kind === 'send' ? (a.choice === 'sent' ? 'sent it' : 'marked it handled') : a.choice === 'handled' ? 'marked it already handled' : a.choice === 'already' ? `already answered this (${a.note}): "${a.label}"` : `chose "${a.label || a.choice}"`;
+  const text = `[From HQ Decisions] ${O()} ${words} on: "${it.title}"${a.note && a.choice !== 'already' ? `. Their note: ${a.note}` : ''}. Carry on from here.`;
   try { if (sendUser(c, text) !== false) { it.delivered = Date.now(); return true; } } catch {}
   return false;
 }
 
-function loyaAnswer() { return false; }
+// ---------- the answer book: what the owner already answered, anywhere, so no chat asks it again (the owner 12-14) ----------
+// A tap on a card, a pick in a chat, or a typed reply to a question goes in. A new card or chat question that an answer here already settles
+// never reaches the owner: the chat gets the answer instead. A new answer also closes the same question still waiting in other chats.
+const ANSWERS = path.join(DATA, 'answers.json');
+let answerBook = []; try { answerBook = JSON.parse(fs.readFileSync(ANSWERS, 'utf8')); } catch {}
+const whenSaid = t => new Date(t).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const cardQ = x => [x.title, oneLine(x.why, 300), x.opts?.length ? 'Choices: ' + x.opts.map(o => o.label).join(' / ') : ''].filter(Boolean).join(' | ');
+const askQ = q => [q.question, (q.options || []).length ? 'Choices: ' + q.options.map(o => o.label).join(' / ') : ''].filter(Boolean).join(' ');
+const cardSaid = x => { const a = x.answer || {}, base = a.choice === 'handled' ? 'already handled it' : a.choice === 'sent' ? 'sent it' : a.choice === 'note' ? '' : a.label || (a.choice === 'yes' ? x.yes : a.choice === 'no' ? x.no : a.choice); return [base, a.note && `note: ${a.note}`].filter(Boolean).join('. '); };
+function noteAnswer({ q, a, chatId, ref = '' }) {
+  q = oneLine(q, 700); a = oneLine(a, 400); if (!q || !a || /^(loya|already)$/.test(a)) return null;
+  const e = { at: Date.now(), q, a, chatId: chatId || '', chat: chatId && chats[chatId] ? String(chats[chatId].title) : '', ref };
+  answerBook = [...answerBook.filter(x => Date.now() - x.at < 30 * 864e5), e].slice(-300);
+  try { fs.writeFileSync(ANSWERS, JSON.stringify(answerBook, null, 1)); } catch (err) { log('answer book', err.message); }
+  setTimeout(() => closeSettled(e), 200);
+  return e;
+}
+const pastFor = () => answerBook.slice(-60).map(x => ({ ...x, when: whenSaid(x.at) }));
+async function settledBefore(q, ms = 25000) {
+  const key = oneLine(q, 700).toLowerCase(), exact = [...answerBook].reverse().find(x => x.q.toLowerCase() === key);
+  if (exact) return { ...exact, when: whenSaid(exact.at) };
+  if (!answerBook.length || !SIGNED_IN) return null;
+  return Promise.race([PK.same({ q, past: pastFor() }).catch(() => null), new Promise(r => setTimeout(() => r(null), ms))]);
+}
+const alreadyLine = p => `${O()} already answered this ${p.chat ? `in "${p.chat}" ` : ''}on ${whenSaid(p.at)}: "${p.a}" (they were asked: "${oneLine(p.q, 200)}")`;
+// the owner typed in a chat instead of tapping its card: a card from that chat the message plainly answers is closed, and the answer goes in the book
+async function typedAnswers(chat, text) {
+  const open = listInbox().filter(x => x.status === 'open' && x.source !== 'loya' && x.kind !== 'send' && x.chatId === chat.id).map(x => ({ x, q: cardQ(x), chat: x.from || '' }));
+  if (!open.length || String(text).trim().length < 2) return;
+  const hits = await PK.covers({ answer: { q: `(a message ${O()} typed in the chat "${chat.title}")`, a: oneLine(text, 400), chat: String(chat.title), when: whenSaid(Date.now()) }, open }).catch(() => []);
+  for (const h of hits) {
+    const x = readItem(h.x.id + '.json'); if (!x || x.status !== 'open') continue;
+    Object.assign(x, { status: 'answered', answer: { choice: 'already', label: oneLine(text, 300), note: 'Answered in the chat', at: Date.now() }, delivered: Date.now() }); saveItem(x);
+    log('answer book: typed reply closed card', x.id, '|', oneLine(x.title, 80));
+    noteAnswer({ q: h.q, a: text, chatId: chat.id, ref: x.id });
+  }
+}
+// a new answer: the same question still open on another card or in another chat gets it too
+async function closeSettled(e) {
+  const open = [];
+  for (const x of listInbox()) if (x.status === 'open' && x.source !== 'loya' && x.kind !== 'send' && x.id !== e.ref) open.push({ type: 'card', x, q: cardQ(x), chat: x.from || '' });
+  for (const c of Object.values(chats)) {
+    if (!runners[c.id] || c.archived) continue;
+    for (const it of items(c.id)) if (it.kind === 'ask' && !it.answered && it.requestId && it.tool === 'AskUserQuestion' && it.key !== e.ref)
+      open.push({ type: 'ask', c, it, q: (it.input?.questions || []).map(askQ).join(' | '), chat: String(c.title) });
+  }
+  if (!open.length) return;
+  const hits = await PK.covers({ answer: e, open: open.slice(0, 40) }).catch(() => []);
+  for (const h of hits) {
+    if (h.type === 'card') {
+      const x = readItem(h.x.id + '.json'); if (!x || x.status !== 'open') continue;
+      Object.assign(x, { status: 'answered', answer: { choice: 'already', label: e.a, note: `Answered ${e.chat ? `in ${e.chat} ` : ''}on ${whenSaid(e.at)}`, at: Date.now() } });
+      deliverAnswer(x); saveItem(x); log('answer book: closed card', x.id, '|', oneLine(x.title, 80));
+    } else {
+      const r = runners[h.c.id]; if (!r || h.it.answered) continue;
+      send(r, { type: 'control_response', response: { subtype: 'success', request_id: h.it.requestId, response: { behavior: 'deny', message: `Not asked: ${alreadyLine(e)}. Use that answer and carry on; don't ask ${O()} this again.` } } });
+      updateItem(h.c.id, h.it.key, { answered: true, answer: `Already answered: ${e.a}` }); saveItems(h.c.id); setStatus(h.c.id, 'working');
+      log('answer book: closed ask in', h.c.title);
+    }
+  }
+}
+
+// ---------- LOYA bridge: LOYA's open Decide, Review and To Send items show in HQ, taps flow back ----------
+// where LOYA's Decisions tab keeps its data right now: its own relays say (it moved once, Dec 9, and HQ went stale)
+function loyaTab() {
+  let id = 'nt-mxgm55cmdeaa';
+  try { id = fs.readFileSync(`${OSDIR}/Ventures/CTO/tools/decisions-relay/tabdata.py`, 'utf8').match(/^TABDIR = .*newtabs\/([\w-]+)"/m)?.[1] || id; } catch {}
+  return `${HOME}/.loya-os/data/newtabs/${id}/data.json`;
+}
+const LOYA_REVIEW = `${OSDIR}/Ventures/CTO/tools/review/items.json`;
+const LOYA_AREA = { life: 'personal', money: 'personal', people: 'personal', travel: 'personal' };
+const batchName = b => { const w = String(b || '').split('-').slice(1).join(' '); return ({ instagram: 'Instagram DMs', email: 'emails', craigslist: 'Craigslist replies', upwork: 'Upwork proposals', 'ko fi': 'Ko-fi messages', soundbetter: 'SoundBetter messages', other: 'messages' })[w] || (w ? w + ' messages' : ''); };
+function loyaSync() {
+  let d, rv = [];
+  try { d = JSON.parse(fs.readFileSync(loyaTab(), 'utf8')); } catch { return; }
+  try { rv = JSON.parse(fs.readFileSync(LOYA_REVIEW, 'utf8')); if (!Array.isArray(rv)) rv = rv.items || []; } catch {}
+  // An answer hides a card only if it came after the card was posted, so a repost with the same id shows again.
+  // Decide cards from before Dec 10 carry only a date: their answer stays final. Review's "posted" is Mac local time.
+  const lastAt = list => { const m = new Map(); for (const a of list || []) if (!a.undone) m.set(a.id, Date.parse(a.at) || 0); return m; };
+  const dAt = lastAt(d.answers), rAt = lastAt(d.rv_answers), cleared = new Set(d.cleared || []), sent = new Set(d.ts_sent || []);
+  // (reposts from before this fix on Dec 10 stay settled: they were stale by then)
+  const postedAt = x => (x.posted >= '2026-12-10' && Date.parse(x.posted)) || 0, answeredBefore = (m, x) => m.has(x.id) && !(postedAt(x) > m.get(x.id));
+  const want = new Map();
+  const area = p => LOYA_AREA[p] || p || '';
+  for (const x of d.items || []) if (!answeredBefore(dAt, x) && !cleared.has(x.id))
+    want.set('loya-d-' + x.id, { kind: 'decide', title: x.q, area: area(x.p), from: x.to || '', due: x.due || '', link: x.link || '', linkLabel: x.linkLabel || '', opts: x.opts || null, files: x.file ? [x.file] : (x.files || []), loya: { kind: 'decide', id: x.id, chat: x.chat, to: x.to, q: x.q }, postedAt: postedAt(x), createdAt: postedAt(x) || Date.parse(x.date) || Date.now() });
+  for (const x of rv) if (!answeredBefore(rAt, x) && !cleared.has(x.id))
+    want.set('loya-r-' + x.id, { kind: 'review', title: x.q, area: area(x.p), from: x.to || '', due: x.due || '', link: x.link || '', opts: x.opts || null, files: x.files || (x.file ? [x.file] : []), loya: { kind: 'review', id: x.id, chat: x.chat, to: x.to, q: x.q }, postedAt: postedAt(x), createdAt: postedAt(x) || Date.parse(x.date) || Date.now() });
+  const batches = {};
+  for (const x of d.ts_items || []) if (!sent.has(x.id)) (batches[x.batch] ||= []).push(x);
+  for (const xs of Object.values(batches)) for (const x of xs)
+    want.set('loya-s-' + x.id, { kind: 'send', title: x.to, to: x.to, area: area(x.p), from: x.from || '', msg: x.text || '', link: x.link || '', linkLabel: x.linkLabel || '', attach: x.files || [], group: xs.length > 1 ? batchName(x.batch) : '', loya: { kind: 'send', id: x.id, chat: x.chat, to: x.to }, createdAt: Date.parse(x.date) || Date.now() });
+  const have = new Map(listInbox().filter(x => x.source === 'loya').map(x => [x.id, x]));
+  let changed = 0; const ids = [];
+  for (const [id, b] of want) {
+    const cur = have.get(id);
+    if (!cur) { ids.push('a:' + id); addItem2({ ...b, id, source: 'loya' }); changed++; }
+    // posted again after it was answered here: open it again; the old answer is kept in history, never dropped
+    else if (cur.status !== 'open' && b.postedAt && b.postedAt > (cur.answer?.at ?? Infinity)) {
+      ids.push('r:' + id); (cur.history ||= []).push({ status: cur.status, answer: cur.answer, delivered: cur.delivered, postedAt: cur.postedAt || 0 });
+      delete cur.answer; delete cur.delivered; Object.assign(cur, b, { status: 'open', title: String(b.title || '').slice(0, 300) }); cur.auto = autoLink(cur); saveItem(cur); changed++;
+    }
+    else if (cur.status === 'open' && (cur.title !== String(b.title || '').slice(0, 300) || cur.msg !== (b.msg || ''))) { ids.push('u:' + id); Object.assign(cur, b, { title: String(b.title || '').slice(0, 300) }); cur.auto = autoLink(cur); saveItem(cur); changed++; }
+  }
+  for (const [id, cur] of have) if (!want.has(id) && cur.status === 'open') { cur.status = 'answered'; cur.answer = { choice: 'loya', label: 'Answered in LOYA', at: Date.now() }; cur.delivered = Date.now(); saveItem(cur); changed++; }
+  if (changed) log(`loya sync: ${changed} changed ${ids.join(' ')}`);
+}
+function loyaAnswer(it) {
+  const a = it.answer, L = it.loya; if (!L) return false;
+  const opt = (it.opts || []).find(o => o.label === a.label);
+  const payload = L.kind === 'send' ? { kind: 'send', id: L.id, what: a.choice === 'handled' ? 'handled' : 'sent' }
+    : { kind: L.kind, id: L.id, chat: L.chat, to: L.to, q: L.q, a: a.choice === 'note' ? a.note : (a.label || a.choice), does: opt?.does || '', note: a.choice === 'note' ? '' : a.note, handled: a.choice === 'handled' };
+  try { execFileSync('/usr/bin/python3', [path.join(ROOT, 'server/loya_bridge.py')], { env: { ...process.env, HQ_OSDIR: OSDIR }, input: JSON.stringify(payload), timeout: 15000 }); it.delivered = Date.now(); return true; }
+  catch (e) { log('loya answer failed', e.message); return false; }
+}
+// read-only: the owner's open asks, to-dos and finished work from LOYA, shown in HQ's asks bar and Needs you panel. HQ never writes to LOYA's files;
+// hiding a row here only hides it in HQ.
+const LOYA_DATA = `${HOME}/.loya-os/data`, MIRROR_HIDE = path.join(DATA, 'mirror-hidden.json');
+let mirrorHidden = new Set(); try { mirrorHidden = new Set(JSON.parse(fs.readFileSync(MIRROR_HIDE, 'utf8'))); } catch {}
+const mirrorFiles = new Map();
+function mirrorRead(f) {
+  try { const m = fs.statSync(f).mtimeMs, c = mirrorFiles.get(f); if (c?.m === m) return c.d; const d = JSON.parse(fs.readFileSync(f, 'utf8')); mirrorFiles.set(f, { m, d }); return d; } catch { return mirrorFiles.get(f)?.d || null; }
+}
+const loyaFresh = at => Date.now() - lwhen(at) < 2 * 36e5; // LOYA's word on what is moving counts only while it is recent: the owner works in HQ now
+function loyaWork() {
+  const out = { asks: [], todo: [], needs: [] };
+  const list = mirrorRead(`${LOYA_DATA}/engine/chats.json`); if (!Array.isArray(list)) return out;
+  const them = new Map(list.map(c => [c.id, c])), mine = new Map(Object.values(chats).filter(c => c.loyaId).map(c => [c.loyaId, c]));
+  const who = id => { const c = mine.get(id), t = c?.title || them.get(id)?.title || 'Chat'; return { chatId: c?.id || '', chat: splitEmoji(t), title: t, project: c?.project || '', loya: true }; };
+  const show = id => !mirrorHidden.has(id), past = (id, at) => { const c = mine.get(id); return !!c && (!!runners[c.id] && !!itemsCache[c.id]?.length && runners[c.id].lastUsed > at || (c.lastResultAt || 0) > at); };
+  for (const a of Object.values(mirrorRead(`${LOYA_DATA}/ready-asks.json`)?.asks || {})) {
+    if (!show(a.id)) continue;
+    const r = a.ready;
+    if (r?.at > (a.acked || 0)) { if (!r.fold) out.asks.push({ id: a.id, text: oneLine(a.text, 160), at: a.at, doneAt: r.at, state: 'done', note: oneLine(r.what, 140), link: r.link || '', ...who(r.chat || a.chat) }); }
+    else if (!r && !a.acked) { const v = a.verdict; if (past(a.chat, a.at) || past(v?.chat, a.at) || !loyaFresh(them.get(a.chat)?.lastActivityAt)) continue; out.asks.push({ id: a.id, text: oneLine(a.text, 160), at: a.at, doneAt: null, state: 'going', note: oneLine(v?.now || 'Working', 120), ...who(v?.kind === 'waiting' && v.chat || a.chat) }); }
+  }
+  for (const c of Object.values(mirrorRead(`${LOYA_DATA}/action-cards.json`)?.cards || {}))
+    if (!c.done && !c.dismissed && !/^app:/.test(c.do || '') && show(c.id)) // (LOYA's own app updates aren't HQ's to show)
+      out.todo.push({ id: c.id, text: oneLine(c.what, 140), detail: c.detail || '', link: /^https:\/\//.test(c.do || '') ? c.do : '', label: oneLine(c.label || '', 12), at: c.at, ...who(c.chat) });
+  for (const c of list) if (!c.archived) for (const k of c.cards || []) {
+    if (/^(ready_|act_)/.test(k.toolUseId || '') || !show(k.toolUseId)) continue;
+    const q = k.questions?.[0]?.question; if (q && !past(c.id, Date.parse(k.at) || 0)) out.needs.push({ id: k.toolUseId, kind: 'question', text: 'Asks: ' + oneLine(q, 140), at: Date.parse(k.at) || Date.now(), ...who(c.id) });
+  }
+  for (const k of ['asks', 'needs']) out[k] = out[k].filter(x => x.chatId); // a chat HQ doesn't have can't be opened or answered here
+  return out;
+}
+// what used the plan this week, by chat and model (server/share.mjs reads this Mac's own records at low priority, off the main loop)
+let SHARE = null, shareRun = null;
+function planShare() {
+  const reset = (USAGE?.week?.resetsAt || 0) * 1000, since = (reset > Date.now() ? reset : Date.now()) - 7 * 864e5;
+  if (SHARE && SHARE.since === since && Date.now() - SHARE.at < 30 * 60e3) return SHARE;
+  return shareRun ||= new Promise(done => {
+    let out = '';
+    const p = spawn('/usr/bin/nice', ['-n', '10', process.execPath, path.join(ROOT, 'server', 'share.mjs'), String(since)], { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+    const t = setTimeout(() => p.kill(), 120000);
+    p.stdout.on('data', d => out += d);
+    p.on('error', () => {});
+    p.on('close', () => {
+      clearTimeout(t); shareRun = null;
+      let s; try { s = JSON.parse(out).s; } catch { return done({ error: true, chats: [], models: [] }); }
+      const mine = new Map(Object.values(chats).filter(c => c.sessionId).map(c => [c.sessionId, c])), by = new Map(), model = new Map(); let all = 0, other = 0;
+      for (const [sid, m] of Object.entries(s)) {
+        const c = mine.get(sid); let sum = 0;
+        for (const [k, v] of Object.entries(m)) { if (!/^claude-/.test(k)) continue; sum += v; const n = k.replace(/^claude-/, '').replace(/-(\d+)-(\d{1,2})(?!\d).*/, ' $1.$2').replace(/^./, x => x.toUpperCase()); model.set(n, (model.get(n) || 0) + v); }
+        all += sum; if (c) by.set(c, (by.get(c) || 0) + sum); else other += sum;
+      }
+      const pc = v => all ? Math.round(v / all * 1000) / 10 : 0, top = [...by].sort((a, b) => b[1] - a[1]);
+      const rows = top.slice(0, 10).map(([c, v]) => ({ id: c.id, title: c.title, pct: pc(v) }));
+      const rest = top.slice(10).reduce((n, x) => n + x[1], 0);
+      if (rest) rows.push({ id: '', title: `${top.length - 10} other chats`, pct: pc(rest) });
+      if (other) rows.push({ id: '', title: 'Outside HQ (Claude app, terminal, background work)', pct: pc(other) });
+      done(SHARE = { at: Date.now(), since, chats: rows, models: [...model].sort((a, b) => b[1] - a[1]).map(([name, v]) => ({ name, pct: pc(v) })) });
+    });
+  });
+}
+
+// the week report: numbers from this Mac's own Claude history, added up by a low priority helper (server/week.mjs) only when someone looks
+const WEEKS = path.join(DATA, 'weeks');
+let weekProc = null, weekAt = 0;
+function weekScan() {
+  if (weekProc || Date.now() - weekAt < 60000 || PW.on()) return; weekAt = Date.now();
+  weekProc = spawn('/usr/bin/nice', ['-n', '10', process.execPath, path.join(ROOT, 'server', 'week.mjs'), DATA], { stdio: 'ignore', env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } });
+  weekProc.on('close', code => { weekProc = null; if (code) log('week report', 'code ' + code); }); weekProc.on('error', e => { weekProc = null; log('week report', e.message); });
+}
+const weekList = () => { try { return fs.readdirSync(WEEKS).filter(f => /^\d{4}-\d\d-\d\d\.json$/.test(f)).map(f => f.slice(0, 10)).sort().reverse(); } catch { return []; } };
+const weekRead = w => mirrorRead(path.join(WEEKS, w + '.json'));
+const weekEnd = w => { const d = new Date(w + 'T00:00'); d.setDate(d.getDate() + 7); return +d; };
+const weekName = w => { const f = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }); return `Your week, ${f(w + 'T12:00')} to ${f(weekEnd(w) - 36e5)}`; };
+// what LOYA worked out it saved that week (read only); left out when it makes no claim
+const weekSaved = w => { const d = mirrorRead(`${LOYA_DATA}/weekly/${w}/data.json`), n = Math.round(d?.saved?.net || 0); return d?.saved_claim && n > 0 ? { saved: n } : {}; };
+// the routines that are switched on, read only: name, when, and the newest chat each one made
+// the Routines sheet, like LOYA: what each job does, when it runs next, its last runs, and the alarms chats set for themselves
+function routineSheet() {
+  if (!TM.routinesOn()) return { routines: [], alarms: [] };
+  const all = Object.values(chats).filter(c => /^🔁/u.test(c.title || ''));
+  const next = r => { if (!r.on) return 0; const base = Math.floor(Date.now() / 6e4) * 6e4; for (let i = 1; i <= 8 * 1440; i++) if (TM.due(r.cron, new Date(base + i * 6e4))) return r.until && new Date(base + i * 6e4).toLocaleDateString('en-CA') > r.until ? 0 : base + i * 6e4; return 0; };
+  const routines = TM.routines().map(r => ({ id: r.id, name: r.title, on: r.on, when: r.when || r.cron, job: r.job.slice(0, 4000), next: next(r),
+    runs: all.filter(c => c.title.startsWith(`🔁 ${r.title} · `)).sort((a, b) => b.createdAt - a.createdAt).slice(0, 6).map(c => ({ chatId: c.id, at: c.createdAt, said: String(c.lastWord || '').slice(0, 220), state: runners[c.id] && runners[c.id].status !== 'idle' ? 'working' : pendingAsk(c.id) ? 'needs you' : '' })) }));
+  const alarms = (TM.wake({ op: 'list' }).alarms || []).map(a => ({ at: a.at, text: String(a.text || '').slice(0, 200), chatId: a.chatId, toName: a.toName })).sort((a, b) => a.at - b.at);
+  return { routines: routines.sort((a, b) => b.on - a.on || (a.next || 9e15) - (b.next || 9e15)), alarms };
+}
+function routineList() {
+  if (TM.routinesOn()) return TM.routines().map(r => ({ id: r.id, name: r.title, when: r.on ? (r.when && r.when[0].toUpperCase() + r.when.slice(1)) : 'Off', last: r.last, chatId: r.chatId, on: r.on })).sort((a, b) => b.on - a.on || b.last - a.last);
+  let on = []; try { on = fs.readdirSync(`${HOME}/Library/LaunchAgents`).map(f => f.match(/^com\.loyaos\.routine\.([\w-]+)\.plist$/)?.[1]).filter(Boolean); } catch {}
+  const runs = Object.values(chats).filter(c => /^🔁/u.test(c.title || ''));
+  return on.map(id => {
+    let t = ''; try { t = fs.readFileSync(`${OSDIR}/routines/${id}.md`, 'utf8').slice(0, 1500); } catch {}
+    const get = k => (t.match(new RegExp(`^${k}: *"?(.*?)"? *$`, 'm')) || [])[1] || '';
+    const name = get('title') || get('name') || id.replace(/-/g, ' ').replace(/^./, m => m.toUpperCase()), when = get('when');
+    const last = runs.filter(c => c.title.replace(/^🔁\s*/u, '').toLowerCase().startsWith(name.toLowerCase())).sort((a, b) => (!!a.archived - !!b.archived) || b.updatedAt - a.updatedAt);
+    return { id, name, when: when && when[0].toUpperCase() + when.slice(1), last: Math.max(0, ...last.map(c => c.updatedAt || 0)), chatId: last[0]?.id || '' };
+  }).sort((a, b) => b.last - a.last);
+}
+const weekPages = () => weekList().filter(w => weekEnd(w) <= Date.now() && (weekRead(w)?.days || []).some(d => d.chats.length)).map(w => ({ id: 'week:' + w, kind: 'reports', title: weekName(w), from: '', project: '', at: weekEnd(w), ...weekSaved(w), hours: Math.round((weekRead(w)?.days || []).reduce((n, d) => n + (d.hours || 0), 0)), url: `http://127.0.0.1:${PORT}/week.html?w=${w}`, phoneUrl: `/week.html?w=${w}` }));
+function weekData(w) {
+  const all = weekList(); if (!all.includes(w)) w = all[0]; const x = w && weekRead(w); if (!x) return {};
+  const pv = weekRead(all[all.indexOf(w) + 1] || ''), secs = {}; for (const s of sections()) for (const f of s.folders) secs[f.project] = s.name; secs.ceo = 'CEO';
+  const a = +new Date(w + 'T00:00'), b = weekEnd(w);
+  return { ...x, weeks: all, prev: pv ? { hours: pv.days.reduce((n, d) => n + d.hours, 0) } : null, sections: secs, built: localPages().filter(p => p.at >= a && p.at < b && !p.id.startsWith('week:')).map(p => ({ title: p.title, kind: p.kind })) };
+}
+// live status from LOYA, read-only: who is working, waiting on the owner, or done, plus chats started there since the move.
+// It only decorates HQ's list (nothing here is written back), and HQ's own run or Done tap always wins when it's newer.
+let LST = {};
+const tPaths = new Map();
+const tPath = sid => { if (!tPaths.get(sid)) tPaths.set(sid, transcriptPath(sid)); return tPaths.get(sid); };
+const lwhen = t => Date.parse(t) || 0;
+// it counts as needing the owner only if its last message really asks something
+const WHY = {};
+function whyYou(c, at) {
+  const k = c.id + at; if (WHY[c.id]?.k !== k) { let t = ''; try { t = askedIn(items(c.id).filter(i => i.kind === 'assistant' && i.text).at(-1)?.text); } catch {} WHY[c.id] = { k, t: oneLine(t, 220) }; }
+  return WHY[c.id].t;
+}
+function loyaStatus() {
+  if (!clients.size) return; // nobody is looking: do nothing, save the battery
+  const list = mirrorRead(`${LOYA_DATA}/engine/chats.json`); if (!Array.isArray(list)) return;
+  const ver = mirrorRead(`${LOYA_DATA}/verdicts.json`) || {}, sn = mirrorRead(`${LOYA_DATA}/seen.json`) || {}, nest = mirrorRead(`${LOYA_DATA}/nest.json`) || {}, sb = mirrorRead(`${LOYA_DATA}/sidebar-store.json`) || {}, os_ = mirrorRead(`${LOYA_DATA}/os.json`) || {};
+  const mine = new Map(Object.values(chats).filter(c => c.loyaId).map(c => [c.loyaId, c])), them = new Map(list.map(c => [c.id, c]));
+  const sids = new Set(Object.values(chats).map(c => c.sessionId)), plain = t => String(t || '').replace(/^[^\p{L}\p{N}]+/u, '').trim();
+  const groupOf = c => (sb.chats?.[c.id] || {}).g ?? c.groupId, gname = id => (sb.sections || []).find(x => x.id === id && x.kind === 'manual')?.name;
+  // 1. chats started in LOYA since the move: same session, same folder on disk, put under the same group
+  if (mine.size) for (const c of list) {
+    const own = mine.get(c.id);
+    if (own && c.archived && !own.archived && !own.loyaArch && lwhen(c.lastActivityAt) >= (own.lastResultAt || 0)) { own.archived = own.loyaArch = true; saveIndex(); pushList(); }
+    // a chat made a manager in LOYA after it came over (GENERAL, Dec 13): becomes one here too
+    if (own && c.seat && !c.archived && !own.archived && own.kind !== 'ceo') { own.kind = 'ceo'; own.name ||= plain(c.title); own.reportsTo = ''; saveIndex(); pushList(); log('loya manager', c.title); }
+    const run = /^🔁/u.test(c.title || '');
+    if (own || sids.has(c.cliSessionId) || !c.cliSessionId || !(gname(groupOf(c)) || c.archived || run) || !tPath(c.cliSessionId)) continue;
+    const g = groupOf(c), kin = list.find(x => mine.has(x.id) && groupOf(x) === g && PROJECTS.some(y => y.id === mine.get(x.id).project) && mine.get(x.id).project !== 'ceo');
+    let project = kin && mine.get(kin.id).project;
+    if (!project && (c.archived || !gname(g))) project = mine.get(them.get(nest[c.id]?.parentId)?.id)?.project || 'ceo';
+    if (!project) {
+      project = plain(gname(g)).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '-') || 'folder';
+      const secs = sections(), space = { company: 'ventures' }[os_.groupSpace?.[g]] || os_.groupSpace?.[g] || 'ventures';
+      const seat = list.find(x => x.seat && groupOf(x) === g);
+      if (!PROJECTS.some(x => x.id === project)) H.addProject({ id: project, name: plain(gname(g)), dir: seat?.cwd || c.cwd });
+      if (!secs.some(x => x.folders.some(f => f.project === project))) { (secs.find(x => x.id === space) || secs[0]).folders.push({ project, name: gname(g) }); fs.writeFileSync(SECTIONS_FILE, JSON.stringify(secs, null, 2)); broadcast('sections', secs); }
+    }
+    const id = 'ly-' + c.cliSessionId.slice(0, 8), par = them.get(nest[c.id]?.parentId); if (chats[id]) continue;
+    chats[id] = { id, title: c.title, titled: true, userTitled: true, project, cwd: c.cwd, sessionId: c.cliSessionId, imported: 'LOYA', loyaId: c.id, model: c.model || 'claude-opus-5-5', effort: c.effort || '', kind: c.seat ? 'ceo' : '', name: c.seat ? plain(c.title) : '',
+      reportsTo: par ? plain(par.title) : '', pinned: false, archived: !!c.archived, createdAt: lwhen(c.createdAt) || Date.now(), updatedAt: lwhen(c.lastActivityAt) || Date.now() };
+    mine.set(c.id, chats[id]); saveIndex(); log('loya chat added', c.title);
+  }
+  // 2. where each one stands
+  const next = {}, past10 = Date.now() - 10 * 864e5;
+  for (const [lid, c] of mine) {
+    const l = them.get(lid); if (!l || l.archived || c.archived) continue;
+    const at = lwhen(l.lastActivityAt); if (at <= Math.max(c.lastResultAt || 0, c.doneTouched || 0)) continue;
+    const v = ver[lid], cur = v && at - v.turn < 5000, f = tPath(c.sessionId); let mt = 0; try { mt = fs.statSync(f).mtimeMs; } catch {}
+    const work = !!l.runnerPid && Date.now() - Math.max(at, mt) < 90000 && !cur, ask = (l.cards || []).some(k => !/^(ready_|act_)/.test(k.toolUseId || ''));
+    next[c.id] = { at, seen: sn[lid] || 0, st: ask ? 'you' : work ? 'work' : cur && !l.seat ? ({ done: 'done', needs_you: at > past10 && whyYou(c, at) ? 'you' : '', waiting: loyaFresh(at) ? 'going' : '' }[v.kind] || '') : '' };
+  }
+  const sig = JSON.stringify(next); if (sig !== loyaStatus.sig) { loyaStatus.sig = sig; LST = next; pushList(); }
+}
+setTimeout(loyaStatus, 4000); setInterval(loyaStatus, 15000);
+setTimeout(loyaSync, 3000);
+setInterval(loyaSync, 60000);
+// a folder with no manager: the chat the folder's other chats report to is its manager (the owner 12-13: GENERAL had no ring and wasn't on top)
+function adoptManagers() {
+  const live = Object.values(chats).filter(c => !c.archived), bare = t => String(t || '').replace(/^[^\p{L}\p{N}]+/u, '').trim().toLowerCase();
+  let n = 0;
+  for (const proj of new Set(live.map(c => c.project))) {
+    if (!proj || proj === 'ceo' || live.some(c => c.project === proj && c.kind === 'ceo')) continue;
+    const here = live.filter(c => c.project === proj);
+    const best = here.map(c => ({ c, k: here.filter(x => x !== c && x.reportsTo && bare(x.reportsTo) === bare(c.name || c.title)).length })).filter(x => x.k).sort((a, b) => b.k - a.k)[0];
+    if (!best) continue;
+    best.c.kind = 'ceo'; best.c.name ||= String(best.c.title || '').replace(/^[^\p{L}\p{N}]+/u, '').trim(); best.c.reportsTo = ''; n++; log('folder manager', proj, best.c.title);
+  }
+  if (n) { saveIndex(); pushList(); }
+}
+setTimeout(adoptManagers, 4000);
+setInterval(adoptManagers, 10 * 6e4);
+// ---------- end LOYA bridge ----------
 
 // ---------- http ----------
 const TYPES = { '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4', '.pdf': 'application/pdf',  '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.webmanifest': 'application/manifest+json' };
@@ -1538,6 +1930,7 @@ const handle = async (req, res, phone = false) => {
     }
     if (req.method === 'GET' && p === '/client/shim.js') { res.writeHead(200, { 'content-type': 'text/javascript', 'cache-control': 'no-store' }); return fs.createReadStream(path.join(ROOT, 'web', 'client-shim.js')).pipe(res); }
     if (req.method === 'GET' && p === '/api/cdb') return json(res, 200, C.snapshot(url.searchParams.get('since')));
+    if (req.method === 'POST' && p === '/api/client/sample') { const b = await readBody(req); return clientSample(b.messages, res); }
     if (req.method === 'POST' && p === '/api/cdb/set') { const b = await readBody(req); return json(res, 200, C.set(b.path, b.data, b.merge)); }
     if (req.method === 'POST' && p === '/api/cdb/add') { const b = await readBody(req); return json(res, 200, C.add(b.path, b.data)); }
     // the hqdb agent tool (local only, never the phone)
@@ -1547,6 +1940,7 @@ const handle = async (req, res, phone = false) => {
     if (req.method === 'POST' && p === '/api/hqdb/write') { const b = await readBody(req); return json(res, 200, C.agentWrite(Array.isArray(b.writes) ? b.writes.slice(0, 200) : [])); }
     if (req.method === 'GET' && p === '/api/client') return json(res, 200, { prefs: C.prefs(), count: C.count(), projects: ((C.snapshot().docs || {})['registry/projects']?.list || []).map(({ id, name, color }) => ({ id, name, color })) });
     if (req.method === 'POST' && p === '/api/client') { const b = await readBody(req); return json(res, 200, { prefs: C.setPrefs(b) }); }
+    if (req.method === 'GET' && p === '/api/search') return json(res, 200, SR.find(DATA, chats, String(url.searchParams.get('q') || '').slice(0, 100)));
     if (req.method === 'GET' && p === '/api/stream') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
       res.write(`event: hello\ndata: ${JSON.stringify({ chats: chatList(), projects: PROJECTS, models: MODELS, signedIn: SIGNED_IN, voice: voiceReady(), prefs: settings(), home: homeInfo() })}\n\n`);
@@ -1562,6 +1956,7 @@ const handle = async (req, res, phone = false) => {
     }
     if (req.method === 'GET' && p === '/api/team') return json(res, 200, { on: TM.on(), routines: TM.routinesOn(), team: TM.team(), waiting: TM.waiting(), history: TM.history() });
     if (req.method === 'GET' && p === '/api/routines') return json(res, 200, routineList());
+    if (req.method === 'GET' && p === '/api/routines/full') return json(res, 200, routineSheet());
     if (req.method === 'GET' && p === '/api/week') { weekScan(); return json(res, 200, weekData(url.searchParams.get('w') || '')); }
     if (req.method === 'GET' && p === '/api/needs') {
       const out = [];
@@ -1621,11 +2016,13 @@ const handle = async (req, res, phone = false) => {
     if (req.method === 'GET' && p === '/api/connect') { CX.setup(CLAUDE, cleanEnv()); return json(res, 200, await CX.state(url.searchParams.has('fresh') && !phone)); }
     if (req.method === 'GET' && p === '/api/connect/browse') { if (phone) return json(res, 403, {}); CX.setup(CLAUDE, cleanEnv()); return json(res, 200, { list: await CX.browse(url.searchParams.get('q')) }); }
     if (req.method === 'GET' && p === '/api/tools') return json(res, 200, { tools: TL.list(), suggestions: TL.suggestions(), line: TL.promptLine(O()), chrome: !!settings().toolBrowser });
+    if (req.method === 'GET' && p === '/api/problems') return json(res, 200, F.problemState());
     if (req.method === 'GET' && p === '/api/feedback') return json(res, 200, { items: F.list(), sharedBy: F.sharedBy(), connected: F.connected(), owner: fs.existsSync(path.join(ROOT, '.git')) });
     if (req.method === 'GET' && p === '/api/update') return json(res, 200, U.state());
     // a card whose chat you've written to since it came in is probably answered there (the owner 12-13): say so on the card
     if (req.method === 'GET' && p === '/api/inbox') return json(res, 200, listInbox().map(x => { const y = x.status === 'open' && chats[x.chatId]?.youAt; return y && y > x.createdAt ? { ...x, talkedSince: y } : x; }));
     if (req.method === 'GET' && p === '/api/account') { refreshUsage(); return json(res, 200, { account: ACCOUNT, usage: USAGE, running: Object.values(runners).filter(r => r.status !== 'idle').length }); }
+    if (req.method === 'GET' && p === '/api/usage/share') return json(res, 200, await planShare());
     // the iPhone's money widget: MONEY's own numbers, passed through untouched
     if (req.method === 'GET' && p === '/api/money') return json(res, 200, MN.get());
     // the iPhone's Dynamic Island and lock screen card
@@ -1662,6 +2059,27 @@ const handle = async (req, res, phone = false) => {
       const root = c.cwd || projectOf(c.project).dir; if (!root) return json(res, 200, { error: 'This chat has no folder yet.' });
       return json(res, 200, p === '/api/files' ? FL.list(root, url.searchParams.get('rel') || '', H.root()) : FL.read(root, url.searchParams.get('rel') || ''));
     }
+    // a file named in a reply opens right there, like LOYA. Words files and PDFs in your home folder only; never hidden or Library
+    // folders, never anything that looks like it holds a key or bank login (the phone reads this too)
+    if (req.method === 'GET' && p === '/api/peek') {
+      const c = chats[url.searchParams.get('chat')];
+      let f = String(url.searchParams.get('path') || '').replace(/^~(?=\/)/, HOME);
+      if (!path.isAbsolute(f)) { const root = c && (c.cwd || projectOf(c.project)?.dir); if (!root) return json(res, 200, { error: 'Not found.' }); f = path.join(root, f); }
+      try { f = fs.realpathSync(path.resolve(f)); } catch { return json(res, 200, { error: 'That file is not there any more.' }); }
+      const rel = path.relative(HOME, f);
+      if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.split(path.sep).some(s => s.startsWith('.') || s === 'Library' || /token|secret|credential|passw|plaid|keychain|(^|[-_ ])keys?([-_ .]|$)|^relay\.json|^seen\.json/i.test(s))) return json(res, 200, { error: 'HQ does not open that one here.' });
+      if (!/\.(md|markdown|txt|csv|tsv|json|jsonl|js|mjs|cjs|ts|tsx|jsx|py|sh|css|html|xml|yml|yaml|toml|log|srt|vtt|swift|sql|pdf)$/i.test(f)) return json(res, 200, { error: 'HQ cannot show this kind of file yet.' });
+      let st; try { st = fs.statSync(f); } catch { return json(res, 200, { error: 'That file is not there any more.' }); }
+      if (!st.isFile()) return json(res, 200, { error: 'That is a folder.' });
+      if (/\.pdf$/i.test(f)) {
+        if (!url.searchParams.has('raw')) return json(res, 200, { name: path.basename(f), path: f, pdf: true, size: st.size });
+        res.writeHead(200, { 'content-type': 'application/pdf', 'content-length': st.size, 'cache-control': 'no-store' }); return fs.createReadStream(f).pipe(res);
+      }
+      const buf = Buffer.alloc(Math.min(st.size, 400 * 1024)), fd = fs.openSync(f, 'r'); try { fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
+      const text = buf.toString('utf8');
+      if (/sk-ant-|sk_live_|BEGIN [A-Z ]*PRIVATE KEY|access-production-[0-9a-f-]{20}/.test(text)) return json(res, 200, { error: 'This file holds a key, so HQ does not show it here.' });
+      return json(res, 200, { name: path.basename(f), path: f, size: st.size, text, cut: st.size > buf.length });
+    }
     // a picture or video a chat made, shown in the chat (and Review). Only media files in your home folder, never hidden or Library folders
     if (req.method === 'GET' && p === '/api/media') {
       const MT = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.heic': 'image/heic', '.mp4': 'video/mp4', '.m4v': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm' };
@@ -1683,7 +2101,7 @@ const handle = async (req, res, phone = false) => {
     if (req.method === 'GET' && p === '/api/skills') return json(res, 200, listSkills());
     if (req.method === 'GET' && p === '/api/skill/text') { const n = url.searchParams.get('name'), f = listSkills().skills.find(x => x.name === n)?.file || heldSkills().find(x => x.name === n)?.file; let text = ''; try { text = fs.readFileSync(f, 'utf8').slice(0, 60000); } catch {} return json(res, 200, { text }); }
     if (req.method === 'GET' && p === '/api/settings') {
-      return json(res, 200, { settings: settings(), schema: P.SCHEMA, goals: P.goals(), business: P.business(), profile: phone ? null : P.profile(), owners: P.owners(),
+      return json(res, 200, { settings: settings(), schema: P.SCHEMA, goals: P.goals(), business: P.business(), profile: phone ? null : P.profile(), owners: P.owners(), buzzes: P.buzzToday(),
         keys: P.keysMeta(), stops: P.stopLog().slice(0, 50), version: P.version(ROOT), disk: P.disk(), awake: P.awake(), heldSkills: heldSkills(), skillsLately: skillsLately(), rules: RU.state(),
         archived: Object.values(chats).filter(c => c.archived && !c.seat).length, running: busyCount(), queued: Object.values(held).filter(h => h.length).length,
         mac: macStatus(), account: ACCOUNT, usage: USAGE, sections: sections(), models: MODELS, projects: PROJECTS.map(({ id, name }) => ({ id, name })), port: PORT });
@@ -1691,8 +2109,13 @@ const handle = async (req, res, phone = false) => {
     if (req.method === 'GET' && p === '/api/voice') return json(res, 200, VO.list());
     if (req.method === 'GET' && p === '/api/rules') return json(res, 200, RU.state());
     if (req.method === 'GET' && p === '/api/sections') return json(res, 200, sections());
+    if (req.method === 'GET' && p.startsWith('/api/toolshot/')) {
+      const m = p.slice(14).match(/^[a-f0-9]{20}\.(png|jpeg|webp|gif)$/), f = m && path.join(DATA, 'shots', m[0]);
+      if (!f || !fs.existsSync(f)) { res.writeHead(404); return res.end(); }
+      res.writeHead(200, { 'content-type': 'image/' + m[1], 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' }); return fs.createReadStream(f).pipe(res);
+    }
     if (req.method === 'GET' && p.startsWith('/api/shot/')) {
-      const [, , , sid, off, n] = p.split('/'), x = transcriptShot(sid, +off, +n);
+      const [, , , sid, off, n] = p.split('/'), x = transcriptShot(sid, +off, n || '');
       if (!x) { res.writeHead(404); return res.end(); }
       res.writeHead(200, { 'content-type': x.type, 'cache-control': 'private, max-age=86400', 'x-content-type-options': 'nosniff' }); return res.end(x.data);
     }
@@ -1714,6 +2137,8 @@ const handle = async (req, res, phone = false) => {
       if (req.headers['x-hq'] !== '1') { res.writeHead(403); return res.end(); }
       if (p.startsWith('/api/team/')) { if (phone) return json(res, 403, {}); return json(res, 200, teamApi(p, await readBody(req))); }
       if (p === '/api/money/limits') return json(res, 200, await MN.setLimits(await readBody(req)));
+      if (p === '/api/money/log') return json(res, 200, await MN.logSpend(await readBody(req)));
+      if (p === '/api/money/unlog') return json(res, 200, await MN.unlogSpend(await readBody(req)));
       if (p.startsWith('/api/tab/')) {
         const b = JSON.parse((await readRaw(req, 20e6)).toString() || '{}');
         try { return json(res, 200, { value: TB.call(decodeURIComponent(p.slice(9)), String(b.op || ''), b.args || {}) }); }
@@ -1722,6 +2147,7 @@ const handle = async (req, res, phone = false) => {
       if (p.startsWith('/api/feedback/')) {
         if (phone) return json(res, 403, {});
         const b = JSON.parse((await readRaw(req, 1e5)).toString() || '{}');
+        if (p === '/api/feedback/problems') return json(res, 200, F.noteClient(b));
         if (p === '/api/feedback/ask') return json(res, 200, await feedbackAsk(b.q || ''));
         if (p === '/api/feedback/send') { try { return json(res, 200, F.add({ kind: b.kind, text: b.text, from: H.home().owner || P.profile()?.goesBy || '', withLog: !!b.withLog })); } catch (e) { return json(res, 400, { error: e.message }); } }
         if (p === '/api/feedback/change') {
@@ -1838,7 +2264,11 @@ const handle = async (req, res, phone = false) => {
         try { const t = await transcribe(f, body.words); if (!body.live && t) fs.rmSync(f, { force: true }); return json(res, 200, { text: t }); }
         catch (e) { return json(res, 200, { error: String(e.message || e) }); } // the recording stays if it could not be written down
       }
-      if (p === '/api/inbox/add') { if (phone) return json(res, 403, {}); return json(res, 200, { item: addItem2(body) }); }
+      if (p === '/api/inbox/add') {
+        if (phone) return json(res, 403, {});
+        if (body.kind !== 'send' && !body.again) { const was = await settledBefore(cardQ({ title: String(body.title || ''), why: body.why, opts: Array.isArray(body.option) && body.option.length > 1 ? body.option.map(o => ({ label: String(o).split('|')[0].trim() })) : null })); if (was) { log('answer book: card not posted', oneLine(body.title, 80)); return json(res, 200, { item: null, already: alreadyLine(was) }); } }
+        return json(res, 200, { item: addItem2(body) });
+      }
       if (p === '/api/inbox/answer') {
         const it = readItem(String(body.id).replace(/[^\w-]/g, '') + '.json'); if (!it) return json(res, 404, { error: 'not found' });
         if (body.choice === 'undo') { it.status = 'open'; delete it.answer; delete it.delivered; saveItem(it); return json(res, 200, { ok: true }); }
@@ -1847,6 +2277,7 @@ const handle = async (req, res, phone = false) => {
         if (it.source === 'loya') { if (body.choice !== 'undo') loyaAnswer(it); }
         else if (body.choice !== 'sent' || it.chatId) deliverAnswer(it);
         saveItem(it);
+        if (it.kind !== 'send') noteAnswer({ q: cardQ(it), a: cardSaid(it), chatId: it.chatId, ref: it.id });
         return json(res, 200, { ok: true, delivered: !!it.delivered });
       }
       if (p === '/api/inbox/acked') { for (const id of body.ids || []) { const it = readItem(String(id).replace(/[^\w-]/g, '') + '.json'); if (it) { it.delivered = it.delivered || Date.now(); saveItem(it); } } return json(res, 200, { ok: true }); }
@@ -1981,6 +2412,8 @@ const handle = async (req, res, phone = false) => {
       }
       if (p === '/api/asks/hide' && /^(a-|act_|toolu_)/.test(body.id || '')) { mirrorHidden.add(body.id); fs.writeFileSync(MIRROR_HIDE, JSON.stringify([...mirrorHidden].slice(-500))); broadcast('asks', askList()); return json(res, 200, { ok: true }); }
       if (p === '/api/asks/hide') { const a = ASKS.find(x => x.id === body.id); if (a) { a.hidden = true; saveAsks(); broadcast('asks', askList()); } return json(res, 200, { ok: !!a }); }
+      // the Routines sheet: turn one on or off, or run it now
+      if (p === '/api/routine') return json(res, 200, body.op === 'run' ? TM.run(String(body.id), 'asked') : body.op === 'on' || body.op === 'off' ? TM.setRoutine(String(body.id), body.op === 'on') : { error: 'unknown' });
       if (p === '/api/new') {
         const id = crypto.randomUUID().slice(0, 8);
         const pickedModel = MODELS.some(m => m.id === body.model);
@@ -1990,7 +2423,7 @@ const handle = async (req, res, phone = false) => {
         return json(res, 200, { chat: c });
       }
       if (!chat) return json(res, 404, { error: 'no chat' });
-      if (p === '/api/send') { if (!body.text?.trim()) return json(res, 400, { error: 'empty' }); chat.youAt = Date.now(); try { fs.appendFileSync(path.join(DATA, 'typed.jsonl'), JSON.stringify({ at: Date.now(), h: RU.typedKey(body.text) }) + '\n'); } catch {} if (sendUser(chat, body.text, { owner: true, now: body.now === true }) !== false && !body.noTrack) trackAsk(chat, body.text); return json(res, 200, { ok: true }); }
+      if (p === '/api/send') { if (!body.text?.trim()) return json(res, 400, { error: 'empty' }); if (body.mid) { if (sentMids.has(body.mid)) return json(res, 200, { ok: true }); sentMids.add(body.mid); if (sentMids.size > 500) sentMids.delete(sentMids.values().next().value); } chat.youAt = Date.now(); try { fs.appendFileSync(path.join(DATA, 'typed.jsonl'), JSON.stringify({ at: Date.now(), h: RU.typedKey(body.text) }) + '\n'); } catch {} if (sendUser(chat, body.text, { owner: true, now: body.now === true }) !== false && !body.noTrack) trackAsk(chat, body.text); return json(res, 200, { ok: true }); }
       if (p === '/api/answer') return json(res, 200, answer(chat, body.key, body));
       if (p === '/api/stop') { stop(chat); return json(res, 200, { ok: true }); }
       if (p === '/api/rename') { chat.title = String(body.title || '').slice(0, 80) || chat.title; chat.titled = true; chat.userTitled = true; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
@@ -2000,6 +2433,25 @@ const handle = async (req, res, phone = false) => {
       if (p === '/api/nightly/note') { fs.mkdirSync(path.join(DATA, 'nightly'), { recursive: true }); fs.appendFileSync(path.join(DATA, 'nightly', 'notes.jsonl'), JSON.stringify({ at: Date.now(), chatId: chat.id, title: chat.title, rating: String(body.rating || '').slice(0, 10), text: String(body.text || '').slice(0, 4000) }) + '\n'); return json(res, 200, { ok: true }); }
       // the chat's mark (urgent, normal, low) and "show in every section", from the phone sheet like LOYA
       if (p === '/api/mark') { const m = ['urgent', 'normal', 'low'].includes(body.mark) ? body.mark : null; if (m) chat.mark = m; else delete chat.mark; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
+      // the battery saver queue: "Go next" puts it at the front, "Start now" runs it past the cap
+      if (p === '/api/queue/next') { const q = queueOrder(); if (q.includes(chat.id)) { qAt[chat.id] = Math.min(...q.map(qKey)) - 1 + (chat.mark === 'urgent' ? 1e13 : 0); pushList(); } return json(res, 200, { ok: true }); }
+      // messages still waiting their turn: see them, take one back, or send it now
+      if (p === '/api/held') {
+        const q = held[chat.id] || [], words = t => t.split(/\n\n\[HQ (?:message|note|job) from /)[0], list = () => (held[chat.id] || []).map(words);
+        if (body.op !== 'remove' && body.op !== 'now') return json(res, 200, { list: list() });
+        const at = q[body.i] !== undefined && words(q[body.i]) === body.text ? body.i : q.findIndex(t => words(t) === body.text);
+        if (at < 0) return json(res, 200, { ok: false, list: list() }); // it already went in
+        const [text] = q.splice(at, 1); if (!q.length) { delete held[chat.id]; if (!bgHeld[chat.id]?.length) delete qAt[chat.id]; }
+        if (body.op === 'now') { send(ensureRunner(chat), { type: 'user', message: { role: 'user', content: text } }); setStatus(chat.id, 'working'); }
+        else {
+          const all = items(chat.id), i = all.findLastIndex(x => x.kind === 'user' && x.text === words(text));
+          if (i >= 0) { const note = all[i + 1]; all.splice(i, note?.kind === 'system' && note.quiet ? 2 : 1); saveItems(chat.id); }
+          if (!runners[chat.id] || runners[chat.id].status === 'idle') broadcast('status', { chatId: chat.id, status: held[chat.id]?.length ? 'queued' : 'idle' });
+          pushList();
+        }
+        return json(res, 200, { ok: true, list: list() });
+      }
+      if (p === '/api/queue/now') { const r = runners[chat.id]; if (r && r.status !== 'idle') return json(res, 200, { ok: false, error: 'already working' }); log('queue start now', chat.title); return json(res, 200, { ok: startHeld(chat.id) }); }
       if (p === '/api/everywhere') { if (body.on) chat.everywhere = true; else delete chat.everywhere; saveIndex(); pushList(); return json(res, 200, { ok: true }); }
       if (p === '/api/unarchive') { chat.archived = false; delete chat.archivedAt; delete chat.autoArchived; chat.updatedAt = Date.now(); saveIndex(); pushList(); return json(res, 200, { ok: true }); }
       // ---------- right-click menu: move, put under, details ----------

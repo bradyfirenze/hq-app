@@ -61,6 +61,15 @@
     };
     return c;
   };
-  window.claude = { use: async k => k === 'db' ? { doc, collection } : null };
+  // Talk to Claude: sample() goes to HQ, which asks Claude on this Mac (read only, no tools)
+  const sample = async (messages, opts) => {
+    const r = await fetch('/api/client/sample', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ messages }), signal: opts && opts.signal })
+      .catch(e => { throw Object.assign(new Error('x'), { code: e && e.name === 'AbortError' ? 'cancelled' : 'error' }); });
+    const b = await r.json().catch(() => ({}));
+    if (!r.ok) throw Object.assign(new Error('x'), { code: b.code || 'error' });
+    opts && opts.onText && opts.onText({ text: b.text });
+    return { text: b.text };
+  };
+  window.claude = { use: async k => k === 'db' ? { doc, collection } : k === 'sample' ? sample : null };
   window.__hqClient = { only, theme };
 })();

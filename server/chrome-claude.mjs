@@ -41,6 +41,7 @@ export const runEnv = (bin, usual) => bin === usual ? {} : { DISABLE_AUTOUPDATER
 
 // one tiny reply; the number of Chrome tools it had, or null if it did not work at all
 const tools = (bin, args) => new Promise(done => {
+  if (process.env.HQ_TEST_COPY === '1') return done(null);  // test copies run in a pretend home: touching Chrome there makes macOS ask about a keychain
   const p = spawn(bin, ['-p', ...args, '--chrome', '--model', 'claude-haiku-5-5', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--output-format', 'stream-json', '--verbose'], { cwd: DIR, env: { ...env(), DISABLE_AUTOUPDATER: '1' }, stdio: ['pipe', 'pipe', 'ignore'], timeout: 90_000 });
   let buf = '', n = null, ok = false;
   p.stdout.on('data', d => { buf += d; });

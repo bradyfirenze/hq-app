@@ -26,11 +26,31 @@ button { margin-top: 16px; width: 100%; border: 0; border-radius: 99px; padding:
 button:disabled { opacity: .5; }
 .note { color: var(--soft); font-size: 13px; margin: 12px 2px 0; line-height: 1.45; }
 .msg { min-height: 20px; text-align: center; font-size: 14px; margin-top: 12px; font-weight: 600; }
+.log { margin-bottom: 22px; }
+.log h2, .lim { font-size: 15px; font-weight: 700; margin: 12px 0 0; }
+.log .row { display: flex; gap: 10px; padding-top: 12px; }
+.log .row .amt { width: 118px; }
+.what { flex: 1; min-width: 0; background: #000; border: 1px solid #1d3250; border-radius: 12px; }
+.what input { text-align: left; padding-left: 12px; font-weight: 500; font-size: 16px; }
+.logged { list-style: none; margin: 10px 0 0; padding: 0; }
+.logged li { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-top: 1px solid var(--line); font-size: 14.5px; }
+.logged li span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.logged li b { font-variant-numeric: tabular-nums; }
+.logged li button { margin: 0; width: auto; padding: 5px 11px; background: none; border: 1px solid #1d3250; color: var(--soft); font-size: 13px; font-weight: 600; }
 </style></head>
 <body><main>
-<div class="top"><a href="/">‹ HQ</a><h1>Spending limits</h1></div>
+<div class="top"><a href="/">‹ HQ</a><h1>Money</h1></div>
 <div class="rings" id="rings"></div>
 <div class="asof" id="asof"></div>
+<form id="lf" class="log">
+  <h2>Log a purchase</h2>
+  <small class="note" style="display:block;margin:4px 0 0">For a Venmo or cash that hasn’t shown up yet. It comes off right away and is swapped for the real one when it lands.</small>
+  <div class="row"><span class="amt"><i>$</i><input id="lamt" inputmode="decimal" autocomplete="off" placeholder="0"></span><span class="what"><input id="lwhat" autocomplete="off" placeholder="What for (optional)" maxlength="60"></span></div>
+  <button id="lsave" type="submit">Log it</button>
+  <div class="msg" id="lmsg"></div>
+  <ul class="logged" id="logged"></ul>
+</form>
+<h2 class="lim">Limits</h2>
 <form id="f">
   <label><div>Each day<small>Free to spend on anything</small></div><span class="amt"><i>$</i><input id="day" inputmode="decimal" autocomplete="off"></span></label>
   <label><div>Each week<small>Monday to Sunday</small></div><span class="amt"><i>$</i><input id="week" inputmode="decimal" autocomplete="off"></span></label>
@@ -58,6 +78,8 @@ function show(d) {
   $('asof').textContent = s?.updated ? 'Bank numbers as of ' + new Date(s.updated).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Your numbers show up after the next bank check.';
   const lim = d.limits || (day ? { day: day.today?.limit, week: day.week?.limit, month: day.month?.limit } : {});
   for (const k of ['day', 'week', 'month']) if (document.activeElement !== $(k)) $(k).value = typeof lim[k] === 'number' ? lim[k].toFixed(2).replace(/\.00$/, '') : '';
+  const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+  $('logged').innerHTML = (d.logged || []).slice().reverse().map(m => `<li><span>${esc(m.what)} · ${new Date(m.date + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span><b>${usd(m.amount)}</b><button type="button" data-id="${esc(m.id)}">Undo</button></li>`).join('');
   $('note').textContent = d.limits ? 'Your widget follows these limits within a minute of saving.' : (s?.suggested ? 'These are your money manager’s suggestions until you save your own.' : '');
 }
 async function load() { try { show(await (await fetch('/api/money', { cache: 'no-store' })).json()); } catch { $('asof').textContent = 'Can’t reach your Mac right now.'; } }
@@ -72,6 +94,25 @@ $('f').onsubmit = async e => {
     window.webkit?.messageHandlers?.hqp?.postMessage({ cmd: 'money' });   // the iPhone app refreshes the widget now
   } catch (err) { $('msg').style.color = 'var(--red)'; $('msg').textContent = err.message && err.message.length < 80 ? err.message : 'Didn’t save. Try again.'; }
   $('save').disabled = false;
+};
+async function post(url, body) {
+  const r = await (await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', 'x-hq': '1' }, body: JSON.stringify(body) })).json();
+  if (r.error) throw new Error(r.error);
+  show(r); window.webkit?.messageHandlers?.hqp?.postMessage({ cmd: 'money' });
+}
+const lsay = (t, c) => { $('lmsg').style.color = c; $('lmsg').textContent = t; };
+$('lf').onsubmit = async e => {
+  e.preventDefault(); const amount = Number($('lamt').value.replace(/[$,\s]/g, ''));
+  if (!isFinite(amount) || amount <= 0) return lsay('Put in the dollar amount.', 'var(--red)');
+  $('lsave').disabled = true; lsay('Logging…', 'var(--soft)');
+  try { await post('/api/money/log', { amount, what: $('lwhat').value }); document.activeElement?.blur(); $('lamt').value = $('lwhat').value = ''; lsay('Logged ' + usd(amount), 'var(--green)'); }
+  catch (err) { lsay(err.message && err.message.length < 80 ? err.message : 'Didn’t log. Try again.', 'var(--red)'); }
+  $('lsave').disabled = false;
+};
+$('logged').onclick = async e => {
+  const b = e.target.closest('button[data-id]'); if (!b) return;
+  b.disabled = true;
+  try { await post('/api/money/unlog', { id: b.dataset.id }); lsay('Removed', 'var(--soft)'); } catch { b.disabled = false; lsay('Didn’t remove. Try again.', 'var(--red)'); }
 };
 load(); addEventListener('focus', load);
 </script>

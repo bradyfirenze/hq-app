@@ -26,6 +26,7 @@ export const SCHEMA = {
   answerStyle: ['plain', ['plain', 'why', 'teach']],
   replyLanguage: ['match', ['match', 'English', 'Spanish', 'French', 'Portuguese', 'German', 'Italian', 'Japanese']],
   memoryAcross: [true],
+  problemReports: [true],
   gitSign: ['on', ['on', 'off']],
   modelChips: [true],
   // chats
@@ -73,6 +74,7 @@ export const SCHEMA = {
   sectionPalette: ['ocean', ['ocean', 'sunset', 'berry', 'forest', 'bluegold', 'grays']],
   sectionColors: [{}],
   buttonsSectionColor: [true],
+  settingsIcons: ['kit', ['kit', 'two', 'one', 'set', 'own']], iconColor1: ['#1aa3c9'], iconColor2: ['#3349ac'],
   // sidebar and keys
   railHidden: [[]],
   secHidden: [[]],
@@ -89,6 +91,8 @@ export const SCHEMA = {
   smartStops: [true], tidyDictation: [true], voiceReplies: [false], liveWords: [true],
   speechModel: ['accurate', ['accurate', 'fast']],
   phoneTabs: [['chats', 'decisions', 'needs', 'pages', 'settings']],
+  phoneOpen: ['chats', ['chats', 'needs', 'decisions', 'pages']],
+  phoneLinks: ['safari', ['safari', 'chrome']],
   // this mac
   keepAwake: [true],
   appName: ['HQ'],
@@ -132,8 +136,8 @@ export function setGoal(b, goalFile) {
   const g = goals();
   if (b.main) {
     const text = String(b.main.text || '').trim().slice(0, 300); if (!text) return g;
-    if (g.main && g.main.text !== text) g.past.unshift({ ...g.main, ended: Date.now(), how: ['switched', 'hit', 'dropped'].includes(b.how) ? b.how : 'switched' });
-    g.main = { text, number: String(b.main.number || '').slice(0, 40), unit: String(b.main.unit || '').slice(0, 40), for: b.main.for || 'all', since: g.main?.text === text ? g.main.since : Date.now() };
+    if (g.main && g.main.text !== text && !b.edit) g.past.unshift({ ...g.main, ended: Date.now(), how: ['switched', 'hit', 'dropped'].includes(b.how) ? b.how : 'switched' });
+    g.main = { text, number: String(b.main.number || '').slice(0, 40), unit: String(b.main.unit || '').slice(0, 40), for: b.main.for || 'all', since: g.main?.text === text || b.edit ? g.main?.since || Date.now() : Date.now() };
   }
   if (b.section) { const t = String(b.section.text || '').trim().slice(0, 300); t ? g.sections[b.section.id] = { text: t, since: Date.now() } : delete g.sections[b.section.id]; }
   writeJ(F('goals.json'), g);
@@ -148,17 +152,17 @@ export function migrateGoal(goalFile) {
 const BUSINESS_KEYS = ['name', 'what', 'who', 'why', 'voice', 'hours', 'northStar', 'dailyFocus', 'bottleneck'];
 export const business = () => readJ(F('business.json'), {});
 export function setBusiness(b) { const cur = business(); for (const k of BUSINESS_KEYS) if (typeof b[k] === 'string') cur[k] = b[k].slice(0, 2000); writeJ(F('business.json'), cur); return cur; }
-export const profile = () => readJ(F('profile.json'), { name: '', goesBy: '', fields: [], emails: [], addresses: [], businesses: [] });
+export const profile = () => readJ(F('profile.json'), { name: '', goesBy: '', fields: [], emails: [], addresses: [], businesses: [], trips: [] });
 // the name chats use for the owner (from data/home.json, set up on first run)
 export const ownerName = () => { const h = readJ(F('home.json'), {}); const p = profile(); return h.owner || p.goesBy || p.name || 'the owner'; };
 export function setProfile(p) {
   const clean = a => Array.isArray(a) ? a.slice(0, 40).map(x => Object.fromEntries(Object.entries(x || {}).filter(([, v]) => typeof v === 'string').map(([k, v]) => [k.slice(0, 40), v.slice(0, 400)]))) : [];
-  const out = { name: String(p.name || '').slice(0, 80), goesBy: String(p.goesBy || '').slice(0, 80), fields: clean(p.fields), emails: clean(p.emails), addresses: clean(p.addresses), businesses: clean(p.businesses) };
+  const out = { name: String(p.name || '').slice(0, 80), goesBy: String(p.goesBy || '').slice(0, 80), fields: clean(p.fields), emails: clean(p.emails), addresses: clean(p.addresses), businesses: clean(p.businesses), trips: clean(p.trips) }; // trips: where the owner is, so every chat knows (the owner 12-14, like LOYA's Travel)
   writeJ(F('profile.json'), out);
   // the file chats read when a form needs the owner's details (stays on this Mac)
   const lines = [`# ${out.goesBy || out.name || 'Owner'}'s details for forms and sign-ups`, `Use only to fill a form or sign-up they asked for. Never send, post or share these.`, '', `Name: ${out.name}${out.goesBy ? ` (goes by ${out.goesBy})` : ''}`,
     ...out.fields.map(f => `${f.label}: ${f.value}`), ...out.emails.map(e => `Email (${e.label || 'sign-ups'}): ${e.value}`),
-    ...out.addresses.map(a => `${a.label || 'Address'}: ${a.value}`), ...out.businesses.flatMap(b => [`\n## Business: ${b.name}`, ...Object.entries(b).filter(([k]) => k !== 'name').map(([k, v]) => `${k}: ${v}`)])];
+    ...out.addresses.map(a => `${a.label || 'Address'}: ${a.value}`), ...(out.trips.length ? ['\n## Travel (where I am)', ...out.trips.map(t => `${t.from}${t.to ? ` to ${t.to}` : ''}: ${t.place}${t.note ? ` (${t.note})` : ''}`)] : []), ...out.businesses.flatMap(b => [`\n## Business: ${b.name}`, ...Object.entries(b).filter(([k]) => k !== 'name').map(([k, v]) => `${k}: ${v}`)])];
   fs.writeFileSync(F('profile.md'), lines.join('\n') + '\n', { mode: 0o600 });
   return out;
 }
@@ -334,17 +338,28 @@ export function loginItem(on) {
   } catch (e) { throw new Error('macOS did not allow it. Allow HQ under System Settings > Privacy & Security > Automation.'); }
   return loginItem();
 }
+// what buzzed today, for the Notifications page (kept in memory, cleared on restart)
+const BUZZ = [];
+export const buzzToday = () => { const d = new Date(); d.setHours(0, 0, 0, 0); return BUZZ.filter(b => b.at >= +d && b.title !== 'Test buzz'); };
 export function banner(title, text, prefs, force = false) {
   if (!force) {
     if (!prefs.notify) return false;
     if (prefs.quietOn) { const h = new Date().getHours(), { quietFrom: a, quietTo: b } = prefs; if (a > b ? (h >= a || h < b) : (h >= a && h < b)) return false; }
   }
+  BUZZ.push({ title: String(title), text: String(text).slice(0, 120), at: Date.now() }); if (BUZZ.length > 200) BUZZ.shift();
   const q = s => String(s).replace(/["\\]/g, ' ').slice(0, 200);
   execFile('/usr/bin/osascript', ['-e', `display notification "${q(text)}" with title "${q(prefs.appName || 'HQ')}" subtitle "${q(title)}"`]);
   return true;
 }
 export function disk() { try { const l = execFileSync('/bin/df', ['-k', HOME], { encoding: 'utf8' }).trim().split('\n').pop().split(/\s+/); const total = +l[1], free = +l[3]; return { total: Math.round(total / 1048576), free: Math.round(free / 1048576), pct: Math.round((1 - free / total) * 100) }; } catch { return null; } }
+// three git runs held up every other request for ~40ms on each app open; kept for a minute, or until the next commit
+let verMemo = null;
 export function version(root) {
+  let head = 0; try { head = fs.statSync(path.join(root, '.git/logs/HEAD')).size; } catch {}
+  if (verMemo?.root === root && verMemo.head === head && Date.now() - verMemo.at < 6e4) return verMemo.v;
+  const v = gitVersion(root); verMemo = { root, head, at: Date.now(), v }; return v;
+}
+function gitVersion(root) {
   const git = a => { try { return execFileSync('/usr/bin/git', ['-C', root, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; } };
   const log = git(['log', '-20', '--format=%h|%ct|%s']).split('\n').filter(Boolean).map(l => { const [h, t, ...s] = l.split('|'); return { hash: h, at: +t * 1000, text: s.join('|') }; });
   return { version: git(['describe', '--tags', '--always']) || 'not saved yet', changes: log, unsaved: git(['status', '--porcelain']).split('\n').filter(Boolean).length };

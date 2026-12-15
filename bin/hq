@@ -4,9 +4,11 @@
 const [, , cmd, ...rest] = process.argv;
 const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
 
-  hq decide "Question, one line" [--why "2 short lines"] [--yes Yes] [--no No] [--link URL --link-label "Open"] [--due today|soon] [--area handoff]
+  hq decide "Question, one line" [--why "2 short lines"] [--yes Yes] [--no No] [--link URL --link-label "Open"] [--due today|soon] [--area work]
           --option "Label | what happens, good and bad" (repeat 2 to 4 times) --pick "Label" --pick-why "why, one line"   always give a pick
-  hq review "What to look at" (--file /path/to/file | --link URL) [--why "..."]
+          a question the owner already answered (on a card or in any chat) is not posted: you get their answer back instead
+  hq review "What to look at" (--file /path/to/file | --link URL) [--why "..."]   only what he must look at and judge;
+          a change notice ("HQ fix: ...", "now opens ...") is refused: say it in your chat (--needs-eyes if he truly must see it)
   hq send --to "Jeremy Smith" --via outlook|email|instagram|text|link --msg "full message"
           [--email x@y.com --subject "Re: ..."] [--handle somehandle] [--phone 3175550100] [--link URL]
           [--attach /path/file.pdf --attach /path/two.docx] [--group "Instagram DMs"] [--title "..."]
@@ -58,7 +60,11 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
       if (!title) throw new Error('Give it a title.');
       if (cmd === 'send' && !opts.msg) throw new Error('send needs --msg "the full message".');
       if (cmd === 'review' && !opts.file && !opts.link) throw new Error('review needs --file or --link.');
-      const { item } = await call('/api/inbox/add', { kind: cmd, ...opts, ...me, title, attach: opts.attach || [] });
+      // Review is for something he must look at and judge (a draft, a design), never a notice that something changed
+      if (cmd === 'review' && !opts.needsEyes && /^\s*(hq fix|fix(ed)?|changed?|updated?|done|shipped|live|now|heads up|fyi)\b|\b(now (opens?|shows?|works?|lists?)|no longer|is live|went live|goes live)\b/i.test(title))
+        throw new Error('That reads like a change notice, not a review. the owner does not answer those: say it in one line in your chat instead.\nOnly if he must look at it and judge it (a draft, a design, a picture), add --needs-eyes.');
+      const { item, already } = await call('/api/inbox/add', { kind: cmd, ...opts, ...me, title, attach: opts.attach || [] });
+      if (already) { console.log(`Not posted: ${already}.\nUse that answer and carry on. Only if something really changed since, post again with --again and say what changed in --why.`); return; }
       console.log(`Added to HQ > Decisions > ${cmd === 'send' ? 'To Send' : cmd === 'review' ? 'Review' : 'Decide'}: ${item.title}${item.auto ? `\nButton: ${item.auto.label}` : ''}\nid: ${item.id}`);
     } else if (cmd === 'answers') {
       const all = (await call('/api/inbox')).filter(x => x.answer && !x.delivered && (!me.chatId || x.chatId === me.chatId) && (!opts.from || x.from === opts.from));

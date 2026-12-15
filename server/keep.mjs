@@ -49,16 +49,27 @@ class Kept extends EventEmitter {
   }
   write(s) {
     if (this.over) return;
+    let buf = Buffer.from(String(s));
     this.chain = this.chain.then(() => new Promise(done => {
-      try { if (this.wfd === null) this.wfd = fs.openSync(this.f.in, fs.constants.O_RDWR); } catch { return done(); } // read-write: never blocks, and never closes Claude's side
-      fs.write(this.wfd, String(s), () => done());
+      // read-write: never blocks on open, and never closes Claude's side. Non-blocking too (Dec 14): a blocking write into a full
+      // pipe (Claude froze and stopped reading) plus closing that pipe when the chat ended locked HQ for good, even kill -9 failed
+      try { if (this.wfd === null) this.wfd = fs.openSync(this.f.in, fs.constants.O_RDWR | fs.constants.O_NONBLOCK); } catch { return done(); }
+      const go = () => {
+        if (this.over || this.wfd === null || !buf.length) return done();
+        fs.write(this.wfd, buf, 0, buf.length, null, (e, n) => {
+          if (e && e.code !== 'EAGAIN') return done();
+          if (n) buf = buf.subarray(n);
+          buf.length ? setTimeout(go, e ? 250 : 0) : done(); // pipe full: wait for Claude to read, try again
+        });
+      };
+      go();
     }));
   }
   kill(sig = 'SIGTERM') { try { process.kill(-this.pid, sig); } catch { try { process.kill(this.pid, sig); } catch {} } } // its whole group: its tool helpers go too
   finish(code) {
     if (this.over) return; this.over = true;
     this.stdout.read(); this.stderr.read(); clearInterval(this.timer); try { this.watch?.close(); } catch {}
-    if (this.wfd !== null) try { fs.closeSync(this.wfd); } catch {}
+    if (this.wfd !== null) { const w = this.wfd; this.wfd = null; fs.close(w, () => {}); }
     for (const f of Object.values(this.f)) rm(f);
     this.emit('exit', code);
   }

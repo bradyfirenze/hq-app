@@ -1,13 +1,13 @@
 #!/bin/sh
 # Restart live HQ (to load server changes) as soon as no chat is working, the one asking included once its turn ends.
-# Runs in the background and returns right away. Gives up after 3 hours. Log: ~/HQ-App/data/restart-when-free.log
+# Runs in the background and returns right away. Checks every 2 seconds so a short quiet gap between turns is enough. Gives up after 3 hours. Log: ~/HQ-App/data/restart-when-free.log
 LOG="${HQ_RESTART_LOG:-$HOME/HQ-App/data/restart-when-free.log}"
 if [ "$1" != "--bg" ]; then nohup "$0" --bg >/dev/null 2>&1 & echo "HQ will restart by itself as soon as no chat is working (log: $LOG)."; exit 0; fi
-pgrep -f "hq-restart-when-free --bg" | grep -vx $$ | grep -q . && { echo "$(date) already waiting" >> "$LOG"; exit 0; }
-echo "$(date) waiting" >> "$LOG"; sleep 20; end=$(( $(date +%s) + 10800 ))
+PIDF="$LOG.pid"; o=$(cat "$PIDF" 2>/dev/null); if [ -n "$o" ] && [ "$o" != "$$" ] && ps -p "$o" -o command= 2>/dev/null | grep -q "hq-restart-when-free --bg"; then echo "$(date) already waiting" >> "$LOG"; exit 0; fi; echo $$ > "$PIDF"
+echo "$(date) waiting" >> "$LOG"; sleep 20; end=$(( $(date +%s) + ${HQ_WAIT_SECS:-10800} ))
 while [ "$(date +%s)" -lt "$end" ]; do
   n=$(curl -s -m 5 127.0.0.1:${HQ_PORT:-4800}/api/account | sed -n 's/.*"running":\([0-9]*\).*/\1/p')
   if [ "$n" = "0" ]; then echo "$(date) restarting" >> "$LOG"; exec ${HQ_RESTART_CMD:-launchctl kickstart -k "gui/$(id -u)/com.brady.hq.server"}; fi
-  sleep 15
+  sleep 2
 done
 echo "$(date) gave up after 3 hours, chats kept working" >> "$LOG"

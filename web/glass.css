@@ -1043,3 +1043,76 @@ html.light .askq .aqgo { background: linear-gradient(180deg, #4cc0f2, #1f9fe0); 
 #cneeds .cnp { padding: 5px 12px 5px 10px; font-size: 13px; font-weight: 600; gap: 7px }
 #cneeds .cnp em { font-style: normal; color: var(--sub); font-weight: 400 }
 #cneeds .cnl { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; max-height: 40vh; overflow-y: auto }
+/* the Mac can't be reached: say so, over everything, without blocking taps */
+#netbar { position: fixed; z-index: 90; left: 50%; top: calc(env(safe-area-inset-top, 0px) + 8px); transform: translateX(-50%); max-width: 92vw; width: max-content; padding: 6px 14px; border-radius: 999px; background: #3a2c10; color: #ffd98a; border: 1px solid #7a5c1c; font-size: 12.5px; pointer-events: none; }
+#netbar[hidden] { display: none; }
+/* copy button on code blocks */
+.cwrap { position: relative; }
+.ccopy { position: absolute; top: 7px; right: 7px; border: 1px solid var(--line2); background: var(--raise); color: var(--sub); border-radius: 7px; padding: 2px 9px; font-size: 11.5px; opacity: .75; }
+.ccopy:hover { opacity: 1; color: var(--ink); }
+/* files you attached, under your message */
+.ufiles { align-self: flex-end; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; max-width: 80%; }
+.ufiles img { max-width: 160px; max-height: 140px; border-radius: 10px; border: 1px solid var(--line); cursor: zoom-in; }
+.ufiles span { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 4px 9px; font-size: 12.5px; color: var(--sub); max-width: 260px; overflow: hidden; white-space: nowrap; }
+/* messages waiting their turn */
+#heldbar { display: flex; flex-direction: column; gap: 4px; margin: 0 0 6px; max-height: 30vh; overflow-y: auto; }
+.hq1 { display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px; border: 1px solid var(--line2); background: var(--panel); border-radius: 10px; font-size: 13px; }
+.hq1 em { font-style: normal; font-size: 11px; color: var(--sub); }
+.hq1 span { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent); mask-image: linear-gradient(90deg, #000 85%, transparent); }
+.hq1 button { border: 1px solid var(--line); background: var(--raise); color: var(--ink); border-radius: 7px; padding: 3px 8px; font-size: 12px; white-space: nowrap; }
+@media (max-width: 860px) { #netbar { top: calc(env(safe-area-inset-top, 0px) + 64px); text-align: center; } }
+/* search: the line from inside the chat, under its name */
+#srch .sres button.deep span { display: flex; flex-direction: column; min-width: 0; overflow: hidden; white-space: nowrap; }
+#srch .sres button.deep small { font-size: 12px; color: var(--sub); overflow: hidden; white-space: nowrap; -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent); mask-image: linear-gradient(90deg, #000 85%, transparent); }
+/* Routines */
+@media (max-width: 860px) { #rtopen { display: none !important; } }
+.rtm { max-height: 82vh; overflow-y: auto; }
+.rth { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--sub); margin: 12px 0 4px; }
+.rtd { border-top: 1px solid var(--line); }
+.rtd > summary { display: flex; align-items: center; gap: 12px; padding: 10px 0; list-style: none; cursor: pointer; }
+.rtd > summary > span { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; text-align: left; }
+.rtd small { color: var(--sub); font-size: 12.5px; }
+.rtd.off > summary > span { opacity: .55; }
+.rtsw { width: 36px; height: 21px; flex: none; border: 0; border-radius: 99px; background: rgb(var(--fg) / .18); position: relative; padding: 0; }
+.rtsw::after { content: ''; position: absolute; top: 2.5px; left: 2.5px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: left .15s; }
+.rtsw.on { background: var(--blue); } .rtsw.on::after { left: 17.5px; }
+.rtb { display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 0 0 12px; }
+.rtb pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 180px; overflow-y: auto; font-size: 12px; color: var(--sub); background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin: 0; }
+.rtrun { align-self: flex-start; border: 1px solid var(--line2); background: var(--raise); color: var(--ink); border-radius: 8px; padding: 5px 12px; font-size: 13px; }
+.rta { display: flex; gap: 10px; align-items: baseline; width: 100%; text-align: left; border: 0; background: none; color: var(--ink); padding: 5px 0; font-size: 13px; }
+.rta em { font-style: normal; color: var(--sub); flex: none; min-width: 92px; font-size: 12px; }
+.rta span { min-width: 0; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+/* a file named in a reply */
+code.fpath, a.fpath { cursor: pointer; text-decoration: underline; text-decoration-style: dotted; text-underline-offset: 3px; }
+.pkm { width: min(860px, 94vw); max-width: 94vw; max-height: 86vh; display: flex; flex-direction: column; }
+.pkbar { display: flex; gap: 10px; align-items: center; margin-bottom: 8px; font-size: 12px; color: var(--sub); }
+.pkbar span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.pkbar button { border: 1px solid var(--line2); background: var(--raise); color: var(--ink); border-radius: 7px; padding: 3px 9px; font-size: 12px; flex: none; }
+.pkm .pkpre, .pkm .pkmd { overflow: auto; min-height: 0; flex: 1 1 auto; margin: 0; text-align: left; max-width: none; }
+.pkm .pkpre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12.5px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.pkm .pkpdf { width: 100%; height: 66vh; border: 0; border-radius: 10px; background: #fff; }
+/* small ones from LOYA */
+.retry { border: 1px solid var(--line2); background: var(--raise); color: var(--ink); border-radius: 7px; padding: 2px 10px; font-size: 12px; margin-left: 4px; }
+#hush { position: fixed; z-index: 80; right: 14px; top: calc(env(safe-area-inset-top, 0px) + 70px); border: 1px solid var(--line2); background: var(--raise); color: var(--ink); border-radius: 99px; padding: 7px 14px; font-size: 13px; box-shadow: 0 6px 20px rgb(0 0 0 / .35); }
+#hush[hidden] { display: none; }
+#lfilter.on { border-color: var(--blue); color: var(--blue); }
+@media (max-width: 860px) { #lfilter { display: none !important; } #list [data-chat] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; } }
+/* the "/" menu */
+#slash { display: flex; flex-direction: column; max-height: 38vh; overflow-y: auto; margin: 0 0 6px; padding: 5px; border: 1px solid var(--line2); background: var(--raise); border-radius: 12px; }
+#slash button { display: flex; gap: 10px; align-items: baseline; text-align: left; border: 0; background: none; color: var(--ink); border-radius: 8px; padding: 6px 9px; font-size: 13px; flex: none; }
+#slash button.on { background: rgb(var(--fg) / .1); }
+#slash b { font-weight: 600; flex: none; }
+#slash span { flex: 1; color: var(--sub); font-size: 12px; min-width: 0; overflow: hidden; white-space: nowrap; -webkit-mask-image: linear-gradient(90deg, #000 85%, transparent); mask-image: linear-gradient(90deg, #000 85%, transparent); }
+/* file changes in a step */
+.dfp { font-size: 12px; color: var(--sub); margin: 8px 0 0; overflow-wrap: anywhere; }
+details.tool pre.df { padding: 8px 0; max-height: 320px; overflow: auto; }
+pre.df span { display: block; padding: 0 10px 0 22px; white-space: pre-wrap; overflow-wrap: anywhere; position: relative; }
+pre.df .add { background: rgb(46 160 67 / .18); } pre.df .add::before { content: '+'; position: absolute; left: 9px; color: #5fd27a; }
+pre.df .del { background: rgb(248 81 73 / .16); } pre.df .del::before { content: '−'; position: absolute; left: 9px; color: #ff8078; }
+pre.df .same { opacity: .6; }
+.dfn { font-size: 11.5px; } .dfn b { color: #4cc46a; font-weight: 600; } .dfn i { color: #f0726b; font-style: normal; }
+/* Dec 14 (the owner): midnight sky. Near black, with only a small hint of blue in the top left and bottom right corners. Computer only; the phone keeps true black. */
+@media (min-width: 861px) {
+  html:not(.light)[data-bg=glass] body { background: #03050a; }
+  html:not(.light)[data-bg=glass] #main { background: radial-gradient(520px 340px at 0% 0%, rgb(70 170 230 / .13), transparent 70%), radial-gradient(560px 360px at 100% 100%, rgb(70 170 230 / .14), transparent 70%), #04060b !important; }
+}

@@ -6,17 +6,18 @@ import path from 'node:path';
 import os from 'node:os';
 import { execFile } from 'node:child_process';
 
-const DEFAULT_DIR = path.join(os.homedir(), 'LOYA OS', 'Ventures', 'MONEY');
+import { OSDIR } from './osdir.mjs';
+const DEFAULT_DIR = path.join(OSDIR, 'Ventures', 'MONEY');
 let dirOf = () => DEFAULT_DIR, log = () => {};
 export function init({ dir, logger } = {}) { if (dir) dirOf = dir; if (logger) log = logger; }
-const files = () => { const d = dirOf() || DEFAULT_DIR; return { spend: path.join(d, 'data', 'spend.json'), limits: path.join(d, 'data', 'limits.json'), script: path.join(d, 'spend', 'spend.py') }; };
+const files = () => { const d = dirOf() || DEFAULT_DIR; return { spend: path.join(d, 'data', 'spend.json'), limits: path.join(d, 'data', 'limits.json'), manual: path.join(d, 'data', 'spend-manual.json'), script: path.join(d, 'spend', 'spend.py') }; };
 
 // what the widget reads: spend.json exactly as MONEY wrote it, plus the limits as saved
 export function get() {
   const f = files(); let spend = null, limits = null;
   try { spend = JSON.parse(fs.readFileSync(f.spend, 'utf8')); } catch {}
   try { limits = JSON.parse(fs.readFileSync(f.limits, 'utf8')); } catch {}
-  return { spend, limits, ready: !!spend };
+  return { spend, limits, logged: phoneLogs(), ready: !!spend };
 }
 
 const money = v => typeof v === 'number' && isFinite(v) && v >= 0 && v < 1e7 ? Math.round(v * 100) / 100 : null;
@@ -40,4 +41,31 @@ export function rebuild() {
     running = null; if (e) log('money rebuild failed', String(err || e.message).slice(0, 300)); ok(!e);
   }));
   return running;
+}
+
+// the owner logged a payment on the phone (a Venmo that hasn't reached the bank feed yet): MONEY's spend-manual.json
+// takes it as free spend until the bank or Venmo shows about the same amount, then the real line takes over
+const readManual = () => { try { const m = JSON.parse(fs.readFileSync(files().manual, 'utf8')); return Array.isArray(m) ? m : []; } catch { return []; } };
+const writeManual = m => { const f = files().manual, tmp = f + '.tmp'; fs.writeFileSync(tmp, JSON.stringify(m)); fs.renameSync(tmp, f); };
+const ptDate = (d = new Date()) => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(d);
+function phoneLogs() {
+  const since = ptDate(new Date(Date.now() - 14 * 864e5));
+  return readManual().filter(m => m.by === 'phone' && m.date >= since).map(m => ({ id: m.id, date: m.date, what: m.what, amount: m.amount }));
+}
+export async function logSpend(b = {}) {
+  const amount = money(Number(b.amount));
+  if (!amount) return { error: 'Put in the dollar amount.' };
+  const what = String(b.what || '').replace(/\s+/g, ' ').trim().slice(0, 60) || 'Logged on phone';
+  const m = readManual();
+  m.push({ date: ptDate(), what, amount, group: 'free', said: 'the owner on phone', by: 'phone', id: 'p' + Date.now().toString(36) });
+  writeManual(m);
+  const rebuilt = await rebuild();
+  return { ...get(), rebuilt };
+}
+export async function unlogSpend(b = {}) {
+  const m = readManual(), keep = m.filter(x => !(x.by === 'phone' && x.id && x.id === b.id));
+  if (keep.length === m.length) return { error: 'Already gone.' };
+  writeManual(keep);
+  const rebuilt = await rebuild();
+  return { ...get(), rebuilt };
 }

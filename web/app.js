@@ -25,6 +25,10 @@ const native = !!window.webkit?.messageHandlers?.hq;
 const onMac = ['127.0.0.1', 'localhost'].includes(location.hostname);
 const phoneQ = matchMedia('(max-width: 860px)');
 const isPhone = () => phoneQ.matches;
+// Settings > Phone & voice > Open links in: Chrome on the phone
+const chromeUrl = u => isPhone() && PR?.phoneLinks === 'chrome' && /^https?:\/\//.test(u || '') && new URL(u, location.href).host !== location.host ? u.replace(/^http(s?):\/\//, (x, s) => `googlechrome${s}://`) : null;
+document.addEventListener('click', e => { const a = e.target.closest?.('a[href]'); const c = a && chromeUrl(a.href); if (c) { e.preventDefault(); location.href = c; } }, true);
+{ const wo = window.open; window.open = (u, ...r) => { const c = chromeUrl(String(u || '')); if (c) { location.href = c; return null; } return wo.call(window, u, ...r); }; }
 // in the iPhone app HQ owns the whole screen: use its real height, so nothing stops short of the bottom edge
 const phoneApp = /iPhone/.test(navigator.userAgent) && !/Safari\//.test(navigator.userAgent);
 // on a phone HQ stays one size, like an app (Mac Control and the Team map do their own pinching)
@@ -59,7 +63,6 @@ async function post(path, body) {
 const ICONS = {
   briefcase: '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5h6v2M3 12h18"/></svg>',
   flame: '<svg viewBox="0 0 24 24"><path d="M12 3c1 4 5 5.5 5 10a5 5 0 0 1-10 0c0-2.4 1.3-3.6 2.4-4.8C10.5 7 11.6 5.6 12 3z"/></svg>',
-  music: '<svg viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="17.5" cy="16" r="2.5"/></svg>',
   heart: '<svg viewBox="0 0 24 24"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>',
   wrench: '<svg viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0 5 5L12 19l-3-3 7.5-7.5zM4 20l4-4"/></svg>',
   grid: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="7" height="7" rx="1.5"/><rect x="13" y="4" width="7" height="7" rx="1.5"/><rect x="4" y="13" width="7" height="7" rx="1.5"/><rect x="13" y="13" width="7" height="7" rx="1.5"/></svg>',
@@ -102,7 +105,14 @@ const isWaiting = c => !!(c.waiting || c.blocked || c.l === 'you');
 const isGoing = c => !isWaiting(c) && !c.done && (c.status !== 'idle' || c.l === 'work' || c.l === 'going');
 // stopped and not marked done: it's waiting for the owner's next word (yellow, open circle). Managers and the old-chats folder stay plain.
 const isStill = c => !c.done && !isWaiting(c) && !isGoing(c) && c.kind !== 'ceo' && c.project !== 'ceo' && c.project !== 'earlier-chats';
-const norm = list => list.map(c => ({ ...c, done: !!(c.done || /^\s*✅/u.test(c.title || '') || (/^\s*🔁/u.test(c.title || '') && c.status === 'idle' && !c.waiting && !c.blocked && c.l !== 'work')) })); // a scheduled run that has stopped is finished
+// a folder with no manager: the chat its other chats report to is shown as the manager (ring, on top), same rule as the server, so it works before HQ restarts (the owner 12-13: GENERAL)
+const mgrAdopt = list => { const bare = t => String(t || '').replace(/^[^\p{L}\p{N}]+/u, '').trim().toLowerCase();
+  for (const proj of new Set(list.map(c => c.project))) {
+    if (!proj || proj === 'ceo' || list.some(c => c.project === proj && c.kind === 'ceo')) continue;
+    const here = list.filter(c => c.project === proj), best = here.map(c => ({ c, k: here.filter(x => x !== c && x.reportsTo && bare(x.reportsTo) === bare(c.name || c.title)).length })).filter(x => x.k).sort((x, y) => y.k - x.k)[0];
+    if (best) { best.c.kind = 'ceo'; best.c.name ||= String(best.c.title || '').replace(/^[^\p{L}\p{N}]+/u, '').trim(); best.c.reportsTo = ''; }
+  } return list; };
+const norm = list => mgrAdopt(list.map(c => ({ ...c, done: !!(c.done || /^\s*✅/u.test(c.title || '') || (/^\s*🔁/u.test(c.title || '') && c.status === 'idle' && !c.waiting && !c.blocked && c.l !== 'work')) }))); // a scheduled run that has stopped is finished
 const isUnread = c => !firstRun && S.current?.id !== c.id && c.updatedAt > Math.max(seen[c.id] || 0, (c.lseen || 0) + 2000);
 const ceoChat = () => S.chats.find(c => c.project === 'ceo' && c.kind === 'ceo');
 const namesOf = c => [c.name, c.fullName, (c.fullName || '').match(/\((.*?)\)/)?.[1], clean(c.title)].filter(Boolean).map(s => s.toLowerCase().trim());
@@ -311,18 +321,39 @@ function renderBranch(kids, pool, key, used, plain) {
 
 // phone: Chats | Routines at the top of the list, and the week report card under them
 let sideTab = 'chats', ROUT = [];
-const loadRoutines = () => fetch('/api/routines').then(r => r.json()).then(l => { ROUT = Array.isArray(l) ? l : []; $('#nrout').textContent = ROUT.length; if (sideTab === 'routines') renderSide(); }).catch(() => {});
+const loadRoutines = () => fetch('/api/routines').then(r => r.json()).then(l => { ROUT = Array.isArray(l) ? l : []; $('#nrout').textContent = ROUT.length; $('#rtopen').hidden = !ROUT.length; if (sideTab === 'routines') renderSide(); }).catch(() => {});
 function renderRoutines(nav) {
   if (!ROUT.length) { nav.innerHTML = '<div class="empty1">No routines yet.</div>'; return; }
   for (const r of ROUT) { const b = document.createElement('button'); b.className = 'rtrow'; b.innerHTML = `<span class="rti"><svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 0 1 14-5.3L20 9M20 4v5h-5M20 12a8 8 0 0 1-14 5.3L4 15M4 20v-5h5"/></svg></span><span class="rtt"><b>${esc(r.name)}</b><small>${esc(r.when)}</small></span><span class="tm">${r.last ? ago(r.last) : ''}</span>`;
-    b.onclick = () => r.chatId && S.chats.some(c => c.id === r.chatId) ? openChat(r.chatId) : toast('No run of this one is in HQ yet'); nav.appendChild(b); }
+    b.onclick = () => openRoutines(r.id); nav.appendChild(b); }
 }
+// Routines, like LOYA: every job on a clock, what comes next, its past runs, on/off and Run now
+const soon = t => { const d = new Date(t), m = Math.round((t - Date.now()) / 6e4), day = d.toDateString() === new Date().toDateString() ? '' : d.toLocaleDateString('en-US', { weekday: 'short' }) + ' '; return `${day}${clock(t)}${m > 0 && m < 720 ? ` · in ${m < 60 ? m + ' min' : Math.round(m / 60) + ' h'}` : ''}`; };
+async function openRoutines(openId) {
+  const d = await fetch('/api/routines/full').then(r => r.json()).catch(() => null);
+  if (!d?.routines) return toast('Restart HQ once to see this');
+  const open = new Set([openId, ...[...$$('#modal .rtd[open]')].map(x => x.dataset.id)]);
+  const m = modal(`<div class="mh"><h3>Routines</h3><button class="mx" title="Close">×</button></div>
+    ${d.alarms.length ? `<div class="rth">Coming up</div>${d.alarms.map(a => `<button class="rta" data-chat2="${esc(a.chatId)}"><em>${esc(soon(a.at))}</em><span><b>${esc(a.toName || 'A chat')}</b> ${esc(a.text)}</span></button>`).join('')}<div class="rth">Jobs</div>` : ''}
+    ${d.routines.map(r => `<details class="rtd${r.on ? '' : ' off'}" data-id="${esc(r.id)}"${open.has(r.id) ? ' open' : ''}><summary><span><b>${esc(r.name)}</b><small>${esc(r.when)}${r.next ? ` · next ${esc(soon(r.next))}` : ''}</small></span><button class="rtsw${r.on ? ' on' : ''}" role="switch" aria-checked="${r.on}" title="${r.on ? 'On. Tap to turn off' : 'Off. Tap to turn on'}"></button></summary>
+      <div class="rtb">${r.on ? '<button class="rtrun">Run now</button>' : ''}<pre>${esc(r.job)}</pre>${r.runs.length ? r.runs.map(x => `<button class="rta" data-chat2="${esc(x.chatId)}"><em>${esc(soon(x.at))}</em><span>${x.state ? `<b>${x.state === 'working' ? 'Working' : 'Needs you'}</b> ` : ''}${esc(x.said || 'Open the run')}</span></button>`).join('') : '<p class="sub2">No runs in HQ yet.</p>'}</div></details>`).join('') || '<p class="sub2">No routines yet. Ask any chat to make one.</p>'}`, 'wide rtm');
+  m.querySelector('.mx').onclick = closeModal;
+  m.querySelectorAll('[data-chat2]').forEach(b => b.onclick = () => { closeModal(); openChat(b.dataset.chat2); });
+  const act = async (el, op) => { const id = el.closest('.rtd').dataset.id, r = await post('/api/routine', { id, op }).catch(() => null); if (!r || r.error) return toast(r?.error || "Can't reach your Mac", 3000); if (op === 'run') toast('Started'); loadRoutines(); openRoutines(id); };
+  m.querySelectorAll('.rtsw').forEach(b => b.onclick = e => { e.preventDefault(); e.stopPropagation(); act(b, b.classList.contains('on') ? 'off' : 'on'); });
+  m.querySelectorAll('.rtrun').forEach(b => b.onclick = () => { b.disabled = true; act(b, 'run'); });
+}
+$('#rtopen').onclick = () => openRoutines();
 function renderWeekCard() {
   const el = $('#wkcard'), wk = (S.pages || []).filter(p => p.id.startsWith('week:') && !p.hidden).sort((a, b) => b.at - a.at)[0];
   el.hidden = !(isPhone() && wk && !pseen[wk.id] && Date.now() - wk.at < 7 * 864e5); if (el.hidden) return;
   el.querySelector('em').textContent = wk.saved ? `$${wk.saved} SAVED` : wk.hours ? `${wk.hours} HOURS` : '';
   el.onclick = () => { $('#app').classList.remove('menu'); go('#/pages'); setTimeout(() => { openPage(wk); renderWeekCard(); }, 60); };
 }
+// All, Unread or Working: tap to go round (Mac; starts on All each time)
+const FILTERS = { all: 'All', unread: 'Unread', working: 'Working' };
+let listFilter = 'all';
+$('#lfilter').onclick = () => { const k = Object.keys(FILTERS); listFilter = k[(k.indexOf(listFilter) + 1) % k.length]; renderSide(); };
 const PINI = '<svg viewBox="0 0 24 24"><path d="M9 3h6l-1 6 3 3v2H7v-2l3-3zM12 14v7"/></svg>';
 function renderSide() {
   const s = secOf(sec); if (!s) return;
@@ -344,6 +375,13 @@ function renderSide() {
   const doneN = inSec.filter(c => c.done).length; $('#ndone').textContent = doneN; $('#archall').hidden = !doneN && !isPhone(); $('#archall').classList.toggle('zero', !doneN); renderWeekCard();
   const decN = +($('#ndec')?.textContent || 0); $('#ndec2').textContent = decN || ''; $('#ndec2').hidden = !decN;
   if (sideTab === 'routines' && isPhone() && !q) return renderRoutines(nav);
+  const lf = isPhone() || q ? 'all' : listFilter; $('#lfilter').textContent = FILTERS[listFilter]; $('#lfilter').classList.toggle('on', listFilter !== 'all');
+  if (lf !== 'all') {
+    const hit = inSec.concat(ceo ? [ceo] : []).filter(c => lf === 'unread' ? isUnread(c) : c.status !== 'idle' || c.l === 'work').sort((a, b) => b.updatedAt - a.updatedAt);
+    for (const c of hit) nav.appendChild(row(c, 'job'));
+    if (!hit.length) nav.innerHTML = `<div class="empty1">${lf === 'unread' ? 'Nothing unread here.' : 'No chat is working right now.'}</div>`;
+    return;
+  }
   if (ceo && !q) nav.appendChild(row(ceo, 'ceo'));
 
   if (q) { // search: flat list
@@ -370,6 +408,7 @@ function renderSide() {
     const h = document.createElement('button'); h.className = 'fhead';
     h.innerHTML = `<span class="fi${tint ? ' tinted' : ''}"${tint ? ` style="${tint}"` : ''}>${f.pin ? PINI : fem ? emoEl(fem) : ICONS[icon] || ICONS.folder}</span><span class="fn">${esc(fname)}</span> <span class="c">${f.pin ? list.length : nOpen || ''}</span><span class="car">${nNeed ? `<b>${nNeed}</b>` : ''}<svg viewBox="0 0 24 24" class="${isF ? 'shut' : ''}"><path d="M6 9l6 6 6-6"/></svg></span>`;
     h.onclick = () => { if (PR.groupsStart === 'folded') { openF.has(key) ? openF.delete(key) : openF.add(key); store.set('hq.openF', JSON.stringify([...openF])); } else { foldedF.has(key) ? foldedF.delete(key) : foldedF.add(key); store.set('hq.foldedF', JSON.stringify([...foldedF])); } renderSide(); };
+    if (!f.pin) h.dataset.group = f.project;
     fold.appendChild(h); dropGroup(h, f.project);
     if (!isF) {
       const body = document.createElement('div'); body.className = 'fbody' + (active ? ' hot' : '');
@@ -448,7 +487,7 @@ function teamLayout(D) {
   }
   const width = Math.max(x - GAP, 500), minX = Math.min(0, ...L.map(b => b.x)), maxX = Math.max(width, ...L.map(b => b.x + b.w));
   const mid = (minX + maxX) / 2;
-  return { L, brady: { x: mid - 125, y: 0, w: 250, h: 64 }, ceo: { x: mid - 105, y: 110, w: 210, h: 60 }, NW, NH };
+  return { L, top: { x: mid - 125, y: 0, w: 250, h: 64 }, ceo: { x: mid - 105, y: 110, w: 210, h: 60 }, NW, NH };
 }
 function renderTeam() {
   mapTurn();
@@ -473,7 +512,7 @@ function renderTeam() {
   const icon = c => { const m = String(c.title || '').match(/^\s*(\p{Extended_Pictographic}️?)/u); return m ? `<span class="tme">${m[1]}</span>` : '<span class="compass"><i></i></span>'; };
   const name = c => esc(clean(c.title).replace(/^\s*\p{Extended_Pictographic}️?\s*/u, '').toUpperCase());
   const node = (c, b, cls, sub) => `<div role="button" class="tmnode ${cls} ${st(c)}${TM.sel === c.id ? ' sel' : ''}" data-id="${c.id}" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px">${cls === 'job' ? `<i class="dot ${D.work(c) ? 'work' : D.wait(c) ? 'need' : 'none'}"></i><span class="jt">${esc(clean(c.title))}</span><span class="tm2">${ago(c.updatedAt)}</span>` : `<div class="r1">${icon(c)}<b>${name(c)}</b>${D.wait(c) ? '<em class="wb">● 1</em>' : `<i class="sd ${st(c)}"></i>`}</div><div class="r2">${sub}</div>`}</div>`;
-  let html = `<div class="tmnode boss" style="left:${G.brady.x}px;top:${G.brady.y}px;width:${G.brady.w}px;height:${G.brady.h}px"><span class="bav">${esc((S.home?.owner || 'You')[0])}</span><div><b>${esc(S.home?.owner || 'You')}</b><small>👑 your CEO runs ${nMgr} managers</small></div></div>`;
+  let html = `<div class="tmnode boss" style="left:${G.top.x}px;top:${G.top.y}px;width:${G.top.w}px;height:${G.top.h}px"><span class="bav">${esc((S.home?.owner || 'You')[0])}</span><div><b>${esc(S.home?.owner || 'You')}</b><small>👑 your CEO runs ${nMgr} managers</small></div></div>`;
   if (D.ceo) html += node(D.ceo, G.ceo, 'ceo', '<span>runs the team · routes your asks</span>').replace(/<span class="(?:tme|compass)">.*?<\/span>/, '<span class="tme">👑</span>').replace(/<b>[^<]*<\/b>/, '<b>CEO</b>');
   for (const b of G.L) {
     html += `<div class="tmsec ${b.sd.hot}" data-sec="${esc(b.sd.s.id)}" style="left:${b.x}px;top:${b.y}px;width:${b.w}px;height:${b.h}px"><div class="tmst">${esc(b.sd.s.name.toUpperCase())} <small>${b.sd.mgrs.length}</small></div></div>`;
@@ -487,7 +526,7 @@ function renderTeam() {
   t.querySelector('.tmn').innerHTML = html;
   // stems
   const P = [], cx = G.ceo.x + G.ceo.w / 2, cy = G.ceo.y + G.ceo.h;
-  P.push([`M${G.brady.x + G.brady.w / 2} ${G.brady.y + G.brady.h}V${G.ceo.y}`, 'dash']);
+  P.push([`M${G.top.x + G.top.w / 2} ${G.top.y + G.top.h}V${G.ceo.y}`, 'dash']);
   for (const b of G.L) {
     const tx = b.x + 8, ty = b.y + 14, hot = b.sd.hot;
     P.push([`M${cx} ${cy}C${cx} ${cy + 60} ${tx} ${ty - 70} ${tx} ${ty}`, hot]);
@@ -505,7 +544,7 @@ function renderTeam() {
       }
     }
   }
-  const all = [G.brady, G.ceo, ...G.L], maxX = Math.max(...all.map(b => b.x + b.w)) + 40, maxY = Math.max(...all.map(b => b.y + b.h)) + 40, minX = Math.min(...all.map(b => b.x)) - 40;
+  const all = [G.top, G.ceo, ...G.L], maxX = Math.max(...all.map(b => b.x + b.w)) + 40, maxY = Math.max(...all.map(b => b.y + b.h)) + 40, minX = Math.min(...all.map(b => b.x)) - 40;
   const svg = t.querySelector('.tml');
   svg.setAttribute('viewBox', `${minX} -20 ${maxX - minX} ${maxY + 20}`); svg.style.left = minX + 'px'; svg.style.top = '-20px'; svg.style.width = (maxX - minX) + 'px'; svg.style.height = (maxY + 20) + 'px';
   svg.innerHTML = P.map(([d, c]) => `<path d="${d}" class="${c}"/>`).join('') + P.filter(p => p[1] === 'work').map(([d]) => `<path d="${d}" class="flow"/>`).join('');
@@ -879,7 +918,7 @@ function renderPageView() {
   v.innerHTML = `<div class="pvhead" style="--k:${k.k}"><span class="ki">${k.icon}</span><div class="pvtt"><div class="pvt">${esc(p.title.toUpperCase())}</div><div class="pvm"><b>${k.name}</b> · ${dayWord(p.at)}${p.from ? ' · ' + esc(p.from) : ''}${fresh ? ' <span class="pvnew">New</span>' : ''}${same.length > 1 ? (byChat ? ` · <button class="pvlist">${i + 1} of ${same.length} <svg viewBox="0 0 24 24" class="chv"><path d="M7 10l5 5 5-5"/></svg></button>` : ` · <button class="pvn" data-d="-1">‹</button> ${i + 1} of ${same.length} <button class="pvn" data-d="1">›</button>`) : ''}</div></div>
     <button class="pvdev" title="View and actions">${DEVI[pvDev]}<svg viewBox="0 0 24 24" class="chv"><path d="M7 10l5 5 5-5"/></svg></button><button class="pvx" title="Close">✕</button>
     ${pvMenu ? `<div class="pvmenu"><div class="pml">VIEW</div>${Object.entries(DEVS).map(([id, [n, d]]) => `<button data-dev="${id}">${DEVI[id]}<b>${n}</b><span>${d}</span>${pvDev === id ? '<i>✓</i>' : ''}</button>`).join('')}<div class="pmsep"></div>
-      <button data-a="browser">↗ Open in the browser</button>${p.chatId ? '<button data-a="chat">💬 Open its chat</button>' : ''}<button data-a="rename">✎ Rename</button></div>` : ''}</div>
+      <button data-a="browser">↗ Open in the browser</button><button data-a="copy">⧉ Copy link</button>${p.chatId ? '<button data-a="chat">💬 Open its chat</button>' : ''}<button data-a="rename">✎ Rename</button></div>` : ''}</div>
     <div class="pvbody">${dw ? `<div class="device ${pvDev}" style="--dw:${dw}px;--dh:${dh}px"><div class="dstat"><b>${clock(Date.now())}</b>${pvDev === 'phone' ? '<u></u>' : ''}<span><svg viewBox="0 0 24 12"><path d="M2 11V8M7 11V6M12 11V4M17 11V2"/></svg><svg viewBox="0 0 26 12"><rect x="1" y="1" width="20" height="10" rx="3"/><path d="M4 6h13" stroke-width="5"/></svg></span></div><div class="pvframe">${inner}</div></div>` : `<div class="pvframe">${inner}</div>`}</div>`;
   fitDevice();
   v.querySelector('.pvx').onclick = () => { pageOpen = null; renderPageView(); renderPages(); renderRail(); };
@@ -898,6 +937,7 @@ function renderPageView() {
     pvMenu = false; const a = b.dataset.a;
     if (a === 'browser') { if (onMac) await post('/api/openurl', { url: p.url }); else window.open(p.link ? p.url : p.phoneUrl, '_blank', 'noopener'); }
     if (a === 'chat') { pageOpen = null; renderPageView(); openChat(p.chatId); return; }
+    if (a === 'copy') toast(await hqCopy(p.url) ? 'Link copied' : 'Could not copy');
     if (a === 'rename') { const t = prompt('Rename page', p.title); if (t && t.trim()) { await post('/api/page/rename', { id: p.id, title: t.trim() }); p.title = t.trim(); await loadPages(); } }
     renderPageView();
   });
@@ -1145,6 +1185,71 @@ async function freshen(id) {
   const first = r.items.findIndex(i => S.items.some(x => x.key === i.key && i.kind !== 'older')), at = first < 0 ? -1 : S.items.findIndex(x => x.key === r.items[first].key);
   S.items = at > 0 ? S.items.slice(0, at).concat(r.items.slice(first)) : r.items; S.lastWord = r.lastWord; renderLog(); renderLastWord();
 }
+// files you attached show as pictures and named chips under your words, not as Mac paths
+const splitFiles = t => { const m = String(t || '').match(/(?:^|\n\n)Files I attached:\n((?:- .+(?:\n|$))+)/); return m ? { text: t.slice(0, m.index) + t.slice(m.index + m[0].length), files: m[1].trim().split('\n').map(x => x.slice(2).trim()) } : { text: t, files: [] }; };
+function filesEl(list) {
+  const w = document.createElement('div'); w.className = 'ufiles';
+  for (const p of list) {
+    const img = /\.(png|jpe?g|gif|webp|heic)$/i.test(p), el = document.createElement(img ? 'img' : 'span'), name = p.split('/').pop();
+    if (img) { el.src = mediaUrl(p); el.alt = name; el.loading = 'lazy'; el.onclick = () => window.PicView.open(el.src); el.onerror = () => { const c = document.createElement('span'); c.textContent = name; c.title = p; el.replaceWith(c); }; }
+    else { el.textContent = name; el.title = p; }
+    w.appendChild(el);
+  }
+  return w;
+}
+// what a step changed in a file, red and green like LOYA
+const edits = it => { const i = it.input || {}; return it.name === 'Edit' ? [[i.old_string, i.new_string]] : it.name === 'MultiEdit' ? (i.edits || []).map(e => [e.old_string, e.new_string]) : it.name === 'Write' ? [['', i.content]] : null; };
+const lines = t => t ? String(t).replace(/\n$/, '').split('\n') : [];
+function trimmed(a, b) { let s = 0, e = 0; while (s < a.length && s < b.length && a[s] === b[s]) s++; while (e < a.length - s && e < b.length - s && a[a.length - 1 - e] === b[b.length - 1 - e]) e++; return { head: a.slice(Math.max(0, s - 2), s), del: a.slice(s, a.length - e), add: b.slice(s, b.length - e), tail: a.slice(a.length - e, a.length - e + 2) }; }
+function diffCount(it) { const l = edits(it); if (!l) return null; let p = 0, m = 0; for (const [a, b] of l) { const d = trimmed(lines(a), lines(b)); p += d.add.length; m += d.del.length; } return [p, m]; }
+function diffHtml(it) {
+  const l = edits(it); if (!l) return '';
+  const row = (k, list) => list.slice(0, 80).map(x => `<span class="${k}">${esc(x.slice(0, 400)) || ' '}</span>`).join('') + (list.length > 80 ? `<span class="same">… ${list.length - 80} more lines</span>` : '');
+  return `<div class="dfp">${esc(String(it.input.file_path || ''))}</div>` + l.map(([a, b]) => { const d = trimmed(lines(a), lines(b)); return `<pre class="df">${row('same', d.head)}${row('del', d.del)}${row('add', d.add)}${row('same', d.tail)}</pre>`; }).join('');
+}
+// What changed (like LOYA): every file this chat wrote or edited, with its added and removed lines. From the messages on screen.
+function openChanges() {
+  if (!S.current) return;
+  const files = new Map();
+  for (const it of S.items) if (it.kind === 'tool' && !it.isError && edits(it) && it.input?.file_path) (files.get(it.input.file_path) || files.set(it.input.file_path, []).get(it.input.file_path)).push(it);
+  if (!files.size) return toast('No file changes in the messages on screen', 3000);
+  const list = [...files].sort((a, b) => (b[1].at(-1).at || 0) - (a[1].at(-1).at || 0));
+  const card = modal(`<div class="mh"><h3>What changed</h3><button class="mx" title="Close">×</button></div><p class="sub2">${list.length} file${list.length === 1 ? '' : 's'}${S.items.some(i => i.kind === 'older') ? '. Load older messages in the chat to include earlier changes.' : ''}</p><div class="chg">${list.map(([f, its], i) => {
+    const [a, d] = its.reduce((n, it) => { const c = diffCount(it); return [n[0] + c[0], n[1] + c[1]]; }, [0, 0]);
+    return `<details data-i="${i}"><summary><b>${esc(f.split('/').pop())}</b><small>${esc(f.split('/').slice(0, -1).join('/').replace(/^\/Users\/[^/]+/, '~'))}</small><span class="dfn"><b>+${a}</b> <i>−${d}</i></span></summary><div></div></details>`;
+  }).join('')}</div>`, 'chgm');
+  card.querySelector('.mx').onclick = closeModal;
+  card.querySelectorAll('details').forEach(el => el.ontoggle = () => { const box = el.lastElementChild; if (el.open && !box.childElementCount) box.innerHTML = list[+el.dataset.i][1].map(diffHtml).join(''); });
+}
+// a file named in a reply (`~/x/notes.md`, `server/app.js:12`) opens on a tap
+const FILE_PATH = /^(?:~\/|\/Users\/|[\w@.-]+\/)[^\n`<>|*?]*\.(?:md|markdown|txt|csv|tsv|json|jsonl|js|mjs|cjs|ts|tsx|jsx|py|sh|css|html|xml|yml|yaml|toml|log|srt|vtt|swift|sql|pdf)(?::\d+(?:-\d+)?)?$/i;
+function markPaths(d) {
+  d.querySelectorAll('code, a[href]').forEach(el => {
+    if (el.closest('pre')) return;
+    const raw = el.tagName === 'A' ? (() => { try { return decodeURIComponent(el.getAttribute('href')); } catch { return ''; } })() : el.textContent.trim();
+    if (!FILE_PATH.test(raw) || /^[a-z]+:\/\//i.test(raw)) return;
+    el.classList.add('fpath'); el.onclick = e => { e.preventDefault(); e.stopPropagation(); peekFile(raw.replace(/:\d+(-\d+)?$/, '')); };
+  });
+}
+async function peekFile(p) {
+  const q = `chat=${encodeURIComponent(S.current?.id || '')}&path=${encodeURIComponent(p)}`;
+  const f = await fetch('/api/peek?' + q).then(r => r.json()).catch(() => null);
+  if (!f || (!f.error && !f.name)) return toast("Can't open that yet");
+  if (f.error) return toast(f.error, 3000);
+  const body = f.pdf ? (isPhone() ? '<p class="sub2">PDFs open on the Mac for now.</p>' : `<iframe class="pkpdf" src="/api/peek?${esc(q)}&raw=1"></iframe>`) : /\.(md|markdown)$/i.test(f.name) ? `<div class="pkmd msg assistant">${md(f.text)}</div>` : `<pre class="pkpre">${esc(f.text)}</pre>`;
+  const m = modal(`<div class="mh"><h3>${esc(f.name)}</h3><button class="mx" title="Close">×</button></div><div class="pkbar"><span title="${esc(f.path)}">${esc(f.path.replace(/^\/Users\/[^/]+/, '~'))}</span><button class="pkcopy">Copy path</button></div>${body}${f.cut ? '<p class="sub2">Only the first 400 KB is shown.</p>' : ''}`, 'wide pkm');
+  m.querySelector('.mx').onclick = closeModal;
+  m.querySelector('.pkcopy').onclick = async e => { const b = e.currentTarget; if (!(await hqCopy(f.path))) return toast('Could not copy'); b.textContent = 'Copied'; };
+}
+// a Copy button on every block of code in a reply
+function codeCopies(d) {
+  d.querySelectorAll('pre').forEach(pre => {
+    const code = pre.querySelector('code'); if (!code || pre.parentElement?.classList.contains('cwrap')) return;
+    const w = document.createElement('div'); w.className = 'cwrap'; const b = document.createElement('button'); b.className = 'ccopy'; b.textContent = 'Copy';
+    b.onclick = async e => { e.stopPropagation(); if (!(await hqCopy(code.textContent.replace(/\n$/, '')))) return toast('Could not copy'); b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1400); };
+    pre.replaceWith(w); w.append(pre, b);
+  });
+}
 function itemEl(it) {
   const d = document.createElement('div');
   if (it.kind === 'user' && RELAY_RE.test(it.text)) return relayEl(it);
@@ -1153,17 +1258,25 @@ function itemEl(it) {
   if (it.kind === 'user' && it.img) { d.className = 'msg user pic'; d.innerHTML = `<img src="${esc(it.img)}" loading="lazy" alt="Picture you sent">`; d.firstChild.onclick = () => window.PicView.open(it.img); }
   else if (it.kind === 'user') {
     // notes from other chats ride along with your message: show yours, and fold theirs under it
-    const cut = it.text.search(/\n\n\[HQ (?:message|note|job) from /); d.className = 'msg user'; d.textContent = cut > 0 ? it.text.slice(0, cut) : it.text; Reply.bubble(d, it.key || it.at);
-    if (cut > 0) { const w = document.createElement('div'); w.className = 'withnotes'; w.append(d, relayEl({ text: it.text.slice(cut).trim() })); return w; }
+    const cut = it.text.search(/\n\n\[HQ (?:message|note|job) from /); d.className = 'msg user'; d.textContent = splitFiles(cut > 0 ? it.text.slice(0, cut) : it.text).text; Reply.bubble(d, it.key || it.at);
+    if (cut > 0) { const w = document.createElement('div'); w.className = 'withnotes'; const fl = splitFiles(it.text.slice(0, cut)).files; w.append(d, ...(fl.length ? [filesEl(fl)] : []), relayEl({ text: it.text.slice(cut).trim() })); return w; }
   }
-  else if (it.kind === 'assistant') { d.className = 'msg assistant'; d.innerHTML = md(it.text); Reply.cards(d); if (PR.replies !== 'words') enhance(d); Reply.tidy(d, it.key || it.at); }
+  else if (it.kind === 'assistant') { d.className = 'msg assistant'; d.innerHTML = md(it.text); Reply.cards(d); if (PR.replies !== 'words') enhance(d); Reply.tidy(d, it.key || it.at); codeCopies(d); markPaths(d); }
   else if (it.kind === 'auto') { d.className = 'autoy'; d.innerHTML = `<b>✓ Auto yes</b> · ${esc(it.text)}`; }
   else if (it.kind === 'thinking') { const t = document.createElement('details'); t.className = 'think'; t.innerHTML = `<summary>Thinking</summary><div>${esc(it.text)}</div>`; return t; }
-  else if (it.kind === 'system') { d.className = 'msg system'; d.textContent = it.text; }
+  else if (it.kind === 'system') {
+    d.className = 'msg system'; d.textContent = it.text;
+    // the newest thing is a failed reply: one tap sends your last message again
+    const last = it.err && S.items.at(-1) === it && S.items.findLast(x => x.kind === 'user' && !x.img && !RELAY_RE.test(x.text || ''));
+    if (last) { const b = document.createElement('button'); b.className = 'retry'; b.textContent = 'Try again'; b.onclick = async () => { b.disabled = true; await sendOrKeep({ chatId: S.current.id, text: last.text.split(/\n\n\[HQ (?:message|note|job) from /)[0], mid: Date.now() + '-' + Math.random() }); }; d.append(' ', b); }
+  }
   else if (it.kind === 'tool') {
     if (it.name === 'AskUserQuestion') return null;
     const det = document.createElement('details'); det.className = 'tool' + (it.isError ? ' err' : ''); if (it.key) det.dataset.key = it.key;
-    det.innerHTML = `<summary>${esc((it.isError ? "✕ Didn't work: " : '') + toolLabel(it.name, it.input))}</summary><pre>${esc(JSON.stringify(it.input, null, 2))}</pre>${it.result != null ? `<pre>${esc(it.result)}</pre>` : ''}`;
+    det.innerHTML = `<summary>${esc((it.isError ? "✕ Didn't work: " : '') + toolLabel(it.name, it.input))}</summary>${diffHtml(it) || `<pre>${esc(JSON.stringify(it.input, null, 2))}</pre>`}${it.result != null ? `<pre>${esc(it.result)}</pre>` : ''}`;
+    if (it.shots?.length) det.insertAdjacentHTML('beforeend', `<div class="tshots">${it.shots.map(u => `<img src="${esc(u)}" loading="lazy" alt="Screenshot from this step">`).join('')}</div>`);
+    if (it.shots?.length) { det.querySelector('summary').insertAdjacentHTML('beforeend', ' <span class="dfn">picture</span>'); det.querySelectorAll('.tshots img').forEach(im => { im.onclick = () => window.PicView.open(im.src); im.onerror = () => im.remove(); }); }
+    const df = diffCount(it); if (df) det.querySelector('summary').insertAdjacentHTML('beforeend', ` <span class="dfn"><b>+${df[0]}</b> <i>−${df[1]}</i></span>`);
     return det;
   }
   else if (it.kind === 'ask') return askEl(it);
@@ -1188,7 +1301,7 @@ function askEl(it) {
     ${P.pick ? `<div class="mypick"><b>My pick: ${P.pick === 'yes' ? 'Yes' : 'No'}</b>${P.pickWhy ? `<span>${esc(P.pickWhy)}</span>` : ''}</div>` : P.thinking ? '<div class="mypick wait"><span>Working out my pick…</span></div>' : ''}
     <div class="pops">${opts.map(([k, l, t]) => `<button class="pop ${P.pick === k ? 'rec' : ''}" data-a="${k}"><b>${esc(l)}${P.pick === k ? '<u>Recommended</u>' : ''}</b>${t ? `<small>${esc(t)}</small>` : ''}</button>`).join('')}
       <div class="pop own"><input placeholder="Something else: tell it what to do"></div></div>
-    <details class="pmx"><summary>Technical details</summary>${detail ? `<pre>${esc(detail)}</pre>` : ''}<button class="no al">Always say yes to this kind of step in this chat</button></details><div class="pkeys"><kbd>Esc</kbd> skip it · <kbd>⌘</kbd><kbd>↵</kbd> yes, do it</div>`;
+    <details class="pmx"><summary>Technical details</summary>${detail ? `<pre>${esc(detail)}</pre>` : ''}<button class="no al">Always say yes to ${it.tool === 'Bash' ? 'every Terminal command' : `every ${esc(String(it.tool).replace(/^mcp__.*__/, '').replace(/_/g, ' '))} step`} in this chat, without asking</button></details><div class="pkeys"><kbd>Esc</kbd> skip it · <kbd>⌘</kbd><kbd>↵</kbd> yes, do it</div>`;
   const say = b => { permDraft.delete(it.key); return post('/api/answer', { chatId: cid, key: it.key, ...b }); }, note = d.querySelector('input');
   d.querySelectorAll('[data-a]').forEach(b => b.onclick = () => { d.querySelectorAll('button').forEach(x => x.disabled = true); say(b.dataset.a === 'yes' ? { allow: true } : { allow: false, note: b.dataset.a === 'alt' ? P.instead.label : note.value.trim() }); });
   d.querySelector('.al').onclick = () => say({ allow: true, always: true });
@@ -1366,7 +1479,7 @@ function renderLog() {
       if (it.result == null || shown.some(x => x.kind === 'ask' && JSON.stringify(x.input?.questions) === JSON.stringify(it.input?.questions))) return;
       const ks = (it.input?.questions || []).map(q => qnorm(q.question));
       if (shown.slice(i + 1).some(x => x.kind === 'user' && ANSMSG.test(x.text || '') && answeredParts(x.text).some(y => ks.some(k => k && (qnorm(y.q).startsWith(k) || k.startsWith(qnorm(y.q))))))) return; // answered further down
-      flush(it.at); log.appendChild(askedEl(askedFrom(it))); return;
+      flush(it.at); log.appendChild(askedEl(askedFrom(it, shown.slice(i + 1)))); return;
     }
     flush(it.at);
     const el = (it.kind === 'user' && !it.img && ANSMSG.test(it.text || '') && answeredEl(it, shown.slice(0, i))) || itemEl(it); if (!el) return;
@@ -1378,7 +1491,7 @@ function renderLog() {
     // a reply another chat set off, not you: say so above it
     if (it.kind === 'assistant' && updFrom) { const u = document.createElement('div'); u.className = 'updfrom'; u.innerHTML = `An update from <b>${esc(short(updFrom, 40).toUpperCase())}</b>`; log.appendChild(u); updFrom = null; }
     log.appendChild(el);
-    if (it.kind === 'user' && !it.img && el.classList.contains('msg') && !RELAY_RE.test(it.text || '')) log.appendChild(userFoot(it));
+    if (it.kind === 'user' && !it.img && el.classList.contains('msg') && !RELAY_RE.test(it.text || '')) { const fl = splitFiles(it.text).files; if (fl.length) log.appendChild(filesEl(fl)); log.appendChild(userFoot(it)); }
     if (it.at && it.kind !== 'memory') prevAt = it.at;
   });
   Reply.latest(log);
@@ -1388,7 +1501,7 @@ function renderLog() {
   flush(working ? (S.live ? Date.now() : NOW) : 0);
   if (S.loading && view === 'chats' && !shown.length) log.innerHTML = '<div class="cshim"><i style="width:38%;margin-left:auto"></i><i style="width:82%"></i><i style="width:64%"></i><i style="width:71%"></i><i style="width:30%;margin-left:auto"></i><i style="width:76%"></i></div>';
   // what it is doing right now, as the last line of the chat
-  if (working && !S.live && !hadRun) { const w = document.createElement('div'); w.className = 'nowline'; w.innerHTML = `<span class="spark">${CLAUDE_MARK}</span><span class="doing">${{ thinking: 'Thinking', starting: 'Starting', queued: 'Waiting in line' }[S.status] || 'Working'}</span>${turnAt ? ` · <span data-tick="${turnAt}">${secsFmt(Date.now() - turnAt)}</span>` : ''}`; log.appendChild(w); }
+  if (working && !S.live && !hadRun) { const w = document.createElement('div'); w.className = 'nowline'; w.innerHTML = `<span class="spark">${CLAUDE_MARK}</span><span class="doing">${{ thinking: 'Thinking', starting: 'Starting', queued: S.current?.qpos ? `Waiting in line, #${S.current.qpos}` : 'Waiting in line' }[S.status] || 'Working'}</span>${S.status === 'queued' && S.current?.qpos ? `<button class="qnow" data-qnow>Start now</button>` : ''}${turnAt ? ` · <span data-tick="${turnAt}">${secsFmt(Date.now() - turnAt)}</span>` : ''}`; log.appendChild(w); }
   if (view === 'chats' && S.current) for (const k of kidAsks(S.current)) log.appendChild(k);
   if (S.live && view === 'chats' && PR.liveWords !== false) { const l = document.createElement('div'); l.className = 'msg assistant live'; l.innerHTML = md(S.live); Reply.cards(l); log.appendChild(l); }
   $('#empty').hidden = !!S.current || view !== 'chats';
@@ -1433,7 +1546,7 @@ function renderHead() {
   { const ph = isPhone() && view === 'chats' && !!c, tm = $('#tmenu'); document.documentElement.classList.toggle('phchat', ph); // phone chat header like LOYA
     if (ph && tm.parentNode !== $('#top')) $('#top').appendChild(tm); else if (!ph && tm.parentNode === $('#top')) $('#top .tline').appendChild(tm); }
   $('#tmenu').hidden = $('#tfolder').hidden = !(view === 'chats' && S.current);
-  $('#fpanel').hidden = !(view === 'chats' && S.current && store.get('hq.files')); $('#tfolder').classList.toggle('on', !$('#fpanel').hidden);
+  $('#fpanel').hidden = !(view === 'chats' && S.current && store.get('hq.files') === '1'); $('#tfolder').classList.toggle('on', !$('#fpanel').hidden);
   if (!$('#fpanel').hidden && fp.chat !== S.current.id) loadFiles(true);
   $('#title').textContent = view === 'decisions' ? 'Decisions' : view === 'skills' ? 'Skills' : view === 'tools' ? 'Tools' : view === 'seat' ? 'Details' : view === 'apps' ? 'Apps' : view === 'settings' ? (isPhone() && setOne() ? PANES.flatMap(p => p[1]).find(p => p[0] === setOne())?.[1] || 'Settings' : 'Settings') : view === 'team' ? 'Team' : view === 'network' ? 'Network' : view === 'pages' ? 'Pages' : c ? clean(c.title) : 'New chat';
   if (isPhone() && view === 'tools') $('#title').textContent = 'System'; toolDrop(); // like LOYA: System, with a Tools ⌄ pill (the owner 12-11)
@@ -1474,7 +1587,7 @@ async function open(id) {
   if (location.hash === '#/team') { view = 'team'; render(); return; }
   if (location.hash === '#/network') { view = 'network'; render(); loadNetwork(); return; }
   if (location.hash === '#/pages') { view = 'pages'; loadPages(); render(); return; }
-  if (location.hash === '#/decisions') { view = 'decisions'; render(); loadInbox(); return; }
+  if (location.hash === '#/decisions') { const was = view; view = 'decisions'; render(); if (was !== 'decisions') $('#scroll').scrollTop = 0; loadInbox(); return; } // the owner 12-14: it opened at the bottom
   if (location.hash === '#/skills') { view = 'skills'; render(); loadSkills(); return; }
   if (location.hash.startsWith('#/tools')) { view = 'tools'; toolTab = ['keys', 'connections'].includes(location.hash.split('/')[2]) ? location.hash.split('/')[2] : 'tools'; render(); loadTools(); return; }
   if (location.hash.startsWith('#/seat/')) { view = 'seat'; render(); loadSeat(location.hash.split('/')[2]); return; }
@@ -1494,7 +1607,7 @@ async function open(id) {
   if (!r?.chat) { location.hash = ''; return; }
   const same = quick && had && $('#log').childElementCount && had.items.length === r.items.length && JSON.stringify(had.items.at(-1)) === JSON.stringify(r.items.at(-1)) && !r.live && S.status === r.status;
   const sc0 = $('#scroll'), low = sc0.scrollHeight - sc0.scrollTop - sc0.clientHeight < 80;
-  S.current = { ...r.chat, ...(S.chats.find(c => c.id === id) || {}) }; S.items = r.items; S.live = r.live; S.status = r.status; S.lastWord = r.lastWord; lwOpen = false;
+  S.current = { ...r.chat, ...(S.chats.find(c => c.id === id) || {}) }; S.items = r.items; S.live = r.live; S.status = r.status; S.lastWord = r.lastWord; lwOpen = false; heldSoon();
   seen[id] = Date.now(); saveSeen(); post('/api/opened', { chatId: id });
   const owner = S.current.id === ceoChat()?.id ? null : secOfProject(S.current.project);
   if (owner && owner.id !== sec) { sec = owner.id; store.set('hq.sec', sec); }
@@ -1517,9 +1630,36 @@ window.addEventListener('hashchange', route);
 window.addEventListener('hashchange', () => store.set('hq.last', location.hash));
 
 // ---------- live updates ----------
+// messages waiting their turn sit above the box, each with Send now, Edit and Remove
+let heldT = 0;
+const heldSoon = () => { clearTimeout(heldT); heldT = setTimeout(loadHeld, 250); };
+async function loadHeld() {
+  const id = view === 'chats' && S.current?.id;
+  const r = id ? await post('/api/held', { chatId: id }).catch(() => null) : null;
+  if (S.current?.id !== id && id) return;
+  drawHeld(id, r?.list || []);
+}
+function drawHeld(id, list) {
+  let bar = $('#heldbar'); if (!list.length) return bar?.remove();
+  if (!bar) { bar = document.createElement('div'); bar.id = 'heldbar'; $('#composer').prepend(bar); }
+  bar.innerHTML = list.map((t, i) => `<div class="hq1" data-i="${i}"><em>Next</em><span>${esc(short(splitFiles(t).text || 'Files', 120))}</span><button data-op="now">Send now</button><button data-op="edit">Edit</button><button data-op="remove" title="Remove" aria-label="Remove">×</button></div>`).join('');
+  bar.querySelectorAll('button').forEach(b => b.onclick = async () => {
+    const i = +b.closest('.hq1').dataset.i, text = list[i], op = b.dataset.op;
+    bar.querySelectorAll('button').forEach(x => x.disabled = true);
+    const r = await post('/api/held', { chatId: id, op: op === 'now' ? 'now' : 'remove', i, text }).catch(() => null);
+    if (!r) { toast("Can't reach your Mac"); return loadHeld(); }
+    if (!r.ok) toast('That one already went in', 2500);
+    else if (op !== 'now') { const k = S.items.findLastIndex(x => x.kind === 'user' && x.text === text); if (k >= 0) { S.items.splice(k, S.items[k + 1]?.kind === 'system' && S.items[k + 1].quiet ? 2 : 1); renderLog(); } if (op === 'edit') { boxSet(id, boxGet(id).trim() ? boxGet(id) + '\n\n' + text : text); input.focus(); } }
+    drawHeld(id, r.list);
+  });
+}
 function connect() {
   const es = new EventSource('/api/stream');
+  window.hqStream = es;
+  // a blip (HQ restarting takes a second) says nothing; 3 seconds without the stream says so
+  es.addEventListener('error', () => { clearTimeout(netT); netT = setTimeout(async () => { if (window.hqStream !== es || es.readyState === 1) return; netSay(true); if (es.readyState === 2 && await probe()) connect(); else if (es.readyState === 2) es.dispatchEvent(new Event('error')); }, 3000); });
   es.addEventListener('hello', async e => {
+    clearTimeout(netT); netSay(false); setTimeout(flushOutbox, 0);
     const h = JSON.parse(e.data);
     Object.assign(S, { chats: norm(h.chats), projects: h.projects, models: h.models, voice: h.voice, home: h.home || {} });
     if (window.hqSetup) hqSetup.check(h);
@@ -1534,7 +1674,8 @@ function connect() {
     if (!window._launched) {
       window._launched = true;
       const o = PR.openOnLaunch, last = store.get('hq.last');
-      if (!location.hash) { if (o === 'ceo' && ceoChat()) location.hash = '#/c/' + ceoChat().id; else if (o === 'decisions') location.hash = '#/decisions'; else if (o === 'last' && last) location.hash = last; }
+      if (!location.hash && isPhone() && PR.phoneOpen && PR.phoneOpen !== 'chats') { if (PR.phoneOpen === 'needs') setTimeout(() => { $('#needs').hidden = false; renderNeeds(); }, 600); else location.hash = '#/' + PR.phoneOpen; }
+      if (!location.hash && !isPhone()) { if (o === 'ceo' && ceoChat()) location.hash = '#/c/' + ceoChat().id; else if (o === 'decisions') location.hash = '#/decisions'; else if (o === 'last' && last) location.hash = last; }
     }
     route(); loadNeeds(); loadPages(); loadAsks();
   });
@@ -1549,9 +1690,11 @@ function connect() {
   es.addEventListener('asks', e => { S.asks = JSON.parse(e.data); renderAsks(); clearTimeout(window._nt); window._nt = setTimeout(loadNeeds, 300); });
   es.addEventListener('sections', e => { S.sections = JSON.parse(e.data); renderRail(); renderSide(); });
   es.addEventListener('chats', e => {
+    const was = Object.fromEntries((S.chats || []).map(c => [c.id, c.l]));
     S.chats = norm(JSON.parse(e.data));
+    for (const c of S.chats) { const w = was[c.id]; if (w !== 'work' || c.l === 'work') continue; hqSound(c.l === 'you' ? 'needs' : c.err || c.error ? 'error' : 'done'); break; }
     if (S.current) { const c = S.chats.find(x => x.id === S.current.id); if (c) { const moved = c.updatedAt > (S.current.updatedAt || 0) || c.l === 'work'; S.current = { ...S.current, ...c }; seen[c.id] = Date.now(); if (moved && S.status === 'idle' && view === 'chats') freshen(c.id); } }
-    renderRail(); renderSide(); renderHead(); if (view === 'team') renderTeam();
+    renderRail(); renderSide(); renderHead(); heldSoon(); if (view === 'team') renderTeam(); renderPower(); window._qdraw?.();
     clearTimeout(window._nt); window._nt = setTimeout(loadNeeds, 300);
     clearTimeout(window._na); window._na = setTimeout(loadArchived, 800);
   });
@@ -1560,10 +1703,10 @@ function connect() {
     if (chatId !== S.current?.id) return;
     const i = S.items.findIndex(x => x.key === item.key);
     if (i >= 0) S.items[i] = item; else { S.items.push(item); if (item.kind === 'assistant') { speak(item.text); S.lastWord = { text: item.text, at: item.at }; } }
-    renderLog();
+    renderLog(); if (item.kind === 'system') heldSoon();
   });
   es.addEventListener('delta', e => { const { chatId, text } = JSON.parse(e.data); if (chatId !== S.current?.id) return; S.live = text; renderLog(); renderLastWord(); });
-  es.addEventListener('status', e => { const { chatId, status } = JSON.parse(e.data); if (chatId !== S.current?.id) return; const was = S.status; S.status = status; renderHead(); if (was !== status) renderLog(); });
+  es.addEventListener('status', e => { const { chatId, status } = JSON.parse(e.data); if (chatId !== S.current?.id) return; const was = S.status; S.status = status; renderHead(); heldSoon(); if (was !== status) renderLog(); });
   es.addEventListener('inbox', () => { clearTimeout(window._ib); window._ib = setTimeout(loadInbox, 200); });
   es.addEventListener('power', e => { PWR = JSON.parse(e.data); renderPower(); if (PWR.ask) askPower(); });
   es.addEventListener('auth', e => { const on = JSON.parse(e.data).signedIn; $('#auth').hidden = on; hqSetup.onAuth(on); });
@@ -1574,7 +1717,15 @@ function connect() {
   es.addEventListener('notice', e => toast(JSON.parse(e.data).text, 6000));
   es.addEventListener('usage', e => setRing(JSON.parse(e.data)));
 }
-setInterval(loadNeeds, 15000);
+setInterval(() => document.hidden || loadNeeds(), 15000); // a hidden window skips the check and catches up when it is shown
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadNeeds(); });
+addEventListener('offline', () => netSay(true));
+// back from the background: check the Mac is there and the stream is alive (phones drop it quietly)
+document.addEventListener('visibilitychange', async () => {
+  if (document.visibilityState !== 'visible' || !window.hqStream) return;
+  if (!await probe()) return netSay(true);
+  flushOutbox(); if (window.hqStream.readyState === 2 || netDown) { window.hqStream.close(); connect(); }
+});
 setInterval(() => { if (S.current && view === 'chats' && S.current.l === 'work') freshen(S.current.id); }, 8000);
 setInterval(() => view === 'pages' || loadPages(), 120000);
 
@@ -1587,6 +1738,7 @@ const boxGet = ch => ch === draftFor ? input.value : (DRAFTS[ch] || '');
 function boxSet(ch, v) { if (ch === draftFor) { input.value = v; grow(); input.scrollTop = 1e9; try { sendState(); } catch {} } if (v.trim()) DRAFTS[ch] = v; else delete DRAFTS[ch]; saveDrafts(); }
 function syncDraft(id) {
   id = id || ''; if (draftFor === id) return;
+  swapFiles(id); $('#heldbar')?.remove(); heldSoon();
   if (draftFor !== null) { if (dict) { if (dict.native) micDown(); else stopTake(); } if (input.value.trim()) DRAFTS[draftFor] = input.value; else delete DRAFTS[draftFor]; saveDrafts(); }
   draftFor = id; input.value = DRAFTS[id] || ''; try { grow(); sendState(); } catch {}
 }
@@ -1595,7 +1747,68 @@ const grow = () => { input.style.height = 'auto'; input.style.height = input.scr
 input.addEventListener('input', grow);
 const sendState = () => $('#composer .box').classList.toggle('empty', !input.value.trim() && !$('#files').children.length);
 input.addEventListener('input', sendState); new MutationObserver(sendState).observe($('#files'), { childList: true }); setInterval(sendState, 400);
+// type "/" for the chat actions and your skills (like LOYA); Up in an empty box pulls a waiting message back to change it
+let slashSkills = null, slashSel = 0;
+const slashActs = () => [
+  ['new', 'Start a new chat', () => go('')],
+  ...(S.current ? [['stop', 'Stop the reply', () => post('/api/stop', { chatId: S.current.id })], ['rename', 'Rename this chat', () => $('#title').ondblclick()],
+    ['changes', 'Files this chat changed', () => openChanges()], ['done', S.current.done ? 'Undo done' : 'Mark this chat done', () => post('/api/done', { chatId: S.current.id, done: !S.current.done })], ['archive', 'Archive this chat', () => post('/api/archive', { chatId: S.current.id }).then(() => go(''))]] : []),
+  ['routines', 'Jobs that run on a clock', () => openRoutines()], ['search', 'Search everything', () => openSearch()],
+  // model and effort, the same choices as under the box
+  ...[...$('#model').options].map(o => ['model:' + o.text.trim().toLowerCase().replace(/[^\w.]+/g, '-'), `Use ${o.text.trim()}`, () => { $('#model').value = o.value; $('#model').dispatchEvent(new Event('change')); toast(`Model: ${o.text.trim()}`); }]),
+  ...(S.current ? [...$('#effort').options].filter(o => o.value).map(o => ['effort:' + o.value, `Think ${o.text.trim().toLowerCase()}`, () => { $('#effort').value = o.value; $('#effort').dispatchEvent(new Event('change')); }]) : []),
+].map(([name, note, run]) => ({ name, note, run }));
+function slashClose() { $('#slash')?.remove(); }
+function slashDraw() {
+  const m = input.value.match(/^\/([\w:.-]*)$/); if (!m) return atDraw();
+  if (slashSkills === null) { slashSkills = []; fetch('/api/skills').then(r => r.json()).then(d => { slashSkills = (d.skills || []).filter(x => x.on !== false); slashDraw(); }).catch(() => { slashSkills = null; }); }
+  const q = m[1].toLowerCase(), skills = (slashSkills || []).slice().sort((a, b) => (b.uses || 0) - (a.uses || 0)).map(x => ({ name: x.name, note: String(x.description || '').slice(0, 90), skill: true }));
+  const list = [...slashActs(), ...skills].filter(x => x.name.toLowerCase().includes(q)).sort((a, b) => b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q)).slice(0, q ? 12 : 30);
+  if (!list.length) return slashClose();
+  slashSel = Math.min(slashSel, list.length - 1);
+  let box = $('#slash'); if (!box) { box = document.createElement('div'); box.id = 'slash'; $('#composer').prepend(box); }
+  box.innerHTML = list.map((x, i) => `<button class="${i === slashSel ? 'on' : ''}" data-i="${i}"><b>/${esc(x.name)}</b><span>${x.skill ? 'Skill · ' : ''}${esc(x.note)}</span></button>`).join('');
+  box.pick = i => { const x = list[i]; if (!x) return; slashClose(); input.value = x.skill ? `/${x.name} ` : ''; input.dispatchEvent(new Event('input')); if (x.skill) input.focus(); else x.run(); };
+  box.querySelectorAll('button').forEach(b => { b.onmousedown = e => e.preventDefault(); b.onclick = () => box.pick(+b.dataset.i); });
+  box.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+}
+// "@" picks a file from this chat's folder (like LOYA): the path goes into your message
+const atDirs = new Map();
+async function atDraw() {
+  const at = input.selectionStart, m = input.value.slice(0, at).match(/(^|\s)@([^\s@]*)$/);
+  if (!m || !S.current || view !== 'chats') return slashClose();
+  const id = S.current.id, typed = m[2], cut = typed.lastIndexOf('/') + 1, dir = typed.slice(0, cut), q = typed.slice(cut).toLowerCase(), k = id + ':' + dir;
+  if (!atDirs.has(k) || Date.now() - atDirs.get(k).at > 15000) { const r = await fget(`/api/files?chat=${encodeURIComponent(id)}&rel=${encodeURIComponent(dir)}`).catch(() => null); atDirs.set(k, { at: Date.now(), items: r?.items || [] }); }
+  if (S.current?.id !== id || input.selectionStart !== at || input.value.slice(0, at).slice(-typed.length - 1) !== '@' + typed) return;
+  const list = atDirs.get(k).items.filter(x => x.name.toLowerCase().includes(q) && (q.startsWith('.') || !x.name.startsWith('.'))).sort((a, b) => b.name.toLowerCase().startsWith(q) - a.name.toLowerCase().startsWith(q) || b.at - a.at).slice(0, 12);
+  if (!list.length) return slashClose();
+  slashSel = Math.min(slashSel, list.length - 1);
+  let box = $('#slash'); if (!box) { box = document.createElement('div'); box.id = 'slash'; $('#composer').prepend(box); }
+  box.innerHTML = list.map((x, i) => `<button class="${i === slashSel ? 'on' : ''}" data-i="${i}"><b>${esc(x.name)}${x.dir ? '/' : ''}</b><span>${x.dir ? 'Folder' : esc(dir || 'This folder')}</span></button>`).join('');
+  box.pick = i => {
+    const x = list[i]; if (!x) return; slashClose();
+    const start = at - typed.length, put = dir + x.name + (x.dir ? '/' : ' ');
+    input.value = input.value.slice(0, start) + put + input.value.slice(at); input.focus(); input.setSelectionRange(start + put.length, start + put.length);
+    input.dispatchEvent(new Event('input'));
+  };
+  box.querySelectorAll('button').forEach(b => { b.onmousedown = e => e.preventDefault(); b.onclick = () => box.pick(+b.dataset.i); });
+  box.querySelector('.on')?.scrollIntoView({ block: 'nearest' });
+}
+input.addEventListener('input', () => { slashSel = 0; slashDraw(); });
+input.addEventListener('blur', () => setTimeout(slashClose, 200));
 input.addEventListener('keydown', e => {
+  const box = $('#slash');
+  if (box && !e.isComposing) {
+    const n = box.children.length;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); slashSel = (slashSel + (e.key === 'ArrowDown' ? 1 : -1) + n) % n; return slashDraw(); }
+    if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) { e.preventDefault(); e.stopImmediatePropagation(); return box.pick(slashSel); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); return slashClose(); }
+  }
+  if (e.key === 'ArrowUp' && !input.value) { const b = [...$$('#heldbar [data-op="edit"]')].pop(); if (b) { e.preventDefault(); b.click(); } }
+});
+input.addEventListener('keydown', e => {
+  // Esc while a reply is running stops it (like the stop button)
+  if (e.key === 'Escape' && !e.isComposing && S.current && !dict && S.status === 'working' && !S.items.some(i => i.kind === 'ask' && !i.answered) && !$('#srch, #modal, #pick, #ctx, .popl')) { e.preventDefault(); post('/api/stop', { chatId: S.current.id }); return; }
   if (e.key !== 'Enter' || e.isComposing) return;
   const now = PR.sendKey !== 'cmd' && (e.metaKey || e.ctrlKey) && $('#composer .box').classList.contains('working');
   const go = PR.sendKey === 'cmd' ? (e.metaKey || e.ctrlKey) : (!e.shiftKey && !e.metaKey && !e.ctrlKey);
@@ -1612,11 +1825,14 @@ document.addEventListener('keydown', e => {
 // ---------- questions: one at a time, numbered answers, Skip and Submit ----------
 const SKIPPED = 'Skipped for now';
 const qcards = new Map(); // what is picked so far, kept while the chat redraws around it
+const QSAVED = jget('hq.picks', {}); // and over a reload
+const keepPicks = (k, c) => { if (c.a.some(x => x.picks.length || x.own || x.done)) QSAVED[k] = { i: c.i, a: c.a, at: Date.now() }; else delete QSAVED[k]; for (const [x, v] of Object.entries(QSAVED)) if (Date.now() - v.at > 7 * 864e5) delete QSAVED[x]; store.set('hq.picks', JSON.stringify(QSAVED)); };
 function questionEl(it, forChat) {
   const cid = forChat || S.current?.id, k = `${cid}:${it.key}`; let c = qcards.get(k);
   if (!c) {
     c = { it, chatId: cid, i: 0, a: (it.input?.questions || []).map(() => ({ picks: [], own: '', other: false, done: false, skip: false })), el: document.createElement('div') };
-    c.el.className = 'askq'; qcards.set(k, c); drawQ(c);
+    if (QSAVED[k]?.a?.length === c.a.length) { c.a = QSAVED[k].a; c.i = QSAVED[k].i; }
+    c.el.className = 'askq'; c.el.addEventListener('input', () => setTimeout(() => keepPicks(k, c), 0)); qcards.set(k, c); drawQ(c);
     if (!isPhone() && document.activeElement === input && !input.value) input.blur(); // so the number keys answer it
   }
   return c.el;
@@ -1628,6 +1844,7 @@ function qSplit(t) { const L = String(t || '').split('\n'), i = L.findIndex(l =>
 const qWords = t => qSplit(t).text.split(/ (?=(?:vs|num|chips|bar|list): )/)[0];
 function drawQ(c, focusOwn) {
   const qs = c.it.input?.questions || [], q = qs[c.i], a = c.a[c.i], el = c.el; if (!q) return;
+  keepPicks(`${c.chatId}:${c.it.key}`, c);
   const left = c.a.filter(x => !x.done).length, opts = q.options || [], last = c.a.every((x, j) => j === c.i || x.done);
   const { text: qt, viz } = qSplit(q.question), vz = viz && window.Reply?.card?.(viz);
   el.innerHTML = `<button class="aqn"${c.shut ? '' : ' hidden'} title="Open the questions">${left === 1 ? '1 question' : `${left} questions`} waiting on you</button>
@@ -1640,6 +1857,14 @@ function drawQ(c, focusOwn) {
         <div class="aqr own${a.other ? ' on' : ''}"><i>${opts.length + 1}</i><span><b>Other</b><textarea rows="1" placeholder="Type something else"></textarea></span><button class="aqclip" title="Add a file"><svg viewBox="0 0 24 24"><path d="M20 11.5l-8.2 8.2a5 5 0 01-7-7L13 4.5a3.3 3.3 0 014.7 4.7l-8.3 8.3a1.7 1.7 0 01-2.4-2.4l7.6-7.6"/></svg></button></div></div>
       <div class="aqf"><span class="aqk"><kbd>↑</kbd><kbd>↓</kbd> move${PR.numKeysAnswer ? ` · <kbd>1</kbd> to <kbd>${opts.length + 1}</kbd> pick` : ''}</span><em class="aqe"></em><button class="aqs">Skip</button><button class="aqgo"${qReady(a) ? '' : ' disabled'}>${last ? 'Submit' : 'Next'}</button></div></div>`;
   if (vz) el.querySelector('.aqviz').append(vz); else el.querySelector('.aqviz').remove();
+  // an option can carry a preview (a mockup or sample): it shows under the choices for the one you point at or picked
+  if (opts.some(o => o.preview)) {
+    const pv = document.createElement('pre'); pv.className = 'aqpre'; el.querySelector('.aqo').after(pv);
+    const show = o => { pv.textContent = o?.preview || ''; pv.hidden = !o?.preview; };
+    const picked = () => opts.find(o => a.picks.includes(o.label)) || opts.find(o => o.preview);
+    show(picked());
+    el.querySelectorAll('[data-o]').forEach(b => { b.onpointerenter = b.onfocus = () => show(opts[+b.dataset.o]); b.onpointerleave = () => show(picked()); });
+  }
   el.querySelectorAll('[data-step]').forEach(b => b.onclick = () => { const n = c.i + +b.dataset.step; if (n >= 0 && n < qs.length) { c.i = n; drawQ(c); } });
   const own = el.querySelector('.own textarea'), goB = el.querySelector('.aqgo');
   own.value = a.own;
@@ -1697,7 +1922,7 @@ function askedEl(it) {
   const said = q => it.answers?.[q.question] ?? (qs.length === 1 ? it.answer : (q.options || []).filter(o => String(it.answer || '').includes(o.label)).map(o => o.label).join(', '));
   if (no || typed || skip) {
     d.className = 'asked';
-    d.innerHTML = `<div class="adh"><i>?</i>ASKED ${qs.length === 1 ? 'A QUESTION' : qs.length + ' QUESTIONS'}<em>${no ? 'No answer' : typed ? 'You typed a reply' : 'Skipped'}</em></div>` + qs.map(q => `<div class="adq">${q.header ? `<u>${esc(q.header)}</u>` : ''}<span>${esc(qWords(q.question))}</span><div>${(q.options || []).map(o => `<s>${esc(o.label)}</s>`).join('')}</div></div>`).join('');
+    d.innerHTML = `<div class="adh"><i>?</i>ASKED ${qs.length === 1 ? 'A QUESTION' : qs.length + ' QUESTIONS'}<em>${no ? 'No answer' : typed ? 'You typed a reply' : 'Skipped'}</em></div>` + qs.map(q => `<div class="adq">${q.header ? `<u>${esc(q.header)}</u>` : ''}<span>${esc(qWords(q.question))}</span>${(q.options || []).length ? `<small class="adold">Closed. It offered: ${(q.options || []).map(o => esc(o.label.replace(/\s*\(recommended\)/i, ''))).join(' · ')}</small>` : ''}</div>`).join(''); // no option chips: they looked like it was still asking (the owner 12-13)
     return d;
   }
   d.className = 'ansd';
@@ -1719,10 +1944,14 @@ function answeredEl(it, past) {
   return askedEl({ input: { questions }, answers, answer: parts.map(x => x.a).join(', '), at: it.at });
 }
 // the same thing read back from the chat's saved history
-function askedFrom(t) {
+function askedFrom(t, later = []) {
   const qs = t.input?.questions || [], r = String(t.result || ''), answers = {};
   for (const q of qs) { const k = `"${q.question}"="`, i = r.indexOf(k); if (i < 0) continue; const rest = r.slice(i + k.length), m = rest.match(/"(?=[,.]? ?(?:"|You can|selected|notes|user notes|$)|\.)/); answers[q.question] = rest.slice(0, m ? m.index : 200); }
-  return Object.keys(answers).length ? { input: t.input, answers, answer: Object.values(answers).join(', '), at: t.at } : { input: t.input, answer: 'expired' };
+  if (Object.keys(answers).length) return { input: t.input, answers, answer: Object.values(answers).join(', '), at: t.at };
+  // not tapped here, but the same choice was made on its Decisions card further down: that answered it
+  const ok = s => String(s || '').replace(/\s*\(recommended\)/i, '').trim().toLowerCase();
+  if (qs.length === 1) for (const x of later) { const m = x.kind === 'user' && String(x.text || '').match(/^\[From HQ Decisions\] .*? chose "([^"]+)"/); const o = m && (qs[0].options || []).find(o => ok(o.label) === ok(m[1])); if (o) return { input: t.input, answers: { [qs[0].question]: o.label }, answer: o.label, at: x.at }; }
+  return { input: t.input, answer: /typed a message instead/.test(r) ? 'typed' : 'expired', typed: /typed a message instead/.test(r) };
 }
 // arrows, numbers and Enter answer the open question
 const openQ = () => { const it = view === 'chats' && S.items.findLast?.(x => x.kind === 'ask' && !x.answered); return it && it.tool === 'AskUserQuestion' ? qcards.get(`${S.current?.id}:${it.key}`) : null; };
@@ -1767,13 +1996,36 @@ async function sendNow(now) {
   while (voiceWait) await voiceWait; // the last words you said go in before it sends
   let text = input.value.trim(); if (!text && !attached.length) return;
   if (attached.length) { text = (text || 'Look at these files.') + '\n\nFiles I attached:\n' + attached.map(f => '- ' + f.path).join('\n'); attached = []; renderFiles(); }
+  hqSound('send');
   input.value = ''; grow(); store.set('hq.take', ''); delete DRAFTS[draftFor ?? '']; store.set('hq.drafts', JSON.stringify(DRAFTS));
-  if (S.current) { if (S.current.done) post('/api/done', { chatId: S.current.id, done: false }); await post('/api/send', { chatId: S.current.id, text, ...(now === true ? { now: true } : {}) }); }
+  if (S.current) { if (S.current.done) post('/api/done', { chatId: S.current.id, done: false }).catch(() => {}); await sendOrKeep({ chatId: S.current.id, text, mid: crypto.randomUUID ? crypto.randomUUID() : Date.now() + '-' + Math.random(), ...(now === true ? { now: true } : {}) }); }
   else {
-    const r = await post('/api/new', { project: $('#project').value, model: $('#model').value, text });
-    if (r.chat) openChat(r.chat.id);
+    let r = null; try { r = await post('/api/new', { project: $('#project').value, model: $('#model').value, text }); } catch { boxSet(draftFor ?? '', text); toast("Can't reach your Mac. Your words are still in the box.", 4000); netSay(true); }
+    if (r?.chat) openChat(r.chat.id);
   }
 }
+// a message that can't reach the Mac is kept (also over a reload) and goes by itself when it is back
+let OUTBOX = jget('hq.outbox', []), flushing = false;
+const saveOutbox = () => { store.set('hq.outbox', JSON.stringify(OUTBOX)); netSay(); };
+async function sendOrKeep(m) {
+  if (!OUTBOX.length) { try { await post('/api/send', m); return; } catch {} }
+  OUTBOX.push(m); saveOutbox(); netSay(true); flushOutbox();
+}
+async function flushOutbox() {
+  if (flushing || !OUTBOX.length) return; flushing = true;
+  try { while (OUTBOX.length) { await post('/api/send', OUTBOX[0]); OUTBOX.shift(); saveOutbox(); } netSay(false); } catch {}
+  flushing = false;
+}
+setInterval(flushOutbox, 4000);
+// the bar that says the Mac can't be reached (without it a quiet chat looks like nothing is happening)
+let netDown = false, netT = 0;
+function netSay(down) {
+  if (down !== undefined) netDown = down;
+  let el = $('#netbar'); if (!el) { el = document.createElement('div'); el.id = 'netbar'; el.hidden = true; document.body.appendChild(el); }
+  const n = OUTBOX.length; el.hidden = !netDown && !n;
+  el.textContent = (netDown ? "Can't reach your Mac. Trying again" : 'Back') + (n ? `. ${n} message${n > 1 ? 's' : ''} will go when it's back` : '');
+}
+const probe = () => fetch('/api/account', { cache: 'no-store', signal: AbortSignal.timeout(6000) }).then(r => r.ok, () => false);
 
 // ---------- hover names (custom tooltip, shows in the Mac app too) and glass that follows the mouse ----------
 const tip = document.createElement('div'); tip.id = 'tip'; document.body.appendChild(tip);
@@ -2101,7 +2353,14 @@ function suWireBtns(el) { el.querySelectorAll('[data-next]').forEach(b => b.oncl
 
 // ---------- composer: attach files, folder, model, usage ring ----------
 let attached = [], USE = null;
+// files you added but have not sent stay with their chat, like the typed words, also over a reload
+const FILES = {};
+// unsent files have their own name: they used to share 'hq.files' with the Files panel switch, which popped the panel open on every chat
+try { for (const [k, v] of Object.entries(jget('hq.unsent', null) || jget('hq.files', {}))) FILES[k] = v.map(f => ({ ...f, url: /^image\//.test(f.type) ? mediaUrl(f.path) : '' })); } catch {}
+const saveFiles = () => store.set('hq.unsent', JSON.stringify(Object.fromEntries(Object.entries(FILES).map(([k, v]) => [k, v.filter(f => f.path).map(({ name, type, size, path }) => ({ name, type, size, path }))]).filter(([, v]) => v.length))));
+function swapFiles(id) { if (draftFor !== null) FILES[draftFor] = attached; attached = FILES[id] || []; try { saveFiles(); renderFiles(); } catch {} }
 function renderFiles() {
+  if (draftFor !== null) { FILES[draftFor] = attached; saveFiles(); }
   const box = $('#files'); box.hidden = !attached.length;
   box.innerHTML = attached.map((f, i) => `<span class="fchip${f.up ? ' up' : ''}">${/^image\//.test(f.type) && f.url ? `<img src="${f.url}">` : '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/></svg>'}<b>${esc(f.name)}</b>${f.size ? `<em class="fsz">${fsize(f.size)}</em>` : ''}<button data-rmf="${i}" title="Remove">×</button></span>`).join('');
   box.querySelectorAll('[data-rmf]').forEach(b => b.onclick = () => { attached.splice(+b.dataset.rmf, 1); renderFiles(); });
@@ -2109,11 +2368,12 @@ function renderFiles() {
 async function addFiles(list) {
   for (const file of list) {
     const f = { name: file.name, type: file.type, size: file.size, up: true, url: /^image\//.test(file.type) ? URL.createObjectURL(file) : '' };
+    const own = draftFor ?? '', drop = () => { if ((draftFor ?? '') === own) attached = attached.filter(x => x !== f); else FILES[own] = (FILES[own] || []).filter(x => x !== f); };
     attached.push(f); renderFiles();
     try {
       const r = await fetch('/api/upload?name=' + encodeURIComponent(file.name), { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/octet-stream' }, body: file }).then(x => x.json());
-      if (r.path) { f.path = r.path; f.up = false; } else { attached = attached.filter(x => x !== f); toast(r.error || 'That file did not upload'); }
-    } catch { attached = attached.filter(x => x !== f); toast('That file did not upload'); }
+      if (r.path) { f.path = r.path; f.up = false; } else { drop(); toast(r.error || 'That file did not upload'); }
+    } catch { drop(); toast('That file did not upload'); }
     renderFiles();
   }
 }
@@ -2220,12 +2480,41 @@ $('#reccancel').onclick = e => { e.preventDefault(); const t = dict; if (!t) ret
 const dictWords = () => [...new Set([S.home?.owner, ...(S.home?.words || []), 'HQ', 'Claude', 'Loya', ...S.projects.map(p => p.name), ...S.sections.map(x => x.name), ...S.chats.filter(c => c.seat).map(c => clean(c.title))])].slice(0, 100);
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const vpost = (p, body) => fetch('/api/voice/' + p, { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/octet-stream' }, body, signal: AbortSignal.timeout(120000) }).then(r => r.json());
+// words you said while the Mac couldn't be reached stay on this device until the Mac has them (like LOYA)
+const takeDB = () => new Promise((ok, no) => { const r = indexedDB.open('hq-takes', 1); r.onupgradeneeded = () => r.result.createObjectStore('takes', { keyPath: 'id' }); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); });
+const takeTx = async (mode, fn) => { const db = await takeDB(); try { return await new Promise((ok, no) => { const tx = db.transaction('takes', mode), q = fn(tx.objectStore('takes')); tx.oncomplete = () => ok(q?.result); tx.onerror = tx.onabort = () => no(tx.error); }); } finally { db.close(); } };
+const keepTake = t => takeTx('readwrite', s => s.put({ id: t.id, chat: t.chat, prefix: t.prefix, shown: t.shown, blob: t.blob, words: dictWords(), at: Date.now() })).then(() => true, () => false);
+const dropTake = id => takeTx('readwrite', s => s.delete(id)).catch(() => {});
+let takesBusy = false;
+async function retryTakes() {
+  if (takesBusy) return; takesBusy = true;
+  try {
+    for (const x of (await takeTx('readonly', s => s.getAll())) || []) {
+      if (dict?.id === x.id || endingTake === x.id) continue;
+      if (Date.now() - x.at > 7 * 864e5) { await dropTake(x.id); continue; }
+      const t = { ...x, have: 0 };
+      await post('/api/voice/begin', { id: t.id, words: t.words }); // throws while the Mac is still out of reach
+      for (let k = 0; k < 4000 && t.have < t.blob.size; k++) if (!await feed(t) || t.misses >= 99) break;
+      if (t.have < t.blob.size) { if (t.misses >= 99) await dropTake(t.id); continue; }
+      const r = await vpost(`finish?id=${t.id}&len=${t.blob.size}`, '');
+      if (r.error && !r.kept) continue;
+      await dropTake(t.id); // the Mac has all the sound now
+      if (r.error) { toast('Your recording reached the Mac. Get it in Settings > Phone & voice.', 6000); continue; }
+      if (!r.text) continue;
+      const ch = t.chat ?? draftFor ?? '';
+      if (!boxGet(ch).includes(r.text)) { showWords(t, r.text); if (t.apart) boxSet(ch, (boxGet(ch).trim() ? boxGet(ch).trimEnd() + ' ' : '') + r.text); }
+      toast('Your recording reached the Mac. The words are in the box.', 5000);
+    }
+  } catch {} finally { takesBusy = false; }
+}
+let endingTake = '';
+setInterval(retryTakes, 8000); setTimeout(retryTakes, 4000);
 function newTake(kind) {
   const id = 't' + Date.now().toString(36) + [...crypto.getRandomValues(new Uint8Array(6))].map(x => x.toString(16).padStart(2, '0')).join('');
   const t = { kind, id, chat: draftFor ?? '', prefix: input.value.trim() ? input.value.trimEnd() + ' ' : '', shown: input.value, blob: new Blob([]), have: 0, heard: Date.now() };
   store.set('hq.take', JSON.stringify({ id, prefix: t.prefix, chat: t.chat }));
   post('/api/voice/begin', { id, words: dictWords() }).catch(() => {});
-  t.timer = setInterval(() => { feed(t); if (t.kind === 'mic' && dict === t && Date.now() - t.heard > 3000) t.kick?.(); }, 350);
+  t.timer = setInterval(() => { feed(t); if (t.misses && Date.now() - (t.savedAt || 0) > 4000) { t.savedAt = Date.now(); keepTake(t); } if (t.kind === 'mic' && dict === t && Date.now() - t.heard > 3000) t.kick?.(); }, 350);
   return t;
 }
 // words into the box. Anything you type after them stays; if you changed the words themselves, your version wins
@@ -2248,12 +2537,17 @@ async function feed(t) {
   catch { t.misses = (t.misses || 0) + 1; return false; } finally { t.sending = false; }
 }
 async function endTake(t) {
-  for (let i = 0; i < 400 && (t.have < t.blob.size || t.sending); i++) { const ok = await feed(t); if (t.misses >= 99) break; if (!ok || t.sending) await sleep(ok ? 30 : Math.min(3000, 300 * t.misses)); }
+  endingTake = t.id;
+  for (let i = 0; i < 400 && (t.have < t.blob.size || t.sending); i++) { const ok = await feed(t); if (t.misses >= 99 || t.misses >= 6) break; if (!ok || t.sending) await sleep(ok ? 30 : Math.min(3000, 300 * t.misses)); }
   clearInterval(t.timer);
   let r = null;
   for (let i = 0; i < 5; i++) { try { r = await vpost(`finish?id=${t.id}&len=${t.blob.size}`, ''); if (typeof r.have === 'number') { t.have = r.have; for (let k = 0; k < 20 && t.have < t.blob.size; k++) await feed(t); continue; } if (!r.error) break; } catch { r = null; } await sleep(500 * (i + 1)); }
   if (r?.text) showWords(t, r.text);
-  if (r && !r.error) { store.set('hq.take', ''); if (t.apart && r.text) toast('All your words are saved in Settings > Phone & voice', 5000); }
+  endingTake = '';
+  if (t.cancel) dropTake(t.id);
+  if (r && !r.error) { store.set('hq.take', ''); dropTake(t.id); if (t.apart && r.text) toast('All your words are saved in Settings > Phone & voice', 5000); }
+  // the Mac never answered, or doesn't have all the sound yet: it stays here and goes later
+  else if (!t.cancel && t.blob.size && (!r || t.have < t.blob.size) && await keepTake(t)) { store.set('hq.take', ''); toast("Can't reach your Mac. Your recording is kept here and goes when it's back.", 7000); }
   else toast('Your recording is safe on the Mac. Get it back in Settings > Phone & voice.', 7000);
 }
 async function stopTake(why) {
@@ -2354,7 +2648,11 @@ function speak(text) {
   const u = new SpeechSynthesisUtterance(String(text).replace(/```[\s\S]*?```/g, ' code block ').replace(/[#*_`>|]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1'));
   const v = speechSynthesis.getVoices();
   u.voice = v.find(x => /Ava|Zoe|Evan|Samantha/.test(x.name) && /Premium|Enhanced/.test(x.name)) || v.find(x => /Samantha|Ava/.test(x.name)) || null;
-  u.rate = 1.05; speechSynthesis.speak(u);
+  u.rate = 1.05; u.onstart = () => hush(true); u.onend = u.onerror = () => setTimeout(() => hush(speechSynthesis.speaking), 150); speechSynthesis.speak(u);
+}
+function hush(on) {
+  let b = $('#hush'); if (!b) { b = document.createElement('button'); b.id = 'hush'; b.textContent = '■ Stop reading'; b.onclick = () => { speechSynthesis.cancel(); b.hidden = true; }; document.body.appendChild(b); }
+  b.hidden = !on;
 }
 $('#speak').onclick = () => setSpeak(!speakOn);
 setSpeak(speakOn, true);
@@ -2495,7 +2793,7 @@ function chatCtx(c, x, y) {
   const m = document.createElement('div'); m.id = 'ctx'; m.className = 'ctxm';
   const it = (k, icon, label, sub) => `<button class="cxi" data-k="${k}">${MI[icon]}<span>${label}</span>${sub ? '<em>›</em>' : ''}</button>`;
   m.innerHTML = `<div class="cxh"><span class="cxb">${MI.chat}</span><b>${esc(chatName(c).toUpperCase())}</b></div>
-    ${it('open', 'open', 'Open')}${it('info', 'info', 'Chat details')}<div class="cxs"></div>
+    ${it('open', 'open', 'Open')}${it('info', 'info', 'Chat details')}${S.current?.id === c.id ? it('changes', 'folder', 'What changed') : ''}<div class="cxs"></div>
     ${it('rename', 'rename', 'Rename')}${it('move', 'move', 'Move to folder', 1)}${it('under', 'under', 'Put under another chat', 1)}<div class="cxs"></div>
     ${it('pin', 'pin', c.pinned ? 'Unpin' : 'Pin to the top')}${it('done', 'done', c.done ? 'Undo done' : 'Mark done')}${it('unread', 'unread', 'Mark unread')}${it('folder', 'folder', 'Open its folder')}<div class="cxs"></div>
     ${it('archive', 'archive', 'Archive')}`;
@@ -2507,6 +2805,7 @@ function chatCtx(c, x, y) {
     ctxClose();
     if (k === 'open') openChat(c.id);
     if (k === 'info') chatDetails(c.id);
+    if (k === 'changes') openChanges();
     if (k === 'rename') { const t = prompt('Rename chat', clean(c.title)); if (t && t.trim()) post('/api/rename', { chatId: c.id, title: t.trim() }); }
     if (k === 'pin') post('/api/pin', { chatId: c.id, pinned: !c.pinned });
     if (k === 'done') post('/api/done', { chatId: c.id, done: !c.done });
@@ -2524,7 +2823,7 @@ function chatSheet(c) {
     dot: '<i class="csdot"></i>', eye: I('<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'), page: I('<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/>'), link: I('<path d="M10 14l4-4M8 12l-2 2a3 3 0 0 0 4 4l2-2M16 12l2-2a3 3 0 0 0-4-4l-2 2"/>'),
     check: I('<path d="M5 12.5l4.5 4.5L19 7.5"/>'), stop: I('<circle cx="12" cy="12" r="9"/><rect x="9" y="9" width="6" height="6" rx="1"/>'), arch: I('<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9M10 13h4"/>'), pin: PINI };
   const row = (k, icon, label, sub = '', cls = '') => `<button class="csr ${cls}" data-k="${k}">${icon}<span>${esc(label)}${sub ? `<em> · ${esc(sub)}</em>` : ''}</span></button>`;
-  const pages = me ? chatPages().slice(0, 6) : [], kids = kidsOf(c).slice(0, 8), boss = c.reportsTo && S.chats.find(x => x.id !== c.id && namesOf(x).includes(String(c.reportsTo).toLowerCase()));
+  const allKids = kidsOf(c), kids = allKids.filter(x => kidState(x) !== 'done').slice(0, 8), doneKids = allKids.filter(x => kidState(x) === 'done'), boss = c.reportsTo && S.chats.find(x => x.id !== c.id && namesOf(x).includes(String(c.reportsTo).toLowerCase()));
   const working = ['working', 'thinking', 'starting'].includes(c.status) || (me && ['working', 'thinking', 'starting'].includes(S.status)), waiting = isWaiting(c) || c.blocked;
   const skills = me && $('#tskill') && !$('#tskill').hidden ? (($('#tskill').textContent || '').match(/\d+/) || [''])[0] : '';
   const dir = (pr?.dir || '').replace(/^\/Users\/[^/]+/, '~');
@@ -2538,10 +2837,11 @@ function chatSheet(c) {
     <p class="csnote">${esc(note)}</p>
     <div class="csmarks">${tile('urgent', '<i class="mk u"></i>', 'Urgent')}${tile('normal', '<i class="mk n"></i>', 'Normal')}${tile('low', '<i class="mk l"></i>', 'Low')}${tile('done', I('<path d="M5 12.5l4.5 4.5L19 7.5"/>'), 'Done')}</div>
     <div class="csl">
+    <div class="cspgs"></div>
     ${row('export', IC.exp, 'Export chat')}
-    ${pages.map((g, i) => row('page:' + i, IC.page, g.title || 'Page', 'page')).join('')}
     ${boss ? row('boss', IC.link, 'Started by: ' + chatName(boss)) : ''}
-    ${kids.map((x, i) => row('kid:' + i, IC.link, chatName(x), { done: 'done', wait: 'needs you', work: 'working', queue: 'in line' }[kidState(x)] || '')).join('')}
+    ${kids.map((x, i) => row('kid:' + i, IC.link, chatName(x), { wait: 'needs you', work: 'working', queue: 'in line' }[kidState(x)] || '')).join('')}
+    ${doneKids.length ? row('donekids', IC.check, `${doneKids.length} done chat${doneKids.length === 1 ? '' : 's'} ›`) : ''}
     ${skills ? row('skills', IC.spark, 'Skills used', skills) : ''}
     ${row('sendhq', IC.send, 'Send this chat to HQ')}${row('feedback', IC.fb, 'Feedback')}
     ${row('rename', IC.pen, 'Rename')}${row('move', IC.folder, 'Move to group')}${row('every', IC.grid, c.everywhere ? 'Remove from every section' : 'Show in every section')}
@@ -2550,6 +2850,11 @@ function chatSheet(c) {
     </div></div>`;
   document.body.appendChild(w); requestAnimationFrame(() => w.classList.add('in'));
   w.querySelector('.csbg').onclick = w.querySelector('.csx').onclick = closeSheet;
+  // what this chat and its folder built, at the top: one tap opens it (the owner 12-13, from the Golf chat on his phone)
+  let pages = [];
+  const drawPages = () => { const box = w.querySelector('.cspgs'); if (!box) return; pages = sheetPages(c);
+    box.innerHTML = pages.length ? `<div class="cslbl">PAGES</div>${pages.map((g, i) => row('page:' + i, g.app ? IC.grid : IC.page, g.title, g.sub)).join('')}<div class="cslbl">CHAT</div>` : ''; };
+  drawPages(); if (!AP) fetch('/api/apps').then(r => r.json()).then(x => { AP ||= x; drawPages(); }).catch(() => {});
   w.querySelector('.csmarks').onclick = async e => {
     const b = e.target.closest('.csm'); if (!b) return; const m = b.dataset.m; w.querySelectorAll('.csm').forEach(x => x.classList.toggle('on', x === b));
     if (m === 'done') { if (!c.done) await post('/api/done', { chatId: c.id, done: true }); }
@@ -2566,13 +2871,15 @@ function chatSheet(c) {
       box.querySelector('.mbtn').onclick = async () => { const t = box.querySelector('.csta').value.trim(); if (!t && !rate) return; await post('/api/nightly/note', { chatId: c.id, rating: rate, text: (k === 'feedback' ? '[Feedback] ' : '') + t }); closeSheet(); toast('Sent. The nightly checkup will look at it.'); };
       return;
     }
+    if (k === 'donekids') { ask('DONE CHATS', doneKids.map((x, i) => row('dkid:' + i, IC.link, chatName(x), 'done')).join('')); return; }
     closeSheet();
     if (k.startsWith('to:')) { const pj = k.slice(3); if (pj !== c.project) { const r = await post('/api/move', { chatId: c.id, project: pj }); if (r?.error) alert(r.error); } }
     if (k === 'export') { const t = await fetch(`/api/chat/${c.id}/export`).then(r => r.text()).catch(() => ''); if (!t) return toast('Could not export');
       const f = new File([t], (clean(c.title).replace(/[^\w .-]+/g, '').trim().slice(0, 60) || 'chat') + '.md', { type: 'text/markdown' });
       try { if (navigator.canShare?.({ files: [f] })) return await navigator.share({ files: [f], title: f.name }); } catch (er) { if (er?.name === 'AbortError') return; }
       toast((await hqCopy(t)) ? 'Copied the chat as text' : 'Could not export'); }
-    if (k.startsWith('page:')) openPage(pages[+k.slice(5)]);
+    if (k.startsWith('page:')) { const g = pages[+k.slice(5)]; if (g) g.app ? launchApp(g.app) : openPage(g.page); }
+    if (k.startsWith('dkid:')) openChat(doneKids[+k.slice(5)].id);
     if (k.startsWith('kid:')) openChat(kids[+k.slice(4)].id);
     if (k === 'boss') openChat(boss.id);
     if (k === 'skills') $('#tskill').click();
@@ -2616,6 +2923,17 @@ function ctxSub(c, btn) {
 document.addEventListener('mousedown', e => { if (!e.target.closest('.ctxm')) ctxClose(); }, true);
 addEventListener('blur', ctxClose); addEventListener('resize', ctxClose);
 document.addEventListener('keydown', e => { if (e.key === 'Escape') ctxClose(); });
+// press and hold a chat for the same menu (a phone never sends right-click)
+let holdT = 0, held1 = 0, holdAt = null;
+const holdOff = () => { clearTimeout(holdT); holdAt = null; };
+document.addEventListener('touchstart', e => {
+  holdOff(); const r = e.target.closest?.('#list [data-chat]'); if (!r || e.touches.length > 1) return;
+  const p = e.touches[0]; holdAt = { x: p.clientX, y: p.clientY };
+  holdT = setTimeout(() => { const c = S.chats.find(x => x.id === r.dataset.chat); if (c) { held1 = Date.now(); chatCtx(c, holdAt.x, holdAt.y); } }, 500);
+}, { passive: true });
+document.addEventListener('touchmove', e => { const p = e.touches[0]; if (holdAt && Math.hypot(p.clientX - holdAt.x, p.clientY - holdAt.y) > 10) holdOff(); }, { passive: true });
+document.addEventListener('touchend', e => { holdOff(); if (Date.now() - held1 < 1500 && !e.target.closest?.('#ctx, #ctx2')) e.preventDefault(); });
+document.addEventListener('touchcancel', holdOff);
 // right-click: HQ's menu on a chat; text boxes and selected text keep the Mac's own menu (copy, paste, spelling)
 document.addEventListener('contextmenu', e => {
   const t = e.target;
@@ -2623,9 +2941,38 @@ document.addEventListener('contextmenu', e => {
   if (String(getSelection() || '').trim()) return;
   e.preventDefault();
   const r = t.closest('[data-chat]'); const c = r && S.chats.find(x => x.id === r.dataset.chat);
+  const g = t.closest('[data-group]');
   if (c) chatCtx(c, e.clientX, e.clientY);
+  else if (g && !isPhone()) groupMenu(g, g.dataset.group);
   else ctxClose();
 });
+// right-click a group's header (from LOYA): new chat in it, rename it, take it off the sidebar. Its folder and files stay.
+function groupMenu(h, project) {
+  const s = secOf(sec), f = s?.folders.find(x => x.project === project); if (!f) return;
+  ctxClose(); closePick();
+  popList(h, f.name, [['chat', 'New chat here'], ['rename', 'Rename group'], ['new', 'New group'], ['gone', 'Remove group']], k => {
+    if (k === 'chat') { store.set('hq.project', project); phoneNew = true; go(''); render(); setTimeout(() => $('#input').focus(), 80); }
+    if (k === 'new') newGroup();
+    if (k === 'rename') {
+      const card = modal(`<h3>Rename group</h3><input class="sinput" maxlength="40"><div class="mbtns"><button class="mbtn" data-close>Cancel</button><button class="mbtn p">Save</button></div>`);
+      const i = card.querySelector('input'); i.value = f.name; i.focus(); i.select(); card.querySelector('[data-close]').onclick = closeModal;
+      const ok = () => { const n = i.value.trim(); if (!n) return; closeModal(); if (n !== f.name) saveGroups(S.sections.map(x => ({ ...x, folders: x.folders.map(y => y.project === project ? { ...y, name: n } : y) })), 'Group renamed'); };
+      card.querySelector('.p').onclick = ok; i.onkeydown = e => { if (e.key === 'Enter') ok(); };
+    }
+    if (k === 'gone') {
+      const open = S.chats.filter(x => x.project === project && !x.archived).length;
+      if (open) return toast(`Move or archive its ${open} chat${open === 1 ? '' : 's'} first`, 3200);
+      if (s.folders.length < 2) return toast('A section keeps at least one group', 3200);
+      saveGroups(S.sections.map(x => x.id === s.id ? { ...x, folders: x.folders.filter(y => y.project !== project) } : x), 'Group removed. Its folder is still on your Mac.');
+    }
+  });
+}
+async function saveGroups(secs, say) {
+  const old = S.sections; S.sections = secs; renderSide();
+  const r = await post('/api/settings', { sections: secs }).catch(() => null);
+  if (!r || r.error) { S.sections = old; renderSide(); return toast(r?.error || "Can't reach your Mac. Nothing changed.", 3000); }
+  toast(say);
+}
 
 // ---------- chat details (like a seat page) ----------
 const fmtK = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'K' : String(n || 0);
@@ -2832,17 +3179,21 @@ function renderApps() {
     if (act === 'unhide') { await post('/api/apps', { op: 'hide', id: a.id, on: false }); return loadApps(); }
     if (act === 'rename') { const v = prompt('Name it', a.name); if (v === null) return; await post('/api/apps', { op: 'rename', id: a.id, name: v }); return loadApps(); }
     if (act === 'folder') { await post('/api/apps', { op: 'folder', id: a.id }); return; }
-    if (a.kind === 'page') { if (!onMac) return toast('Pages on the Mac open on the Mac itself.', 2500); const r = await post('/api/apps', { op: 'start', id: a.id }); if (r.error) toast(r.error, 3000); return loadApps(); }
-    if (a.kind !== 'local') { post('/api/apps', { op: 'used', id: a.id }); if (onMac) await post('/api/openurl', { url: a.url }); else window.open(a.url, '_blank', 'noopener'); return; }
-    if (!onMac) return toast('Mac apps open on the Mac itself.', 2500);
-    if (!a.running) toast(a.launcher ? `Starting ${a.name}…` : `${a.name} isn't running. Opening its folder.`, 3000);
-    const r = await post('/api/apps', { op: 'start', id: a.id });
-    if (r.error) return toast(r.error, 3000);
-    if (r.url) await post('/api/openurl', { url: r.url });
-    if (r.slow) toast('Still starting. Give it a few seconds, then reload the page.', 4000);
-    loadApps();
+    launchApp(a);
   });
   if (native) for (const a of list.filter(x => x.needThumb && x.url && (x.kind !== 'local' || x.running))) askThumbs([a]);
+}
+// one tap on an app: a link opens, a Mac app starts (the Apps screen and a chat's ••• sheet both use this)
+async function launchApp(a) {
+  if (a.kind === 'page') { if (!onMac) return toast('Pages on the Mac open on the Mac itself.', 2500); const r = await post('/api/apps', { op: 'start', id: a.id }); if (r.error) toast(r.error, 3000); return loadApps(); }
+  if (a.kind !== 'local') { post('/api/apps', { op: 'used', id: a.id }); if (onMac) await post('/api/openurl', { url: a.url }); else window.open(a.url, '_blank', 'noopener'); return; }
+  if (!onMac) return toast('Mac apps open on the Mac itself.', 2500);
+  if (!a.running) toast(a.launcher ? `Starting ${a.name}…` : `${a.name} isn't running. Opening its folder.`, 3000);
+  const r = await post('/api/apps', { op: 'start', id: a.id });
+  if (r.error) return toast(r.error, 3000);
+  if (r.url) await post('/api/openurl', { url: r.url });
+  if (r.slow) toast('Still starting. Give it a few seconds, then reload the page.', 4000);
+  loadApps();
 }
 
 // ---------- tools: the apps, sites, folders and files you work in, keys, and connections ----------
@@ -2888,7 +3239,7 @@ function renderConn(el) {
   const SW = { on: '<span class="tst ok">● Connected</span>', signin: '<span class="tst ask need">● Needs sign-in</span>', bad: '<span class="tst bad">● Not answering</span>' };
   const r = (ic, n, sub, right) => `<div class="tool"><span class="tini">${ic}</span><div class="tmain"><div class="tname">${esc(n)}</div><div class="tnote">${sub}</div></div>${right}</div>`;
   const web = `<button class="pill" data-cweb>Open claude.ai</button>`;
-  const LG = n => { const h = [...n].reduce((a, c) => a * 31 + c.charCodeAt(0) >>> 0, 7); return `<span class="cxlogo" style="--h:${h % 360}">${esc(n.replace(/[^A-Za-z0-9]/g, '').slice(0, 1).toUpperCase())}</span>`; };
+  const LG = n => { const h = [...n].reduce((a, c) => a * 31 + c.charCodeAt(0) >>> 0, 7); return logoImg(n, 'cxlogo', `<span class="cxlogo" style="--h:${h % 360}">${esc(n.replace(/[^A-Za-z0-9]/g, '').slice(0, 1).toUpperCase())}</span>`); };
   const SL = { on: '<span class="cxs ok">Connected</span>', signin: '<span class="cxs ask">Needs sign-in</span>', bad: '<span class="cxs bad">Not answering</span>' };
   const cat = (CXN.catalog || []).map(x => r(LG(x.name), x.name, '<span class="cxs">Not added</span>', cxBusy === x.id ? '<span class="sub2">Adding…</span>' : `<button class="sbtn p cxgo" data-cadd="${esc(x.id)}">Connect</button>`)).join('');
   const body = cxTab === 'connectors' ? (isPhone() ? C.map(x => r(LG(x.name), x.name, SL[x.status] || '', '')).join('') + cat
@@ -2914,12 +3265,16 @@ function renderConn(el) {
     qa('[data-pi]').forEach(b => b.onclick = () => { if (confirm(`Install ${l.find(x => x.id === b.dataset.pi)?.name}? It's code made by someone else, and every new chat will have it.`)) connOp({ op: 'install', id: b.dataset.pi }, b.dataset.pi, 'Installed. New chats have it.'); }); }, 350); }; }
 }
 let TO = null;
+// real company logos (the owner Dec 14): files in web/logos, taken from the company's own app or site. A missing file falls back to the letter tile.
+const LOGOS = [[/gmail/i, 'gmail'], [/^texts?$|imessage|messages/i, 'messages'], [/plaid|bank/i, 'plaid'], [/google calendar/i, 'gcalendar'], [/google docs/i, 'gdocs'], [/google drive/i, 'gdrive'], [/google sheets/i, 'gsheets'], [/google slides/i, 'gslides'], [/canva/i, 'canva'], [/figma/i, 'figma'], [/fireflies/i, 'fireflies'], [/higgs/i, 'higgsfield'], [/^make\b/i, 'make'], [/notion/i, 'notion'], [/shopify/i, 'shopify'], [/stripe/i, 'stripe'], [/sentry/i, 'sentry'], [/asana/i, 'asana'], [/jira|confluence|atlassian/i, 'atlassian'], [/slack/i, 'slack'], [/granola/i, 'granola'], [/hugging/i, 'huggingface'], [/context7/i, 'context7'], [/gong/i, 'gong'], [/\bbox\b/i, 'box'], [/linear/i, 'linear'], [/microsoft|outlook/i, 'outlook'], [/teams/i, 'teams'], [/chrome/i, 'chrome'], [/spotify/i, 'spotify'], [/zoom/i, 'zoom'], [/blender/i, 'blender'], [/claude/i, 'claude']];
+const logoOf = n => (LOGOS.find(([r]) => r.test(String(n))) || [])[1];
+const logoImg = (n, cls, letter) => { const f = logoOf(n); return f ? `<span class="${cls} lgimg"><img src="/logos/${f}.png" alt="" onerror="this.parentNode.outerHTML=this.parentNode.dataset.fb" data-x></span>`.replace('data-x', '').replace(`class="${cls} lgimg"`, `class="${cls} lgimg" data-fb="${esc(letter).replace(/"/g, '&quot;')}"`) : letter; };
 const SETUPS = [
   ['gmail', 'Gmail', '✉️', 'Chats read and draft your email', 'Set up Gmail for my HQ chats. First check whether the Gmail connector is already on my Claude account. If it is not, walk me through turning it on at claude.ai/settings/connectors, one step at a time, and wait for me after each step. Then read the subject lines of my 3 newest emails to prove it works. Never send, delete or label anything.'],
   ['texts', 'Texts', '💬', 'Chats read your iMessages on this Mac', 'Set up text reading for my HQ chats, read only, on this Mac. Check whether my Messages history (~/Library/Messages/chat.db) can be read. If it cannot, walk me through giving HQ Full Disk Access in System Settings, one step at a time, and wait for me after each step. Then show me who my 3 latest texts are from to prove it works. Never send a text.'],
   ['plaid', 'Bank accounts', '🏦', 'Balances and spending, read only (Plaid)', 'Set up my bank accounts in HQ with Plaid, read only. Go one step at a time and wait for me after each: 1) I make a free Plaid account and pick the free Trial plan (no card needed); 2) I paste the client id and secret myself in Settings > Tools & connections > Keys, never in this chat; 3) build a small page on this Mac where I connect my banks; 4) a sync that saves balances and transactions to a file on this Mac only. Tell me about any cost before it happens. Never move money.'],
 ];
-const setupCards = () => SETUPS.map(([k, n, ic, d]) => { const on = k === 'gmail' && CXN?.connectors?.some(x => /gmail/i.test(x.name) && x.status === 'on'); return `<div class="pcx"><span class="pcxi">${ic}</span><b>${n}</b><span>${d}</span>${on ? '<em class="cxs ok">Connected</em>' : `<button class="sbtn p" data-setup="${k}">Set it up</button>`}</div>`; }).join('');
+const setupCards = () => SETUPS.map(([k, n, ic, d]) => { const on = k === 'gmail' && CXN?.connectors?.some(x => /gmail/i.test(x.name) && x.status === 'on'); return `<div class="pcx">${logoImg(n === 'Texts' ? 'messages' : n, 'pcxi', `<span class="pcxi">${ic}</span>`)}<b>${n}</b><span>${d}</span>${on ? '<em class="cxs ok">Connected</em>' : `<button class="sbtn p" data-setup="${k}">Set it up</button>`}</div>`; }).join('');
 async function startSetup(k) { const x = SETUPS.find(s => s[0] === k); if (!x) return; const r = await post('/api/new', { text: x[4] }); if (r.chat) { toast(`Started a chat to set up ${x[1]}. It walks you through it.`, 3200); openChat(r.chat.id); } else toast(r.error || 'Could not start the chat', 3000); }
 const askChat = t => t.askedBy && S.chats.find(c => clean(c.title) === t.askedBy);
 let toolTab = 'tools', KEYS = null, keySec = '', CXN = null, cxTab = 'connectors', cxFound = null, cxBusy = '';
@@ -2991,7 +3346,7 @@ function renderTools() {
 // Every control here saves one setting (data-k) and the server or this window acts on it. Nothing is just for show.
 const SETI = {goal:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="M12 12h.01"/>',accounts:'<circle cx="9" cy="8" r="3.2"/><path d="M3 19c.6-3.4 3-5 6-5s5.4 1.6 6 5M16 5.5a3 3 0 0 1 0 5.6M18 14.6c1.6.6 2.6 2 3 4.4"/>',chats:'<path d="M4 5h16v11H9l-5 4z"/>',models:'<path d="M12 3l2 7 7 2-7 2-2 7-2-7-7-2 7-2z"/>',usage:'<path d="M4 17a8.5 8.5 0 1 1 16 0M12 15l4-5"/>',business:'<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5h6v2M3 12h18"/>',team:'<path d="M4 8l4 3 4-6 4 6 4-3-2 10H6z"/>',permissions:'<path d="M12 3l7 3v5c0 5-3 8-7 10-4-2-7-5-7-10V6z"/>',apikeys:'<circle cx="8" cy="15" r="4"/><path d="M11 12l8-8M16 7l3 3"/>',skillsl:'<path d="M10 4h4v3a2 2 0 1 0 4 0V4h2v16h-6v-3a2 2 0 1 0-4 0v3H4V4h6z"/>',rules:'<path d="M6 3h9l4 4v14H6z"/><path d="M9 13l2 2 4-4"/>',info:'<circle cx="12" cy="8" r="3.6"/><path d="M5 20c.8-4 3.4-6 7-6s6.200 2 7 6"/>',notify:'<path d="M6 16V11a6 6 0 1 1 12 0v5l2 2H4zM10 21h4"/>',look:'<path d="M12 3a9 9 0 1 0 0 18c1.500 0 2-1 1.500-2-.7-1.500.3-3 2-3H18a3 3 0 0 0 3-3c0-5.500-4-10-9-10z"/><path d="M7.500 11h.01M10 7.500h.01M14.500 7.500h.01"/>',keys:'<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9 5v14"/>',phone:'<rect x="7" y="3" width="10" height="18" rx="2.5"/><path d="M11 18h2"/>',mac:'<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 20h20"/>',help:'<circle cx="12" cy="12" r="9"/><path d="M9.500 9.500a2.500 2.500 0 1 1 3.500 2.300c-.7.3-1 .9-1 1.700M12 17h.01"/>',updates:'<path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/>',privacy:'<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>'};
 const seti = id => `<svg viewBox="0 0 24 24">${SETI[id] || ''}</svg>`;
-const SETD = {"goal": "What you're working toward", "accounts": "The Claude logins HQ runs on", "chats": "How chats sort, tidy up and queue", "models": "Which Claude does what, and how hard it thinks", "usage": "What you have used and when HQ slows down", "business": "What every chat knows about your business", "team": "Your managers and what each one owns", "permissions": "What chats may do on their own, and what always asks you first", "apikeys": "Your tools, keys and connections", "skillsl": "New skills wait here for your yes before any chat uses them", "rules": "Changes to your Claude rules, from how you really use it", "info": "Your name, emails and business details", "notify": "Banners and quiet hours", "look": "Light or dark, the window behind everything, and how replies look", "keys": "Your groups in the chat list, and the keys that work everywhere", "phone": "Your phone, dictation and voice", "mac": "This computer", "help": "Your account and where to get help", "updates": "What version you have", "privacy": "What leaves this Mac and what stays"};
+const SETD = {"goal": "What every chat works toward. Change it when your focus moves.", "accounts": "Every Claude plan your chats run on, and which one goes first", "chats": "A chat's whole life, from its first word to the archive", "models": "Which Claude does what, and how hard it thinks", "usage": "What you have used and when HQ slows down", "business": "What every chat knows about your business", "team": "Your managers and what each one owns", "permissions": "What chats may do on their own, and what always asks you first", "apikeys": "Your tools, keys and connections", "skillsl": "New skills wait here for your yes before any chat uses them", "rules": "Changes to your Claude rules, from how you really use it", "info": "What chats use to fill sign-ups and forms for you. Only on this Mac.", "notify": "What buzzes, when it stays quiet, and the sample of each", "look": "Light or dark, the window behind everything, and how replies look", "keys": "Your groups in the chat list, and the keys that work everywhere", "phone": "Your phone, pairing, and talking to it", "mac": "Online, staying awake, and what macOS lets it do", "help": "Your account and where to get help", "updates": "The version you have, and what came in it", "privacy": "What leaves this Mac and what never does"};
 // one tap: colors, light or dark, and what's behind it. Every part can still be changed below.
 const THEMES = [['HQ', 'dark', 'original', '#3cc5f7', '#000', '#0a3040'], ['Daylight', 'light', 'original', '#0a84c6', '#fff', '#d5e8f5'], ['Rosé', 'dark', 'original', '#ff7ab6', '#0c0508', '#45162b'], ['Blush', 'light', 'original', '#d6337f', '#fdf5f5', '#f8c9dd'], ['Ultraviolet', 'dark', 'midnight', '#8f6bff', '#070413', '#241a5c'], ['Lagoon', 'dark', 'forest', '#7fd8c8', '#030d0c', '#123f3a'], ['Sunset', 'dark', 'studio', '#ff8a73', '#0f0605', '#4a1f18'], ['Champagne', 'dark', 'original', '#f0d9a0', '#050403', '#37301c'], ['Graphite', 'dark', 'mono', '#cfd6e2', '#0c0d0f', '#34373d'], ['Paper', 'light', 'mono', '#1f2a37', '#f4f1ea', '#d8d8d6']];
 const KITD = { original: "HQ's own colors and glass", loya: 'Brighter cyan on slate', studio: 'Warm orange on black', midnight: 'Violet over deep navy', forest: 'Jade green on dark pine', mono: 'Gray and white, no color' };
@@ -3010,9 +3365,10 @@ const PANES = [
     ['updates', 'Updates', '↻', '#3ddc84', 'updates version changes git'], ['privacy', 'Privacy & data', '🔒', '#f5b343', 'privacy export keep chats data']]],
 ];
 const MODEL_INFO = { 'claude-opus-5-5': ['Opus 5.5', 'Smartest. Best for heads and hard work.', 4], 'claude-sonnet-5-5': ['Sonnet 5.5', 'Fast and strong. Good for most jobs.', 3], 'claude-haiku-5-5': ['Haiku 5.5', 'Quickest and lightest. Small jobs.', 1], 'claude-fable-5-2': ['Fable 5.2', 'Newest frontier model. Uses the most.', 5] };
+let MWHO = 'head', MMORE = false, ITRIP = false;
 const EFFORTS = [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra'], ['max', 'Max']];
 const KITS = [['original', 'Original', ['#000', '#121418', '#3cc5f7']], ['loya', 'LOYA OS', ['#02060a', '#0b1218', '#4fd1ff']], ['studio', 'Studio', ['#000', '#121418', '#ffa36b']], ['midnight', 'Midnight', ['#04061a', '#0d1130', '#8c9cff']], ['forest', 'Forest', ['#020a05', '#0a1610', '#4ade80']], ['mono', 'Mono', ['#000', '#121418', '#e9ecef']]];
-const PALETTES = { ocean: ['#3cc5f7', '#2b7fd8', '#4fd1ff', '#1aa3c9', '#5b8cff'], sunset: ['#ff8a3d', '#ff5257', '#f5b343', '#ff7ab6', '#ffad5c'], berry: ['#b18cff', '#ff7ab6', '#8c9cff', '#e5484d', '#c084fc'], forest: ['#3ddc84', '#4ade80', '#22b35f', '#a3e635', '#2dd4bf'], bluegold: ['#3cc5f7', '#f5b343', '#2b7fd8', '#ffd27a', '#5b8cff'], grays: ['#e9ecef', '#a9b0b8', '#6c737b', '#d9dde2', '#8c96a0'] };
+const PALETTES = { ocean: ['#3cc5f7', '#2b7fd8', '#4fd1ff', '#1aa3c9', '#5b8cff', '#2dd4bf', '#86ead4', '#6e56cf'], sunset: ['#ff8a3d', '#ff5257', '#f5b343', '#ff7ab6', '#ffad5c', '#ffe629', '#d6409f', '#e54666'], berry: ['#b18cff', '#ff7ab6', '#8c9cff', '#e5484d', '#c084fc', '#d6409f', '#6e56cf', '#e93d82'], forest: ['#3ddc84', '#4ade80', '#22b35f', '#a3e635', '#2dd4bf', '#86ead4', '#ffc53d', '#f76b15'], bluegold: ['#3cc5f7', '#f5b343', '#2b7fd8', '#ffd27a', '#5b8cff', '#7ce2fe', '#ffc53d', '#e5484d'], grays: ['#e9ecef', '#a9b0b8', '#6c737b', '#d9dde2', '#8c96a0', '#5a6168', '#b8bec5', '#7a8088'] };
 const H12 = () => PR.clock === '24' ? false : PR.clock === '12' ? true : undefined;
 const tm = t => new Date(t).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: H12() });
 const hr = h => new Date(2000, 0, 1, h).toLocaleTimeString('en-US', { hour: 'numeric', hour12: H12() });
@@ -3069,12 +3425,23 @@ const EYE = '<svg viewBox="0 0 24 24"><path d="M2.5 12S6 5.500 12 5.500 21.500 1
 const LOCKI = '<svg viewBox="0 0 24 24"><rect x="6" y="11" width="12" height="9" rx="2"/><path d="M9 11V8a3 3 0 0 1 6 0v3"/></svg>', GRIPI = '<i class="grip"></i>';
 const rDay = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
 let rulesOpen = new Set(), rulesTests = new Set();
+let WATCH = [], WATCHED = false;
+// what HQ's watch caught: jobs that failed or didn't finish. The CTO chat is told to look and fix; you only see it here.
+function watchCard() {
+  if (!WATCHED) { WATCHED = true; loadInbox().then(() => { if (view === 'settings' && setPane === 'rules') renderSettings(); }); }
+  const L = WATCH.filter(x => Date.now() - (x.createdAt || 0) < 14 * 864e5).sort((a, b) => b.createdAt - a.createdAt).slice(0, 20);
+  const when = t => new Date(t).toLocaleString('en-US', { weekday: 'short', hour: 'numeric', minute: '2-digit' });
+  return card('HQ WATCH', `<p class="sub2">When a job fails or doesn't finish, HQ hands it to the CTO chat to look into and fix. It's listed here so it never lands in Review. Last 14 days.</p>`
+    + (L.length ? L.map(x => `<div style="display:flex;gap:12px;align-items:center;justify-content:space-between;padding:10px 0;border-top:1px solid rgb(var(--fg) / .08)"><div><b>${esc(x.title || '')}</b><span style="display:block;opacity:.6;font-size:13px;margin-top:2px">${esc(when(x.createdAt))}${x.why ? ' · ' + esc(String(x.why).slice(0, 160)) : ''}</span></div>${x.chatId ? `<button class="sbtn" data-wopen="${esc(x.chatId)}">Open chat</button>` : ''}</div>`).join('') : '<p class="sub2">Nothing caught. Every job ran fine.</p>'));
+}
+document.addEventListener('click', e => { const b = e.target.closest?.('[data-wopen]'); if (b) location.hash = '#/c/' + b.dataset.wopen; });
 function rulesPane() {
   const R = ST.rules; if (!R) return card('RULES CHECK-UP', '<p class="sub2">This part turns on the next time HQ restarts.</p>');
   const open = R.changes.filter(c => c.status === 'open'), rest = R.changes.filter(c => c.status !== 'open'), rep = open.filter(c => c.kind === 'repeat').length, clash = open.filter(c => c.kind === 'contradiction').length, cut = open.filter(c => c.kind === 'cut' || c.kind === 'size'), less = cut.reduce((n, c) => n - c.growth, 0);
-  const line = open.length ? [rep ? `${rep} from things you kept telling Claude` : '', clash ? `${clash} where two rules disagree` : '', cut.length ? `${cut.length} cut${cut.length > 1 ? 's' : ''} that make${cut.length > 1 ? '' : 's'} your rules ${less.toLocaleString()} characters shorter` : ''].filter(Boolean).join(', ') + '. ' : '';
+  const base = open.length ? open : R.changes.filter(c => c.status === 'applied'), brep = base.filter(c => c.kind === 'repeat').length, bclash = base.filter(c => c.kind === 'contradiction').length, bcut = base.filter(c => c.kind === 'cut' || c.kind === 'size'), bless = bcut.reduce((n, c) => n - c.growth, 0);
+  const line = base.length ? [brep ? `${brep} from things you kept telling Claude` : '', bclash ? `${bclash} where two rules disagree` : '', bcut.length ? `${bcut.length} cut${bcut.length > 1 ? 's' : ''} that make${bcut.length > 1 ? '' : 's'} your rules ${bless.toLocaleString()} characters shorter` : ''].filter(Boolean).join(', ') + '. ' : '';
   const top = R.busy ? `<div class="rctop"><b class="rcn spin">…</b><div><strong>${esc(R.busy)}</strong><span>This takes a few minutes. You can leave this page.</span></div></div>`
-    : `<div class="rctop"><b class="rcn">${open.length}</b><div><strong>${open.length ? `change${open.length > 1 ? 's' : ''} wait${open.length > 1 ? '' : 's'} for your yes` : R.last ? 'changes to make. Your rules look good' : 'No check-up yet'}</strong><span>${R.error ? `<em class="warnc">${esc(R.error)}</em> ` : ''}${R.last ? `${line}From ${R.stats.messages} of your messages in ${R.stats.chats} chats, checked ${rDay(R.last)}.` : 'HQ reads what you typed in the last 30 days and finds what you had to repeat.'}</span></div><button class="sbtn p" id="rulesnow">${R.last ? 'Check again now' : 'Start the check-up'}</button></div>`;
+    : `<div class="rctop"><b class="rcn${open.length ? '' : ' ok'}">${open.length}</b><div><strong>${open.length ? `change${open.length > 1 ? 's' : ''} wait${open.length > 1 ? '' : 's'} for your yes` : R.last ? 'All looked at' : 'No check-up yet'}</strong><span>${R.error ? `<em class="warnc">${esc(R.error)}</em> ` : ''}${R.last ? `${line}From ${R.stats.messages} of your messages in ${R.stats.chats} chats, checked ${rDay(R.last)}.` : 'HQ reads what you typed in the last 30 days and finds what you had to repeat.'}</span></div><button class="sbtn" id="rulesnow">${R.last ? 'Check again now' : 'Start the check-up'}</button></div>`;
   return `<section class="lcard">${top}</section>` + [...open, ...rest].map(ruleCard).join('')
     + card('HOW IT WORKS', grp('', [r2('Check my rules once a month', tg('rulesMonthly'), PR.rulesMonthly ? `On. Next check around ${rDay(R.next)}, on your own Claude plan.` : 'Off. You can still check any time.')])
       + lockGrid(['Nothing changes without your tap', 'Every file is copied first, and Undo puts it back', 'It never touches a rule about safety, money or privacy', 'Your rules win']));
@@ -3084,17 +3451,115 @@ function ruleCard(c) {
   const off = c.status !== 'open', show = !off && !rulesOpen.has(c.id) || off && rulesOpen.has(c.id);
   const K = { cut: ['−', 'Shorter, same meaning'], size: ['−', 'Chats re-read this every step'], contradiction: ['⇄', 'Two rules disagree'], repeat: ['↻', c.chats > 1 ? `You said it in ${c.chats} chats` : 'You kept saying it'] }[c.kind] || ['↻', 'You kept saying it'];
   const since = c.status === 'applied' && c.since ? `<p class="rcs ${c.since.n ? 'warnc' : 'okc'}">${c.since.n ? `Since you applied it, this came up ${c.since.n} more time${c.since.n > 1 ? 's' : ''}${c.since.last ? `, last: "${esc(short(c.since.last.text, 90))}" (${rDay(c.since.last.at)})` : ''}.` : `Since you applied it, this hasn't come up again (checked ${rDay(c.since.at)}).`}</p>` : '';
-  return `<section class="lcard rcard ${c.kind} ${c.status}"><div class="rch"><span class="rci">${K[0]}</span><h5>${esc(c.title)}</h5><span class="pill">${K[1]}</span><span class="pill ${c.growth < 0 ? 'g' : ''}">${Math.abs(c.growth).toLocaleString()} characters ${c.growth < 0 ? 'shorter' : 'longer'}</span><span class="rcf">${esc(c.label)}</span></div>
+  return `<section class="lcard rcard ${c.kind} ${c.status}"><div class="rch"><span class="rci">${K[0]}</span><div><h5>${esc(c.title)}</h5><div class="rcm"><span class="pill">${K[1]}</span><span class="pill ${c.growth < 0 ? 'g' : ''}">${Math.abs(c.growth).toLocaleString()} characters ${c.growth < 0 ? 'shorter' : 'longer'}</span><span class="rcf">${esc(c.label)}</span></div></div></div>
     <p class="rcw">${esc(c.why)}</p>${c.detail ? `<p class="rcx">${esc(c.detail)}</p>` : ''}${since}
     ${show ? `${c.quotes.length || c.fileQuote ? `<div class="rcq">${c.quotes.map(q => `<div><q>${esc(q.text)}</q><em>You, ${rDay(q.at)}</em></div>`).join('')}${c.fileQuote ? `<div><q>${esc(c.fileQuote)}</q><em>Your rules file says</em></div>` : ''}</div>` : ''}
     <div class="rcd"><div><em>NOW</em><pre>${b.map(x => `<span class="${has(a, x) ? '' : 'del'}">${esc(x)}</span>`).join('\n')}</pre></div><div><em>AFTER</em><pre>${a.length && c.after ? a.map(x => `<span class="${has(b, x) ? '' : 'add'}">${esc(x)}</span>`).join('\n') : '<span class="gone">This part is gone.</span>'}</pre></div></div>
     ${c.kind === 'cut' || c.kind === 'size' ? '<p class="rct">Red means text that would be taken out. Nothing is broken.</p>' : ''}
     ${ok ? `<p class="rct">Tested on <b>${ok} of your past asks</b>: ${[['better', n('better') + ' came out better'], ['same', n('same') + ' the same'], ['worse', n('worse') ? n('worse') + ' worse' : 'none worse']].map(x => x[1]).join(', ')}.</p>` : ''}
-    ${rulesTests.has(c.id) ? t.filter(x => x.verdict !== 'error').map(x => `<div class="rctest"><b>${{ better: 'Better', same: 'The same', worse: 'Worse' }[x.verdict]}</b> <q>${esc(short(x.ask, 160))}</q><p><em>Now</em>${esc(x.old)}</p><p><em>After</em>${esc(x.new)}</p><small>${esc(x.why)}</small></div>`).join('') : ''}` : ''}
+    ${rulesTests.has(c.id) ? t.filter(x => x.verdict !== 'error').map(x => `<div class="rctest ${x.verdict}"><b>${{ better: 'Better', same: 'Same', worse: 'Worse' }[x.verdict]}</b><p><q>${esc(short(x.ask, 200))}</q> ${esc(short(x.why, 260))}</p></div>`).join('') : ''}` : ''}
     <div class="rcb">${c.status === 'open' ? `<button class="sbtn p" data-rop="apply" data-id="${c.id}">Apply</button><button class="sbtn" data-rop="skip" data-id="${c.id}">Skip</button>` : c.status === 'applied' ? `<b class="okc">✓ Applied, backed up</b><button class="sbtn" data-rop="undo" data-id="${c.id}">Undo</button>` : `<span class="sub2">Skipped</span><button class="sbtn" data-rop="unskip" data-id="${c.id}">Bring it back</button>`}
-      <button class="lnk" data-rtog="${c.id}">${show ? 'Hide the change' : 'See the change'}</button>${show && ok ? `<button class="lnk" data-rtest="${c.id}">${rulesTests.has(c.id) ? 'Hide the tests' : 'See the tests'}</button>` : ''}</div></section>`;
+      <button class="lnk" data-rtog="${c.id}">${show ? 'Hide the change' : 'See the change'}</button>${ok ? `<button class="lnk" data-rtest="${c.id}"${show ? '' : ' data-rhid="1"'}>${show && rulesTests.has(c.id) ? 'Hide the tests' : 'See the tests'}</button>` : ''}</div></section>`;
 }
 const lockGrid = list => `<div class="lkg">${list.map(x => `<span>${LOCKI}${x}</span>`).join('')}</div>`;
+
+// Look page below Theme and Preview, like LOYA's (the owner's screen recording 12-14)
+let LPAINT = null;
+const LSW = ['#e5484d', '#e54666', '#e93d82', '#d6409f', '#c84fb8', '#ab4aba', '#8e4ec6', '#6e56cf', '#5b5bd6', '#3e63dd', '#0090ff', '#7ce2fe', '#00a2c7', '#12a594', '#30a46c', '#46a758', '#3e9b4f', '#bdee63', '#86ead4', '#ffe629', '#ffc53d', '#f76b15', '#a18072', '#978365', '#ad7f58', '#8b8d98', '#80838d', '#7c7b8a', '#6f7d74', '#7a7d6f', '#857e72'];
+const PALD = { ocean: ['Ocean', 'Blues and teals'], sunset: ['Sunset', 'Oranges, golds and reds'], berry: ['Berry', 'Violets and pinks'], forest: ['Forest', 'Greens with a warm one'], bluegold: ['Blue and gold', 'Two families that pair'], grays: ['Grays', 'Each section on its own gray'] };
+const ICOLN = { '#1aa3c9': 'Cyan', '#3349ac': 'Indigo' };
+function setIconColor(i) { // the settings icon tiles: how they're colored (Look > Section and icon colors)
+  const m = PR.settingsIcons || 'kit', pal = PALETTES[PR.sectionPalette] || PALETTES.ocean;
+  if (m === 'kit') return '';
+  const c = m === 'one' ? PR.accent : m === 'two' ? (i % 2 ? PR.iconColor2 : PR.iconColor1) : m === 'set' ? pal[i % pal.length] : LSW[(i * 5) % LSW.length];
+  return ` style="--ic:${c}"`;
+}
+function lookRest(st, pal) {
+  const ck = on => on ? '<em class="lck">✓</em>' : '', kitN = KITS.find(k => k[0] === st.kit)?.[1] || 'Original';
+  const secs = S.sections, sid = LPAINT && secs.find(x => x.id === LPAINT) ? LPAINT : secs[0]?.id, sec = secs.find(x => x.id === sid), own = st.sectionColors[sid];
+  const opt = (k, v, name, desc, thumb) => `<button class="lopt ${st[k] === v ? 'on' : ''}" data-k="${k}" data-v="${v}"><i class="lth">${thumb}</i><div><b>${name}${ck(st[k] === v)}</b><span>${desc}</span></div></button>`;
+  const tile = (k, v, name, desc, inner, cls = '') => `<button class="ltile ${cls} ${String(st[k]) === String(v) ? 'on' : ''}" data-k="${k}" data-v="${v}"><div class="ltv">${inner}</div><b>${name}${ck(String(st[k]) === String(v))}</b><span>${desc}</span></button>`;
+  const mth = (bg, side, bar) => `<u style="background:${bg}"><s style="background:${side}"></s><em style="background:${bar}"></em><em></em><em></em></u>`;
+  const bgth = c => `<u class="${c}"><em></em><em></em></u>`;
+  const stl = c => `<u class="${c}"><s></s><em></em><em></em><b></b></u>`;
+  const ico = `<svg viewBox="0 0 24 24"><path d="M4 12a8 7 0 1 1 3.5 5.8L4 19l1-3.2A7 7 0 0 1 4 12z"/></svg><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4"/></svg>`;
+  const spc = g => `<u style="gap:${g}px;padding:${g + 4}px 14px"><em></em><em></em><em></em></u>`;
+  const segRow = (t, d, k, opts, pre = '') => `<div class="lrow"><div><b>${t}</b><span>${d}</span></div><div class="lrc">${pre}${seg(k, opts)}</div></div>`;
+  const lk = (t, d) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${d}</span></div><em class="lockp">${LOCKI} LOCKED</em></div>`;
+  const im = st.settingsIcons || 'kit', icSet = Object.keys(SETI).slice(0, 8);
+  const c1 = im === 'one' ? st.accent : im === 'two' ? st.iconColor1 : im === 'set' ? pal[0] : im === 'own' ? LSW[0] : '#1aa3c9', c2 = im === 'one' ? st.accent : im === 'two' ? st.iconColor2 : im === 'set' ? pal[1] : im === 'own' ? LSW[5] : '#3349ac';
+  const IMD = { kit: 'From the kit: two in turn', two: 'Two colors you pick, in turn', one: 'All one color: your accent', set: 'From the section colors, in order', own: 'Each icon its own color' };
+  return card('COLORS', `<b class="lk">Theme kit</b><p class="sub2">One tap sets the colors, the panels and what's behind them. Change any part below.</p><div class="kitg2">${KITS.map(([id, n, c]) => `<button class="kt ${st.kit === id ? 'on' : ''}" data-k="kit" data-v="${id}"><div class="kp" style="--a:${c[2]};--b:${c[0]};--c:${c[1]}"><nav><i></i><i></i><i></i><i></i></nav><div><u></u><u></u><u></u><em>Yes</em></div></div><b>${n}${ck(st.kit === id)}</b><span>${KITD[id]}</span></button>`).join('')}</div>
+      <p class="lok">✓ ${esc(kitN)}: ${esc(KITD[st.kit] || '')}. Give a section a color of its own below.</p>`, 'Every color has matching steps for dark and light')
+    + card('PAINT', `<div class="lchips">${secs.map(x => `<button class="${x.id === sid ? 'on' : ''}" data-lpaint="${esc(x.id)}">${esc(x.name)}</button>`).join('')}</div>
+      ${sec ? `<div class="lwear"><b>${esc(sec.name)} wears ${own ? 'its own color' : esc(kitN)}</b><span>${own ? 'Its buttons, tile and dot take this color. "As it was" puts it back.' : 'The old look. Give it a color of its own below, or a kit color to paint every part.'}</span></div>
+      <div class="lchips"><button class="${own ? '' : 'on'}" data-scclear="${esc(sid)}">Same as every section · ${esc(kitN)}</button>${KITS.map(([id, n, c]) => `<button class="${own === c[2] ? 'on' : ''}" data-sc="${esc(sid)}" data-v="${c[2]}">${id === 'original' ? '' : `<i style="background:${c[2]}"></i>`}${n}</button>`).join('')}</div>
+      <b class="lk">${esc(sec.name)} color</b><p class="sub2">${own ? 'Its own color.' : 'As it was. Pick a color to keep the old look in that color.'}</p>
+      <div class="lchips"><button class="${own ? '' : 'on'}" data-scclear="${esc(sid)}">As it was</button></div>
+      <div class="lsw">${LSW.map(c => `<button class="${own === c ? 'on' : ''}" data-sc="${esc(sid)}" data-v="${c}" style="background:${c}" title="${c}"></button>`).join('')}<input type="color" data-scpick="${esc(sid)}" value="${own || pal[0]}" title="Any color"></div>` : ''}`, 'Tap any part of the window to color it')
+    + card('SECTION AND ICON COLORS', `<b class="lk">Section colors</b><p class="sub2">Colors picked to go together. Each section takes the next one.</p>
+      <div class="lpal">${Object.keys(PALETTES).map(p => `<button class="${st.sectionPalette === p ? 'on' : ''}" data-k="sectionPalette" data-v="${p}"><div>${PALETTES[p].map(c => `<i style="background:${c}"></i>`).join('')}</div><b>${PALD[p][0]}${p === 'ocean' ? ' <u>Kit\'s</u>' : ''}</b><span>${PALD[p][1]}</span></button>`).join('')}</div>
+      <div class="lsecs">${secs.map((x, i) => `<button data-lpaint="${esc(x.id)}"><span class="lsi" style="color:${st.sectionColors[x.id] || pal[i % pal.length]}">${ICONS[x.icon] || ICONS.folder}</span><b>${esc(x.name)}</b><em>${st.sectionColors[x.id] ? `<i style="background:${st.sectionColors[x.id]}"></i>Own` : esc(kitN)}</em></button>`).join('')}</div>
+      <div class="lrow"><div><b>Buttons wear the section's color</b><span>Off: every section's buttons and links stay the accent color</span></div>${tg('buttonsSectionColor')}</div>
+      <div class="lrow"><div><b>Settings icons</b><span>Their colors, apart from the sections'</span></div></div>
+      ${segRow('How they\'re colored', IMD[im], 'settingsIcons', [['kit', 'From the kit'], ['two', 'Two in turn'], ['one', 'One color'], ['set', 'The set'], ['own', 'Each its own']])}
+      <div class="licons">${icSet.map((id, i) => `<span class="si ${i % 2 ? 'b' : 'a'}"${setIconColor(i)}>${seti(id)}</span>`).join('')}</div>
+      <div class="lcc"><label><i style="background:${c1}">${im === 'two' ? `<input type="color" data-k="iconColor1" value="${st.iconColor1}">` : ''}</i><div><b>Color 1${ICOLN[c1] ? ' · ' + ICOLN[c1] : ''}</b><span>${im === 'two' ? 'Tap the square to change it' : 'From the set'}</span></div></label><label><i style="background:${c2}">${im === 'two' ? `<input type="color" data-k="iconColor2" value="${st.iconColor2}">` : ''}</i><div><b>Color 2${ICOLN[c2] ? ' · ' + ICOLN[c2] : ''}</b><span>${im === 'two' ? 'Tap the square to change it' : 'From the set'}</span></div></label></div>`, 'Their own colors, apart from the kit\'s main one')
+    + `<div class="lgrid2 a">` + card('MODE', `<b class="lk">Light, dark or system</b><div class="lopts">${opt('mode', 'light', 'Light', 'Light all over', mth('#f4f5f7', '#e2e4e8', '#3cc5f7'))}${opt('mode', 'dark', 'Dark', 'Dark all over', mth('#111317', '#1b1e23', '#3cc5f7'))}${opt('mode', 'system', 'System', 'Follows your Mac or iPhone, day and night', mth('linear-gradient(105deg,#f4f5f7 50%,#111317 50%)', '#cfd2d8', '#3cc5f7'))}</div>
+      <hr class="lhr"><b class="lk">Background</b><p class="sub2">The window behind everything</p><div class="lopts">${opt('background', 'glass', 'Glass', 'Frosted panels on a lit window', bgth('g'))}${opt('background', 'plain', 'Plain dark', 'Dark gray, the most contrast', bgth('p'))}${opt('background', 'glow', 'Dark glow', 'Dark gray, a faint glow in the corners', bgth('w'))}</div>`)
+    + `<div>` + card('STYLE', `<b class="lk">Style</b><p class="sub2">Corners, glass, shadows and speed, picked together</p><div class="ltiles s5">${tile('theme', 'community', 'Community', 'Black, solid cards, a soft glow', stl('c'))}${tile('theme', 'loya', 'LOYA OS', 'Frosted glass, soft corners', stl('l'))}${tile('theme', 'soft', 'Soft', 'Rounder, more glass, slower', stl('s'))}${tile('theme', 'crisp', 'Crisp', 'Tight corners, sharp and quick', stl('k'))}${tile('theme', 'solid', 'Solid', 'No glass, flat window, most contrast', stl('d'))}</div>`)
+    + card('REPLIES', `<b class="lk">Replies</b><p class="sub2">How chats answer. One switch for the whole Mac.</p><div class="ltiles s2 tall">${tile('replies', 'cards', 'Cards', 'A line or two, then a visual made for that reply', '<u class="rpc"><hr><div><b>3</b><hr><hr></div><p><i></i><i></i><i></i></p></u>')}${tile('replies', 'words', 'Words', 'Plain words, as before', '<u class="rpw"><hr><hr><hr><hr><hr></u>')}</div>`) + `</div></div>`
+    + `<div class="lgrid2 b">` + card('FONT', `<b class="lk">Font</b><p class="sub2">The words everywhere. Big headings stay as they are.</p><div class="ltiles s4">${[['inter', 'Inter', 'Clean and even, made for screens', 'Inter, sans-serif'], ['sf', 'San Francisco', 'The Mac and iPhone\'s own', '-apple-system, system-ui, sans-serif'], ['rounded', 'Rounded', 'Soft ends, friendly', 'ui-rounded, "SF Pro Rounded", sans-serif'], ['serif', 'Serif', 'Like a book or a paper', 'ui-serif, Georgia, serif']].map(([v, n, d, f]) => tile('font', v, n, d, `<b style="font-family:${f}">Aa</b><small style="font-family:${f}">Hello</small>`, 'fnt')).join('')}</div>`)
+    + card('TEXT', `<b class="lk">Text size</b><p class="sub2">How big the words are in HQ.</p><div class="ltext wrng" style="--v:${(st.textScale - 85) / 65 * 100}%">${rng('textScale', 85, 150, 5, v => v + '%')}<div class="lmarks">${[85, 100, 115, 130, 150].map(v => `<span style="left:${(v - 85) / 65 * 100}%">${v}%</span>`).join('')}</div></div><div class="lnote"><b>Words wrap, never cut short.</b><span>Menus and pop-ups stay where they are; only the words grow or shrink.</span></div>`) + `</div>`
+    + `<div class="lgrid2 c">` + card('ICONS', `<b class="lk">Icon style</b><p class="sub2">How heavy the line icons are</p><div class="ltiles s3">${tile('iconWeight', 'thin', 'Thin', 'Light and airy', `<span class="lic" style="--w:1.2">${ico}</span>`)}${tile('iconWeight', 'line', 'Line', 'HQ\'s own', `<span class="lic" style="--w:1.8">${ico}</span>`)}${tile('iconWeight', 'bold', 'Bold', 'Easiest to see', `<span class="lic" style="--w:2.5">${ico}</span>`)}</div>`)
+    + card('SPACING', `<b class="lk">Spacing</b><p class="sub2">Room inside and between things</p><div class="ltiles s3">${tile('spacing', 'compact', 'Compact', 'More on the screen', `<span class="lsp">${spc(2)}</span>`)}${tile('spacing', 'normal', 'Normal', 'HQ\'s own', `<span class="lsp">${spc(4)}</span>`)}${tile('spacing', 'roomy', 'Roomy', 'More air', `<span class="lsp">${spc(7)}</span>`)}</div>`) + `</div>`
+    + card('MOTION AND TIME', segRow('Animations', 'Full: every move. Lite: lighter and quicker, easier on the battery. Off: instant.', 'animations', [['full', 'Full'], ['lite', 'Lite'], ['off', 'Off']], `<i class="ldot ${st.animations}"></i>`)
+      + segRow('Reduce motion', 'Like my Mac follows your Mac\'s own setting. On keeps things still.', 'reduceMotion', [['device', 'Like my Mac'], ['on', 'On'], ['off', 'Off']])
+      + segRow('Clock', 'Every time the app shows', 'clock', [['device', 'Device'], ['12', '12-hour'], ['24', '24-hour']], `<em class="lnow">${tm(Date.now())}</em>`)
+      + `<div class="lrow"><div><b>Sounds</b><span>Small sounds for taps, sends and replies. Only on this device.</span></div><div class="lrc"><div class="seg">${[[true, 'On'], [false, 'Off']].map(([v, l]) => `<button data-sndon="${v}" class="${sndCfg().on === v ? 'on' : ''}">${l}</button>`).join('')}</div></div></div>`)
+    + soundsCard()
+    + card('KEPT THIS WAY', `<div class="lkgrid">${lk('Corner radius, blur, shadows and motion timings as their own knobs', 'Looks come as a set, so a screen never ends up half one look and half another.')}${lk('A look never touches your chats', 'Colors, fonts and spacing change how HQ looks, never what\'s in a chat.')}${lk('Reset Look keeps your section colors', 'It puts the theme, kit, font and spacing back; your sections keep their colors.')}${lk('Words wrap, never cut short', 'Bigger text makes lines wrap; nothing gets cut off.')}</div>`);
+}
+
+// app sounds: made right here (no sound files), kept per device
+const SNDS = [['taps', 'Taps'], ['send', 'Send'], ['done', 'Done'], ['error', 'Something went wrong'], ['switches', 'Switches'], ['needs', 'A chat needs your yes']];
+const SNDL = ['Off', 'Low', 'Half', 'Full', 'Loud'], SNDG = [0, .12, .3, .55, .9];
+const sndCfg = () => { let c = {}; try { c = JSON.parse(localStorage.getItem('hq.sounds') || '{}'); } catch {} return { on: !!c.on, vol: Object.fromEntries(SNDS.map(([k]) => [k, c.vol?.[k] ?? 3])) }; };
+const sndSave = c => localStorage.setItem('hq.sounds', JSON.stringify(c));
+let SNDX;
+let PRB_ST = {};
+// Problem reports: names and counts only, sent by the server just when the switch is on and the copy has a line.
+const PRB = { errors: [], pages: {}, rough: {} };
+const prbPage = () => { const h = location.hash.replace(/^#\/?/, '').split('/'); return (h[0] === 'settings' ? h.slice(0, 2).join('/') : h[0]) || 'chats'; };
+addEventListener('error', e => { if (PRB.errors.length < 20) PRB.errors.push({ m: String(e.message || 'error'), at: String(e.filename || '').split('/').pop() + ':' + (e.lineno || 0) }); });
+addEventListener('unhandledrejection', e => { if (PRB.errors.length < 20) PRB.errors.push({ m: String(e.reason && e.reason.message || e.reason || 'rejected'), at: 'promise' }); });
+addEventListener('hashchange', () => { const n = prbPage(); PRB.pages[n] = (PRB.pages[n] || 0) + 1; });
+{ let last = performance.now(); setInterval(() => { const now = performance.now(); if (now - last > 2500 && document.visibilityState === 'visible') { const k = prbPage() + ' froze'; PRB.rough[k] = (PRB.rough[k] || 0) + 1; } last = now; }, 1000); }
+{ let el = null, n = 0, t0 = 0; document.addEventListener('click', e => { const now = Date.now(); if (e.target === el && now - t0 < 1200) { if (++n === 4) { const k = prbPage() + ' tapped over and over'; PRB.rough[k] = (PRB.rough[k] || 0) + 1; } } else { el = e.target; n = 1; t0 = now; } }, true); }
+setInterval(() => {
+  if (!PRB.errors.length && !Object.keys(PRB.pages).length && !Object.keys(PRB.rough).length) return;
+  let names = []; try { names = [PR && PR.appName || 'HQ', ...((S && S.sections) || []).map(x => x.name || x.title)]; } catch {}
+  const body = { errors: PRB.errors.splice(0), pages: PRB.pages, rough: PRB.rough, names }; PRB.pages = {}; PRB.rough = {};
+  fetch('/api/feedback/problems', { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
+}, 5 * 60000);
+
+function hqSound(kind, force) {
+  const c = sndCfg(); if (!force && !c.on) return; const g0 = SNDG[c.vol[kind] ?? 3]; if (!g0) return;
+  try { SNDX ||= new (window.AudioContext || window.webkitAudioContext)(); if (SNDX.state === 'suspended') SNDX.resume(); } catch { return; }
+  const T = { taps: [[1700, 0, .03]], switches: [[1100, 0, .035], [1500, .045, .035]], send: [[520, 0, .12, 940]], done: [[660, 0, .14], [990, .11, .2]], error: [[330, 0, .16], [247, .14, .24]], needs: [[880, 0, .1], [880, .13, .1], [1175, .26, .18]] }[kind] || [];
+  const t0 = SNDX.currentTime + .01;
+  for (const [f, at, d, f2] of T) { const o = SNDX.createOscillator(), g = SNDX.createGain(); o.type = kind === 'taps' || kind === 'switches' ? 'triangle' : 'sine';
+    o.frequency.setValueAtTime(f, t0 + at); if (f2) o.frequency.exponentialRampToValueAtTime(f2, t0 + at + d);
+    g.gain.setValueAtTime(0, t0 + at); g.gain.linearRampToValueAtTime(g0 * .5, t0 + at + .008); g.gain.exponentialRampToValueAtTime(.0001, t0 + at + d);
+    o.connect(g).connect(SNDX.destination); o.start(t0 + at); o.stop(t0 + at + d + .02); }
+}
+window.hqSound = hqSound;
+function soundsCard() {
+  const c = sndCfg();
+  return `<section class="lcard"><h4>MORE</h4><b class="lk">Which sounds, and how loud</b><p class="sub2">${c.on ? 'Tap the play button to hear one.' : 'Sounds are off on this device. Turn them on above to hear these.'}</p><div class="lsnds">${SNDS.map(([k, n]) => `<div class="lsnd"><b>${n}</b><button class="lplay" data-sndplay="${k}" title="Play"><svg viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg></button><div class="wrng" style="--v:${c.vol[k] * 25}%"><input type="range" min="0" max="4" step="1" value="${c.vol[k]}" data-snd="${k}"><div class="lmarks">${SNDL.map((l, i) => `<span style="left:${i * 25}%">${l}</span>`).join('')}</div></div></div>`).join('')}</div></section>`;
+}
+// taps and switches anywhere in the app
+document.addEventListener('click', e => { const t = e.target.closest?.('input[type=checkbox], button, .tg, a'); if (!t || t.closest('[data-sndplay]')) return; hqSound(t.matches('input[type=checkbox], .tg') || t.querySelector?.(':scope > input[type=checkbox]') ? 'switches' : 'taps'); }, true);
 
 const KEYMAP = () => [['⌘ N', 'New chat', ['cmd', 'n']], ['⌘ K', 'Find any chat or page', ['cmd', 'k']], ['⌘ ,', 'Settings', ['cmd', ',']], [`⌘ 1 to ${Math.min(9, Math.max(1, S.sections.length))}`, 'Switch section', ['cmd', ...S.sections.slice(0, 9).map((_, i) => String(i + 1))]], ['⌘ ⇧ M', 'Talk instead of typing', ['cmd', 'shift', 'm']], ['⌘ ⇧ P', 'Pages', ['cmd', 'shift', 'p']], ['⌘ ⇧ D', 'Decisions', ['cmd', 'shift', 'd']], [PR.sendKey === 'cmd' ? '⌘ return' : 'return', 'Send a message', PR.sendKey === 'cmd' ? ['cmd', 'return'] : ['return']], ['esc', 'Close pop-ups', ['esc']], ['⌘ R', 'Reload HQ', ['cmd', 'r']], ['⌘ Q', 'Quit HQ', ['cmd', 'q']]];
 const KB = [[['esc', 'esc', 1.2], ...'1234567890'.split('').map(k => [k, k])], [['tab', 'tab', 1.6], ...'qwertyuiop'.split('').map(k => [k, k.toUpperCase()])], [...'asdfghjkl'.split('').map(k => [k, k.toUpperCase()]), ['return', 'return', 1.8]], [['shift', '⇧', 1.6], ...'zxcvbnm'.split('').map(k => [k, k.toUpperCase()]), [',', ','], ['.', '.'], ['up', '↑']], [['ctrl', '^'], ['opt', '⌥'], ['cmd', '⌘', 1.2], ['space', '', 5], ['cmd', '⌘', 1.2], ['left', '←'], ['down', '↓'], ['right', '→']]];
@@ -3137,7 +3602,7 @@ function wirePanes(el) {
   // rules
   qa('[data-rop]').forEach(b => b.onclick = async () => { b.disabled = true; const r = await post('/api/rules', { op: b.dataset.rop, id: b.dataset.id }); if (r.error) toast(r.error, 5000); else { ST.rules = r; toast({ apply: 'Applied. Your old file is backed up.', skip: 'Skipped', undo: 'Put back the way it was', unskip: 'Back on the list' }[b.dataset.rop], 2200); } renderSettings(); });
   qa('[data-rtog]').forEach(b => b.onclick = () => { const i = b.dataset.rtog; rulesOpen.has(i) ? rulesOpen.delete(i) : rulesOpen.add(i); renderSettings(); });
-  qa('[data-rtest]').forEach(b => b.onclick = () => { const i = b.dataset.rtest; rulesTests.has(i) ? rulesTests.delete(i) : rulesTests.add(i); renderSettings(); });
+  qa('[data-rtest]').forEach(b => b.onclick = () => { const i = b.dataset.rtest; if (b.dataset.rhid) { rulesOpen.has(i) ? rulesOpen.delete(i) : rulesOpen.add(i); rulesTests.add(i); } else rulesTests.has(i) ? rulesTests.delete(i) : rulesTests.add(i); renderSettings(); }); // See the tests on every card that has tests (the owner 12-14); on a folded card it opens the change too
   q('#rulesnow') && (q('#rulesnow').onclick = async () => { const r = await post('/api/rulescheck', {}); if (r.error) return toast(r.error, 4000); ST.rules = r; renderSettings(); });
   // sidebar & keys
   q('#keysreset') && (q('#keysreset').onclick = () => { if (confirm('Put Sidebar & keys back to the start? Your sections and groups stay where they are.')) saveSet({ sort: 'needs', openOnLaunch: 'last', sideWidth: 470, textScale: 100, sendKey: 'return', unreadDots: true, counts: true, groupsStart: 'open', pinnedTop: true, numKeysAnswer: true, pageWidth: 0, secHidden: [] }).then(renderSettings); });
@@ -3172,68 +3637,161 @@ function paneHTML() {
   const st = PR, a = ST.account || {}, u = ST.usage, m = ST.mac || {}, g = ST.goals || {};
   switch (setPane) {
     case 'goal': {
-      const past = g.past || [];
-      return `<h2>GOAL</h2><p class="sub2">What you're working toward. Every chat sees it, and each section can have its own beside it.</p>
-        <div class="goalcard"><span class="sub2">MAIN GOAL${g.main ? ` · since ${new Date(g.main.since).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}` : ''}</span><b>${esc(g.main?.text || 'No goal set yet')}</b>${g.main?.number ? `<span class="sub2">Target: ${esc(g.main.number)} ${esc(g.main.unit)}</span>` : ''}</div>
-        <h3>Switch focus</h3><div class="sgroup" style="padding:14px 16px">
-          <textarea class="stext" id="gtext" placeholder="Your new goal, in your own words">${esc(g.main?.text || '')}</textarea>
-          <div style="display:flex;gap:8px;margin:8px 0"><input class="sinput sm" id="gnum" placeholder="Number (optional)" value="${esc(g.main?.number || '')}"><input class="sinput sm" id="gunit" placeholder="Unit, like $ / month" value="${esc(g.main?.unit || '')}"></div>
-          <div class="sub2">For</div><div class="chipsel" id="gfor">${[['all', 'Everything'], ...S.sections.map(s => [s.id, s.name])].map(([v, l]) => `<button data-v="${v}" class="${(g.main?.for || 'all') === v ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>
-          ${g.main ? `<div class="sub2" style="margin-top:10px">The old goal ended because it was</div><div class="chipsel" id="ghow">${[['switched', 'Switched'], ['hit', 'Hit'], ['dropped', 'Dropped']].map(([v, l], i) => `<button data-v="${v}" class="${i ? '' : 'on'}">${l}</button>`).join('')}</div>` : ''}
-          <div style="margin-top:12px"><button class="sbtn p" id="gsave">Save goal</button></div></div>
-        <h3>Each section's goal</h3>${grp('', S.sections.map(s => r2(esc(s.name), `<input class="sinput" style="width:320px" data-sg="${s.id}" placeholder="This section's goal" value="${esc(g.sections?.[s.id]?.text || '')}">`)))}
-        <p class="sub2">Section goals save when you leave the box. Chats in that section see it beside the main one.</p>
-        <h3>Past goals</h3>${past.length ? `<ul class="past">${past.map(x => `<li>${esc(x.text)} · <b>${esc(x.how)}</b> · ${new Date(x.since).toLocaleDateString()} to ${new Date(x.ended).toLocaleDateString()}</li>`).join('')}</ul>` : '<p class="sub2">None yet. Old goals are kept here, never deleted.</p>'}`;
+      const past = g.past || [], when = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+      const set = S.sections.filter(s => g.sections?.[s.id]?.text), unset = S.sections.filter(s => !g.sections?.[s.id]?.text);
+      const names = unset.length > 2 ? `${unset.slice(0, 2).map(s => esc(s.name)).join(', ')} and ${unset.length - 2} more` : unset.map(s => esc(s.name)).join(' and ');
+      return `<div class="gbox gmain"><div class="glab">MAIN GOAL</div>
+          <div class="gtxt">${esc(g.main?.text || 'No goal set yet')}</div>
+          ${g.main ? `<div class="gmeta">${g.main.number ? `Target: ${esc(g.main.number)} ${esc(g.main.unit)}` : 'No number tracked yet'} · since ${when(g.main.since)}${g.main.for && g.main.for !== 'all' ? ` · for ${esc(secName(g.main.for))}` : ''}</div>` : ''}
+          <div class="gbtns" id="gbtns"><button class="sbtn p" id="gswitch">⇄ ${g.main ? 'Switch focus' : 'Set your goal'}</button>${g.main ? '<button class="sbtn" id="gedit">✎ Edit</button>' : ''}</div>
+          <div class="gform" id="gform" hidden>
+            <textarea class="stext" id="gtext" placeholder="Your goal, in your own words"></textarea>
+            <div class="grow2"><input class="sinput sm" id="gnum" placeholder="Number (optional)"><input class="sinput sm" id="gunit" placeholder="Unit, like $ / month"></div>
+            <div class="glab2">For</div><div class="chipsel" id="gfor">${[['all', 'Everything'], ...S.sections.map(s => [s.id, s.name])].map(([v, l]) => `<button data-v="${v}" class="${(g.main?.for || 'all') === v ? 'on' : ''}">${esc(l)}</button>`).join('')}</div>
+            <div id="ghowwrap"><div class="glab2">The old goal ended because it was</div><div class="chipsel" id="ghow">${[['switched', 'Switched'], ['hit', 'Hit'], ['dropped', 'Dropped']].map(([v, l], i) => `<button data-v="${v}" class="${i ? '' : 'on'}">${l}</button>`).join('')}</div></div>
+            <div class="gbtns"><button class="sbtn p" id="gsave">Save goal</button><button class="sbtn" id="gcancel">Cancel</button></div>
+          </div></div>
+        <div class="g2"><div class="gbox"><div class="glab">EACH SECTION</div>
+            ${set.length ? set.map(s => `<div class="gline"><b>${esc(s.name)}</b><span>${esc(g.sections[s.id].text)}</span></div>`).join('') : '<p class="gnote">No section has its own goal yet. Give one a goal and its chats see it beside the main one.</p>'}
+            <div class="gsecs" id="gsecs" hidden>${S.sections.map(s => `<label class="gline"><b>${esc(s.name)}</b><input class="sinput" data-sg="${s.id}" placeholder="This section's goal" value="${esc(g.sections?.[s.id]?.text || '')}"></label>`).join('')}<p class="gnote">Saves when you leave the box.</p></div>
+            <button class="gadd" id="gsecadd"><i>+</i>${unset.length ? `Set a goal for ${names}` : 'Change section goals'}</button></div>
+          <div class="gbox"><div class="glab">PAST GOALS</div>
+            ${past.length ? past.map(x => `<div class="gline"><b>${esc(x.text)}</b><span>${esc(x.how)} · ${when(x.since)} to ${when(x.ended)}</span></div>`).join('') : '<p class="gnote">None yet. When you switch focus or hit a goal, the old one lands here with its dates.</p>'}
+            <p class="gfoot">Every goal stays here, never deleted</p></div></div>`;
     }
-    case 'accounts': return `<h2>CLAUDE ACCOUNTS</h2><p class="sub2">Every Claude plan your chats run on.</p><div class="accts"><div class="bigacct"><div class="ring" style="--p:${pct(u?.week)}"><b>${pct(u?.week)}%</b></div><div><span class="pl">${esc((a.plan || '').toUpperCase())} · this Mac's login</span><b>${esc(a.email || '')}</b><span class="inuse">In use</span> <span class="sub2">resets ${resetWord(u?.week?.resetsAt)}</span></div></div>
-      <div class="bigacct add"><b>Add a Claude account</b><span class="sub2">A second plan that takes over when this one fills. Not built yet: it needs its own sign-in folder so both stay logged in.</span></div></div>
-      ${locked(['One account at a time per chat, no hopping mid-reply', 'The week resets on Anthropic\'s clock'])}`;
-    case 'chats': return `<h2>CHATS</h2><p class="sub2">How chats start, run and tidy up.</p>
-      ${grp('Starting', [r2('New chats start in', sel('newChatSection', [['current', 'The section you\'re in'], ...S.sections.map(s => [s.id, esc(s.name)])]), 'Where a new chat goes when you press +.'),
-        r2('Sort chats', seg('sort', [['needs', 'Needs you first'], ['az', 'A to Z']]), 'Needs you first puts waiting chats on top. Nothing moves while your pointer is on the list.')])}
-      ${grp('While working', [r2('Squeeze long chats at', rng('compactAt', 250000, 1000000, 50000, kFmt), 'Claude summarizes older parts of a chat when it gets this long. Lower is faster and lighter.'),
-        r2('Squeeze while idle', tg('idleCompact'), 'When a chat over 200K sits idle, squeeze it so the next reply starts lighter.'),
-        r2('A message while a chat works', seg('msgWhileWorking', [['now', 'Goes in now'], ['wait', 'Waits its turn']]), 'Waits its turn holds your message until the reply ends.'),
-        r2('Keep my Mac fast', tg('keepMacFast'), 'Chats run at lower priority so your other apps stay smooth.'),
-        r2('Chats running at once', `<b>${st.maxRunning}</b> <button class="sbtn" data-p="usage">Change</button>`, 'Extra chats wait in line and start by themselves.')])}
-      ${grp('Tidying up', [r2('Finished chats archive themselves', tg('autoArchive'), 'A chat marked done goes to the archive after a while. Its history is kept.'),
-        r2('After', seg('archiveAfterMin', [[15, '15 min'], [30, '30 min'], [120, '2 h'], [1440, '1 day']])),
-        r2('Only chats I\'ve opened', tg('archiveOnlyOpened'), 'A done chat you haven\'t looked at stays until you open it.'),
-        r2('Archived so far', `<b>${ST.archived}</b>`)])}
-      ${locked(['Never archived: the CEO, seats from the Claude app, pinned chats, a title you typed, open asks, queued messages, a chat that is working', 'An idle chat lets go of the Mac after 10 minutes and picks back up on your next message', 'A question card never holds a chat open', 'Done shows as a green check'])}`;
+    case 'accounts': {
+      const rw = t => { if (!t) return ''; const d = new Date(t * 1000); return d.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + d.toLocaleTimeString('en-US', { hour: 'numeric', hour12: H12() }).replace(':00', ''); };
+      return `<div class="gbox"><div class="glab">YOUR ACCOUNTS <span>Add another Claude plan and chats move to it when this one fills</span></div>
+        <div class="accts2"><div class="acard on"><div class="ring" style="--p:${pct(u?.week)}"><b>${pct(u?.week)}%</b></div>
+            <div><span class="apl"><i>1</i>${esc((a.plan || 'Claude').replace(/^./, c => c.toUpperCase()))} · this Mac's login</span><b>${esc(a.email || 'Not signed in')}</b>
+              <span class="astat">${a.signedIn !== false ? `<span class="arun">✓ Running now</span>` : '<span class="arun off">Signed out</span>'}${u?.week?.resetsAt ? `<span class="ares">resets ${rw(u.week.resetsAt)}</span>` : ''}</span></div></div>
+          <button class="acard add" id="acctadd"><i>+</i><div><b>Add a Claude account</b><span>Run on a second plan when this one fills</span></div></button></div></div>`;
+    }
+    case 'chats': {
+      const after = { 15: '15 min', 30: '30 min', 120: '2 h', 1440: '1 day' }[st.archiveAfterMin] || st.archiveAfterMin + ' min';
+      const where = st.newChatSection === 'current' ? 'The section you\'re in' : secName(st.newChatSection);
+      const SV = d => `<svg viewBox="0 0 24 24">${d}</svg>`;
+      const IC = { 1: SV('<path d="M12 5v14M5 12h14"/>'), 2: SV('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>'), 3: SV('<path d="m5 12.500 4.500 4.500L19 7.500"/>'), 4: SV('<rect x="3" y="4" width="18" height="5" rx="1.500"/><path d="M5 9v10h14V9M10 13h4"/>') };
+      const stage = (n, name, line, on, tick) => `<button class="lstage${on ? ' on' : ''}" data-jump="cb${n}"><i>${IC[n]}</i><b><small>${n}</small> ${name}${tick ? ' ✅' : ''}</b><span>${line}</span></button>`;
+      const lifeDone = st.autoArchive ? `Archives after ${after}${st.archiveOnlyOpened ? ', once opened' : ''}` : 'Stays until you archive it';
+      const lk = (t, d) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${d}</span></div><em class="lockp">${LOCKI} LOCKED</em></div>`;
+      const pos = v => ((v - 250000) / 750000 * 100).toFixed(1);
+      const tag = t => `<em class="stag">${t}</em>`;
+      return `<div class="gbox"><div class="glab">A CHAT'S LIFE <span>tap a stage to jump to it</span></div>
+          <div class="life"><div class="lline"><u></u></div>${stage(1, 'Start', esc(where))}${stage(2, 'Working', `Squeezes at ${kFmt(st.compactAt)}${st.idleCompact ? ', and while idle' : ''}${st.keepMacFast ? ' · gives way to your apps' : ''}`)}${stage(3, 'Done', lifeDone, true, true)}${stage(4, 'Archived', `${ST.archived} archived · one tap brings one back`)}</div>
+          <div class="lifeex"><span class="exchip">✅ Fix the sign-up page</span><b>2:40</b> starts · <b>3:10</b> done · <b>${st.autoArchive ? `archived ${after} after${st.archiveOnlyOpened ? ' you open it' : ' it ends'}` : 'stays in the list'}</b></div></div>
+        <div class="g2 cgrid">
+          <div class="gbox" id="cb1"><div class="glab">1 · START <span>where a new chat begins</span></div><div class="sgroup">
+            <div class="srow col"><div><b>New chats start in</b><span>Where a new chat goes when you press +.</span></div><div>${sel('newChatSection', [['current', 'The section you\'re in'], ...S.sections.map(s => [s.id, esc(s.name)])])}</div></div></div></div>
+          <div class="gbox" id="cb2"><div class="glab">2 · WORKING <span>while it does the job</span></div><div class="sgroup">
+            ${r2('Needs-you first', `<label class="tg"><input type="checkbox" id="sortneeds" ${PR.sort !== 'az' ? 'checked' : ''}><i></i></label>`, 'In the chat list, chats with a question for you rise first, then ones to read, then working. Off sorts A to Z. Nothing moves while your pointer is on the list.')}
+            <div class="srow col"><div><b>Squeeze a long chat at</b><span>A long chat sums itself up at <b class="rv" data-for="compactAt">${kFmt(st.compactAt)}</b> and keeps going. Lower keeps chats quick and light on usage, higher keeps more in mind.</span>
+              ${st.compactAt !== 400000 ? '<button class="dflt" id="cmpdef">↺ Default: 400K</button>' : '<span class="dflt">↺ Default: 400K</span>'}</div>
+              <div class="wrng" style="--v:${pos(st.compactAt)}%">${rng('compactAt', 250000, 1000000, 50000, kFmt).replace(/<b class="rv".*$/, '')}<div class="rlab"><span>250K</span><span style="left:${pos(500000)}%">500K</span><span>1M</span></div></div></div>
+            ${r2('Keep my Mac fast', tg('keepMacFast'), 'Chats give way to the apps you\'re using, so your Mac stays smooth. When nothing else is busy, they run at full speed.')}
+            ${r2('Chats running at once', `<button class="sbtn op" data-p="usage">Open ›</button>`, `${st.maxRunning} at a time, so the week's usage lasts. Set in Usage & limits.`)}</div></div>
+          <div class="gbox" id="cb3"><div class="glab">3 · DONE ✅ <span>once its job is finished</span></div><div class="sgroup">
+            ${r2('Finished chats archive themselves', tg('autoArchive'), 'A ✅ chat with nothing waiting on you leaves the list by itself.')}
+            ${st.autoArchive ? r2('Archive a finished chat after', seg('archiveAfterMin', [[15, '15 min'], [30, '30 min'], [120, '2 h'], [1440, '1 day']]), 'How long a done chat sits idle first.') : ''}</div></div>
+          <div class="gbox" id="cb4"><div class="glab">4 · ARCHIVED <span>what never goes</span></div>
+            ${lk('Never archived', 'An archived chat that still needed you is the one mistake you can\'t see, so these always stay.')}
+            <div class="lchips">${['Managers', 'Pinned', 'A title you typed', 'Open asks', 'Queued messages', 'Seats from the Claude app', 'Working now'].map(x => `<span>${LOCKI}${x}</span>`).join('')}</div>
+            <p class="gfoot2">${ST.archived} archived so far. Search the chat list to bring one back.</p></div>
+        </div>
+        <div class="gbox"><div class="glab">KEPT THIS WAY <span>how chats behave</span></div><div class="lkgrid">
+          ${lk('Long chats squeeze themselves', 'Off would make a long chat stop dead at the context wall mid-job.')}
+          ${lk('An idle chat lets go of the Mac after 10 min', 'It picks back up on your next message, so a longer wait buys nothing.')}
+          ${lk('A question card never holds the chat', 'Your answer arrives as a new message, so the chat isn\'t stuck waiting on the box.')}
+          ${lk('Chats keep going through an HQ restart', 'A restart or update never stops a reply halfway.')}
+          ${lk('A chat started by another sits under it', 'You can always see which manager started what.')}
+          ${lk('Done chats go green with ✅', 'One look for done everywhere; the archive reads the same mark.')}</div></div>
+        <details class="gbox cmore"><summary class="glab">MORE</summary>
+          <div class="sgroup">${r2(`${tag('WORKING')} Squeeze a long chat while it sits idle`, tg('idleCompact'), 'A chat that sits idle past 200K squeezes before you come back, so your next message starts fast.')}
+          ${r2(`${tag('WORKING')} A message sent while a chat works`, seg('msgWhileWorking', [['now', 'Goes in now'], ['wait', 'Waits its turn']]), 'Waits its turn holds it until the reply ends.')}
+          ${st.autoArchive ? r2(`${tag('DONE ✅')} Only archive chats I have opened`, tg('archiveOnlyOpened'), 'Off: a done chat goes even if you never opened it. It\'s one tap away in Archived.') : ''}</div></details>`;
+    }
     case 'models': {
-      const card = (k, id) => { const [n, d, dots] = MODEL_INFO[id] || [id, '', 2]; return `<button class="mcard ${st[k] === id ? 'on' : ''}" data-k="${k}" data-v="${id}"><b>${n}</b><span>${d}</span><div class="dots">${[1, 2, 3, 4, 5].map(i => `<i class="${i <= dots ? 'on' : ''}"></i>`).join('')}</div></button>`; };
-      return `<h2>MODELS</h2><p class="sub2">Who starts on what. A chat you switch by hand keeps its own pick.</p>
-      <h3>Heads (your CEO)</h3><div class="mcards">${Object.keys(MODEL_INFO).map(id => card('headModel', id)).join('')}</div>${grp('', [r2('Head effort', seg('headEffort', EFFORTS))])}
-      <h3>Workers (every other chat)</h3><div class="mcards">${Object.keys(MODEL_INFO).map(id => card('workerModel', id)).join('')}</div>${grp('', [r2('Worker effort', seg('workerEffort', EFFORTS), 'More effort thinks longer and uses more of your plan.')])}
-      ${grp('More', [r2('1M memory', tg('oneM'), 'Opus and Sonnet chats hold up to 1M tokens before squeezing. Uses more of your plan.'),
-        r2('Fast mode', tg('fastMode'), 'Faster replies where the model supports it.'),
-        r2('Backup model when busy', sel('fallbackModel', modelOpts('None'))),
-        r2('Helper agents run on', sel('helperModel', modelOpts('Same as the chat')), 'The small agents a chat sends off for searches and side jobs.'),
-        r2('Show thinking summaries', tg('thinkingSummaries'), 'A folded "Thinking" line above replies.'),
-        r2('Answer style', seg('answerStyle', [['plain', 'Plain'], ['why', 'Explains why'], ['teach', 'Teaches you']])),
-        r2('Reply language', sel('replyLanguage', [['match', 'Match mine'], ...['English', 'Spanish', 'French', 'Portuguese', 'German', 'Italian', 'Japanese'].map(x => [x, x])])),
-        r2('Chats remember across chats', tg('memoryAcross'), 'Claude\'s own memory folder, shared by every chat.'),
-        r2('Sign git commits', seg('gitSign', [['on', 'On'], ['off', 'Off']]), 'Adds the "Co-Authored-By Claude" line to commits.'),
-        r2('Model and effort chips', tg('modelChips'), 'Show the model and effort pickers at the top of each chat.')])}
-      ${locked(['Claude only', 'Applies to a chat the next time it starts; an idle chat restarts on your next message'])}`;
+      const who = MWHO, mk = who === 'head' ? 'headModel' : 'workerModel', ek = who === 'head' ? 'headEffort' : 'workerEffort', whoName = who === 'head' ? 'Managers' : 'Workers';
+      const mn = id => (MODEL_INFO[id] || [id])[0], big = id => id === 'claude-opus-5-5' || id === 'claude-sonnet-5-5';
+      const sum = (m, e) => `${mn(st[m])}${big(st[m]) && st.oneM ? ' · 1M' : ''} · ${(EFFORTS.find(x => x[0] === st[e]) || [, st[e]])[1]}`;
+      const MC = { 'claude-opus-5-5': '#b18cff', 'claude-sonnet-5-5': '#5fa8ff', 'claude-haiku-5-5': '#3ddc97', 'claude-fable-5-2': '#ffc83d' };
+      const DESC = { 'claude-opus-5-5': 'Deepest thinking, for hard builds and big calls', 'claude-sonnet-5-5': 'Fast and strong, for most everyday work', 'claude-haiku-5-5': 'Quickest, and lightest on your plan', 'claude-fable-5-2': 'Newest frontier model, uses the most' };
+      const mcard = id => { const [n, , dots] = MODEL_INFO[id], [fam, ver] = n.split(' '), on = st[mk] === id, bars = Math.min(4, dots);
+        return `<div class="mcard2${on ? ' on' : ''}" style="--mc:${MC[id] || 'var(--blue)'}" data-mpick="${id}"><div class="mtop"><span class="mfam"><i></i>CLAUDE</span>${on ? `<em>${whoName}</em>` : ''}</div>
+          <div class="mname">${esc(fam.toUpperCase())} <small>${esc(ver || '')}</small></div><p>${DESC[id] || ''}</p>
+          <div class="muse">Plan use <span>${[1, 2, 3, 4].map(i => `<i class="${i <= bars ? 'on' : ''}"></i>`).join('')}</span></div>
+          ${on && big(id) ? `<div class="seg mseg">${[[false, 'Standard'], [true, '1M memory']].map(([v, l]) => `<button data-onem="${v}" class="${!!st.oneM === v ? 'on' : ''}">${l}</button>`).join('')}</div>` : ''}</div>`; };
+      const EI = EFFORTS.findIndex(x => x[0] === st[ek]), ED = ['Quick answers, light thinking', 'Thinks when it needs to', 'Thinks each step through', 'Thinks long on the hard parts', 'Thinks as long as it takes'];
+      const R = 130, cx = 170, cy = 165, pt = i => { const t = Math.PI - i * Math.PI / 4; return [cx + R * Math.cos(t), cy - R * Math.sin(t)]; };
+      const arc = i => { const [x, y] = pt(i); return `M ${cx - R} ${cy} A ${R} ${R} 0 0 1 ${x.toFixed(1)} ${y.toFixed(1)}`; };
+      const [nx, ny] = pt(EI), lab = [['Low', -42, 4], ['Medium', -46, -16], ['High', 0, -30], ['Extra', 40, -16], ['Max', 36, 4]];
+      const gauge = `<svg class="gauge" viewBox="0 -10 340 210"><path d="M ${cx - R} ${cy} A ${R} ${R} 0 0 1 ${cx + R} ${cy}" class="gtrack"/>${EI > 0 ? `<path d="${arc(EI)}" class="gfill"/>` : ''}
+        <line x1="${cx}" y1="${cy}" x2="${(cx + (nx - cx) * .72).toFixed(1)}" y2="${(cy + (ny - cy) * .72).toFixed(1)}" class="gneedle"/><circle cx="${cx}" cy="${cy}" r="11" class="gknob"/>
+        ${EFFORTS.map(([v, l], i) => { const [x, y] = pt(i); return `<g class="gpt${i <= EI ? ' on' : ''}" data-k="${ek}" data-v="${v}"><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="16" class="ghit"/><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="6" class="gdot"/>${i === EI ? `<g class="gpill"><rect x="${(x - 30).toFixed(1)}" y="${(y - 44).toFixed(1)}" width="60" height="26" rx="7"/><text x="${x.toFixed(1)}" y="${(y - 26).toFixed(1)}">${l}</text></g>` : `<text class="gtx" x="${(x + lab[i][1]).toFixed(1)}" y="${(y + lab[i][2]).toFixed(1)}">${l}</text>`}</g>`; }).join('')}</svg>`;
+      return `<div class="gbox"><div class="glab">WHO STARTS ON WHAT</div><div class="accts2">
+          ${[['head', 'Managers', 'headModel', 'headEffort', 'Your CEO and the managers that run your team'], ['worker', 'Workers', 'workerModel', 'workerEffort', 'The jobs managers hand out, and new chats you open']].map(([w, n, m, e, d]) => `<button class="whoc${who === w ? ' on' : ''}" data-who="${w}"><b>${n}</b><strong>${sum(m, e)}</strong><span>${d}</span></button>`).join('')}</div>
+          <p class="gnote2">Opus 5.5 gives the best results. Keep it on your managers: they plan the work, hand it out and check it. A chat you switch by hand keeps its own pick.</p></div>
+        <div class="gbox"><div class="glab">MODEL FOR ${whoName.toUpperCase()} <span>${sum(mk, ek)}</span></div><div class="mgrid">${Object.keys(MODEL_INFO).map(mcard).join('')}</div></div>
+        <div class="g2 mlow"><div class="gbox"><div class="glab">EFFORT FOR ${whoName.toUpperCase()}</div><div class="gwrap">${gauge}<div class="gval">${(EFFORTS[EI] || [, st[ek]])[1].toUpperCase()}</div><div class="gdesc">${ED[EI] || ''}. More effort uses more of your plan.</div></div></div>
+          <div class="mcol"><div class="gbox"><div class="glab">REPLY LANGUAGE</div><div class="sgroup">${r2('Reply language', sel('replyLanguage', [['match', 'Matches what you write'], ...['English', 'Spanish', 'French', 'Portuguese', 'German', 'Italian', 'Japanese'].map(x => [x, x])]), 'Claude answers in this language, whatever you write in.')}</div></div>
+            <div class="gbox"><div class="glab">KEPT THIS WAY</div>
+              ${[['Claude models only', 'HQ stays Claude-only: one maker, one plan, nothing extra to wire up.'], ['A chat you switch by hand keeps its pick', 'Changing these only sets what new chats start on.'], ['Changes apply when a chat next starts', 'An idle chat restarts on your next message and picks them up.']].map(([t, d]) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${d}</span></div><em class="lockp">${LOCKI} LOCKED</em></div>`).join('')}</div></div></div>
+        <details class="gbox cmore"${MMORE ? ' open' : ''}><summary class="glab">MORE</summary><div class="sgroup">
+          ${r2('Fast mode', tg('fastMode'), 'Quicker answers where the model supports it. Uses more of your plan.')}
+          ${r2('Backup model when the main one is busy', sel('fallbackModel', modelOpts('None')), 'When the main model is busy, a chat carries on on this one.')}
+          ${r2('Model for helper agents', sel('helperModel', modelOpts('Same as the chat')), 'The small agents a chat sends off for searches and side jobs.')}
+          ${r2('Show thinking summaries', tg('thinkingSummaries'), 'A short summary of what Claude thought, above its answer.')}
+          ${r2('Answer style', seg('answerStyle', [['plain', 'Plain'], ['why', 'Explains why'], ['teach', 'Teaches you']]), 'How answers are written: plain, explaining why, or teaching as it goes.')}
+          ${r2('Chats remember across chats', tg('memoryAcross'), 'Chats keep notes on you and your work, and read them in the next chat.')}
+          ${r2('Sign git commits as Claude', seg('gitSign', [['on', 'On'], ['off', 'Off']]), 'The "Co-Authored-By: Claude" line on commits chats make.')}
+          ${r2('Model and effort chips on each chat', tg('modelChips'), 'The model and effort pickers at the top of each chat.')}</div></details>`;
     }
-    case 'usage': return `<h2>USAGE & LIMITS</h2><p class="sub2">From your Claude plan${u ? `, last read at ${tm(u.at)}` : ''}.</p>${u ? `<div class="ubig">${usageBar('This week', u.week)}${usageBar('5-hour window', u.fiveHour)}</div>` : '<p class="sub2">Send any message and the numbers show up here.</p>'}
-      ${grp('Limits', [r2('Warn me at', seg('warnAt', [[0, 'Off'], [50, '50%'], [80, '80%'], [90, '90%']]), 'One notice in HQ when the week passes this.'),
-        r2('Chats at once', rng('maxRunning', 1, 12, 1, v => v), `${ST.running} working now${ST.queued ? `, ${ST.queued} waiting in line` : ''}.`),
-        r2('When the plan runs out', seg('onLimit', [['wait', 'Wait for the reset and carry on'], ['stop', 'Stop and tell me']])),
-        r2('Effort cap for every chat', sel('effortCap', [['', 'No cap'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra']]), 'No chat thinks harder than this, whatever it is set to.'),
-        r2('Usage ring on your avatar', tg('usageRing'), 'The B button fills as the week is used.')])}
-      ${locked(['One account, no hopping', 'The week resets with Anthropic'])}`;
+    case 'usage': {
+      const wk = u?.week, fh = u?.fiveHour, wp = wk ? Math.round(wk.utilization * 100) : null;
+      const left = t => { if (!t) return ''; let m = Math.max(0, Math.round((t * 1000 - Date.now()) / 6e4)); const d = Math.floor(m / 1440), h = Math.floor(m % 1440 / 60); m %= 60; return d ? `${d} d ${h} h` : h ? `${h} h ${m} m` : `${m} m`; };
+      const ring = (pc, r, sw, cls) => { const c = 2 * Math.PI * r; return `<circle r="${r}" cx="0" cy="0" class="urtrack" stroke-width="${sw}"/>${pc != null ? `<circle r="${r}" cx="0" cy="0" class="${cls}" stroke-width="${sw}" stroke-dasharray="${(c * Math.min(1, pc / 100)).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90)"/>` : ''}`; };
+      const warn = st.warnAt ? (() => { const t = (st.warnAt / 100) * 2 * Math.PI - Math.PI / 2; return `<line x1="${(88 * Math.cos(t)).toFixed(1)}" y1="${(88 * Math.sin(t)).toFixed(1)}" x2="${(118 * Math.cos(t)).toFixed(1)}" y2="${(118 * Math.sin(t)).toFixed(1)}" class="urwarn"/>`; })() : '';
+      const small = (w, name) => { const pc = w ? Math.round(w.utilization * 100) : null; return `<div class="usm"><svg viewBox="-70 -70 140 140">${ring(pc, 60, 9, 'urfill')}<text y="${pc != null ? 8 : -2}" class="usn">${pc != null ? pc + '%' : '–'}</text>${pc == null ? '<text y="20" class="usl">NO READING</text>' : ''}</svg><b>${name}</b><span>${w ? 'resets in ' + left(w.resetsAt) : 'shows after a reply'}</span></div>`; };
+      return `<div class="gbox"><div class="glab">USAGE <span>${u ? `this Mac's Claude plan · read at ${tm(u.at)}` : 'shows after a reply'}</span></div>
+          <div class="urow"><div class="ubig2"><svg viewBox="-125 -125 250 250">${ring(wp, 103, 16, 'urfill big')}${warn}<text y="10" class="ubn">${wp != null ? wp : '–'}<tspan class="ubp">%</tspan></text><text y="42" class="usl">USED</text></svg>
+            <div><b>This week</b><span>${wk ? 'resets in ' + left(wk.resetsAt) : 'Send any message and it shows here'}</span></div></div>
+            ${small(fh, '5 hours')}</div>
+          <div class="sgroup utop">${r2('Warn me at', seg('warnAt', [[0, 'Off'], [50, '50%'], [80, '80%'], [90, '90%']]), 'One notice in HQ the first time the week crosses it. The mark on the ring shows where.')}</div></div>
+        <div class="g2"><div class="gbox"><div class="glab">CHATS AT ONCE</div>
+            <div class="cnow"><b>${st.maxRunning}</b><div><strong>at once</strong><span>${ST.running} running now${ST.queued ? `, ${ST.queued} waiting in line` : ''}</span></div></div>
+            <div class="cgrid2">${Array.from({ length: 12 }, (_, i) => i + 1).map(n => `<button data-k="maxRunning" data-v="${n}" class="${n <= st.maxRunning ? 'on' : ''}">${n}</button>`).join('')}</div>
+            <p class="gnote2">Each running chat spends your plan. Extra chats wait in line and start by themselves.</p></div>
+          <div class="mcol"><div class="gbox"><div class="glab">WHEN THE PLAN RUNS OUT</div>
+              ${[['wait', 'Wait for the reset and carry on', 'Chats pause where they are and pick up by themselves when the plan is back.'], ['stop', 'Stop and tell me', 'Chats stop, and each carries on when you next write to it.']].map(([v, t, d]) => `<button class="ucard${st.onLimit === v ? ' on' : ''}" data-k="onLimit" data-v="${v}"><i></i><div><b>${t}</b><span>${d}</span></div></button>`).join('')}</div>
+            <div class="gbox"><div class="glab">KEPT THIS WAY</div>
+              ${[['One Claude account, no hopping', 'One person, one account. HQ never switches you onto another.'], ['The week resets when Anthropic\'s does', 'Any other start would make the meter lie.']].map(([t, d]) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${d}</span></div><em class="lockp">${LOCKI} LOCKED</em></div>`).join('')}</div></div></div>
+        ${(sh => sh ? `<div class="gbox"><div class="glab">WHAT USED IT THIS WEEK</div><div id="ushare">${sh}</div></div>` : '')(shareHTML())}
+        <details class="gbox cmore"><summary class="glab">MORE</summary><div class="sgroup">
+          ${r2('Effort cap for every chat', sel('effortCap', [['', 'No cap'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'Extra']]), 'No chat thinks harder than this, whatever its own effort says.')}
+          ${r2('Usage ring on your picture', tg('usageRing'), 'The ring round your picture at the bottom of the left bar fills as the week is used.')}</div></details>`;
+    }
     case 'business': return businessPane();
     case 'team': {
-      const ceo = ceoChat(), heads = S.chats.filter(c => c.kind === 'ceo' && c !== ceo);
-      const card = c => `<button class="oc" data-open="${c.id}"><b>${esc(clean(c.title))}</b>${esc(S.projects.find(p => p.id === c.project)?.name || '')} · ${c.status !== 'idle' ? 'working' : c.waiting ? 'needs you' : 'idle'}<div class="chips2"><span>${esc(MODEL_INFO[c.model]?.[0] || c.model || (c.seat ? 'Claude app' : ''))}</span>${c.effort ? `<span>${esc(c.effort)}</span>` : ''}</div></button>`;
-      return `<h2>TEAM & SEATS</h2><p class="sub2">You, then your CEO (speaks for you), then the heads of each folder. Tap one to open it.</p>
-        <div class="orgc"><div class="oc"><b>You</b>${esc(S.home?.owner || 'You')}</div></div><div style="height:8px"></div><div class="orgc">${ceo ? card(ceo) : ''}</div><div style="height:8px"></div><div class="orgc">${heads.map(card).join('')}</div>
-        <h3>Who owns what</h3><p class="sub2">Your CEO sends each kind of job to its owner.</p><div id="owners">${(ST.owners || []).map((o, i) => `<div class="krow"><input class="sinput" data-oj="${i}" value="${esc(o.job)}"><select class="sel" data-oo="${i}">${S.projects.map(p => `<option value="${p.id}" ${p.id === o.owner ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select><button class="sbtn r" data-orm="${i}">Remove</button></div>`).join('')}</div>
-        <button class="sbtn" id="oadd">+ Add a job</button> <button class="sbtn p" id="osave">Save owners</button>
-        ${locked(['Seats spend $0: they run on your Claude plan', 'New seats: tell your CEO "add a seat for …" and it sets up the folder and chat'])}`;
+      // laid out like the owner's LOYA screen (Dec 14): you, the CEO, then one colored card per manager. Own code.
+      const ceo = ceoChat(), heads = S.chats.filter(c => c.kind === 'ceo' && c !== ceo && !c.archived).sort((x, y) => (y.project === 'system') - (x.project === 'system'));
+      const TD = { system: 'builds and fixes the tools your work runs on, HQ included', money: 'tracks spending, bills and money to chase', social: 'keeps your people log: who you know, how, and who can help', content: 'plans and makes your posts and videos', br80: 'markets your projects and finds the next customers' };
+      const HUE = ['#6cc8f7', '#3ddc97', '#b18cff', '#ffb347', '#5fa8ff', '#ff8aa8', '#7ee0d0'];
+      const pname = id => S.projects.find(p => p.id === id)?.name || id;
+      const state = c => c.status !== 'idle' && c.status ? ['work', 'Working'] : c.waiting || c.blocked ? ['wait', 'Waiting on you'] : ['ok', 'Ready'];
+      const chip = c => `${esc(MODEL_INFO[c.model]?.[0] || (c.seat ? 'Claude app' : 'Opus 5.5'))}${c.effort ? ' · ' + esc((EFFORTS.find(e => e[0] === c.effort) || [, c.effort])[1]) : ''}`;
+      const mcard = (c, i) => { const [em, nm] = splitE(c.title), col = FOLDER_LOOK[c.project]?.[1] || HUE[i % HUE.length], [sk, sl] = state(c);
+        return `<button class="tmc" style="--tc:${col}" data-open="${c.id}"><div class="tmh"><span class="tmi">${em || '🧭'}</span><div><b>${esc(nm.toUpperCase())}</b>${c.reportsTo && c.reportsTo !== 'the owner' && c.reportsTo !== 'ceo' ? `<em>↑ ${esc(String(c.reportsTo).toUpperCase())}</em>` : ''}</div></div>
+          <p>${esc(TD[c.project] || `manages the ${pname(c.project)} section: its chats and its jobs`)}</p><div class="tmf"><span class="tmst ${sk}"><i></i>${sl}</span><span class="tch">${chip(c)}</span></div></button>`; };
+      const cst = ceo ? state(ceo) : null;
+      return `<div class="gbox"><div class="glab">YOUR TEAM <span>tap a manager to open it</span></div>
+          <div class="torg"><div class="tyou"><span>${esc((S.home?.owner || 'B')[0])}</span><b>You</b><em>${heads.length} managers</em></div><i class="tv"></i>
+          ${ceo ? `<button class="tceo" data-open="${ceo.id}"><span class="tmi">👑</span><div><b>CEO</b><p>Your front door: every manager takes its asks as yours</p><div class="tmf"><span class="tmst ${cst[0]}"><i></i>${cst[1]}</span><span class="tch">${chip(ceo)}</span></div></div><em class="tsp">Speaks for you</em></button><i class="tv"></i>` : ''}
+          <div class="trep"><span>Report to the CEO</span></div></div>
+          <div class="tmgrid">${heads.map(mcard).join('')}<button class="tadd" ${ceo ? `data-open="${ceo.id}"` : ''}><b>+</b><strong>Add a manager</strong><span>Ask your CEO: "add a manager for …". It gets its own chat and folder.</span></button></div></div>
+        <div class="g2"><div class="gbox"><div class="glab">WHO OWNS WHAT <span>your CEO sends each kind of job to its owner</span></div><div id="owners">${(ST.owners || []).map((o, i) => `<div class="krow"><input class="sinput" data-oj="${i}" value="${esc(o.job)}"><select class="sel" data-oo="${i}">${S.projects.map(p => `<option value="${p.id}" ${p.id === o.owner ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select><button class="sbtn r" data-orm="${i}">Remove</button></div>`).join('')}</div>
+        <button class="sbtn" id="oadd">+ Add a job</button> <button class="sbtn p" id="osave">Save owners</button></div>
+          <div class="gbox"><div class="glab">KEPT THIS WAY</div>
+            ${[['Managers cost nothing extra', 'They all run on your one Claude plan.'], ['The CEO speaks for you', 'Managers treat its asks as yours. Money, sending, posting and deleting still come to you.']].map(([t, d]) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${d}</span></div><em class="lockp">${LOCKI} LOCKED</em></div>`).join('')}</div></div>`;
     }
     case 'permissions': {
       // laid out like LOYA's Permissions (the owner 12-13): how new chats start, your four stops, then what chats can reach and which skills are on. Own code.
@@ -3243,7 +3801,7 @@ function paneHTML() {
       const NM = { money: 'Money', sending: 'Speaking for you', posting: 'Going live', deleting: 'Deleting history or data', passed: 'Let through' };
       const last = stops.find(x => x.kind !== 'passed');
       const acc = (v, n, h, ic, rec) => `<label class="pacc ${v}"><input type="radio" name="acc" data-k="access" value="${v}" ${st.access === v ? 'checked' : ''}><span class="paci">${ic}</span><div><b>${n}${rec ? '<u>RECOMMENDED</u>' : ''}<i class="pchk">✓</i></b><span>${h}</span></div></label>`;
-      const LG = n => { const h = [...String(n)].reduce((a, c) => a * 31 + c.charCodeAt(0) >>> 0, 7); return `<span class="pcxi lg" style="--h:${h % 360}">${esc(String(n).replace(/[^A-Za-z0-9]/g, '').slice(0, 1).toUpperCase())}</span>`; };
+      const LG = n => { const h = [...String(n)].reduce((a, c) => a * 31 + c.charCodeAt(0) >>> 0, 7); return logoImg(n, 'pcxi', `<span class="pcxi lg" style="--h:${h % 360}">${esc(String(n).replace(/[^A-Za-z0-9]/g, '').slice(0, 1).toUpperCase())}</span>`); };
       const SL = { on: '<em class="cxs ok">Connected</em>', signin: '<em class="cxs ask">Needs sign-in</em>', bad: '<em class="cxs bad">Not answering</em>' };
       const conns = !CXN ? '<p class="sub2">Asking Claude what is connected…</p>' : `<div class="pcxg">${setupCards()}${CXN.connectors.filter(x => !/gmail/i.test(x.name)).map(x => `<div class="pcx">${LG(x.name)}<b>${esc(x.name)}</b><span>From your Claude account</span>${SL[x.status] || ''}${x.status === 'on' ? '' : '<button class="sbtn" data-cweb>Sign in</button>'}</div>`).join('')}${(CXN.catalog || []).map(x => `<div class="pcx">${LG(x.name)}<b>${esc(x.name)}</b><span>Not added yet</span><button class="sbtn p" data-pcadd="${esc(x.id)}">Connect</button></div>`).join('')}</div>`;
       const sk = SKL ? SKL.filter(x => !skq || `${x.name} ${x.description}`.toLowerCase().includes(skq.toLowerCase())) : [];
@@ -3289,27 +3847,69 @@ function paneHTML() {
           <section class="skcard"><h5>LATELY</h5>${L.length ? L.slice(0, 8).map(x => `<div class="sklate"><i>⚡</i><b>${esc(nice(x.name))}</b><span>${how(x)} · ${esc(x.at > Date.now() - 864e5 ? agoOf(x.at) : dayWord(x.at))}</span></div>`).join('') : '<p class="sub2">Nothing new lately.</p>'}</section></div>
         <button class="sbtn" data-go="#/skills">Open all skills</button>`;
     }
-    case 'rules': return rulesPane();
+    case 'rules': return rulesPane() + watchCard();
     case 'info': {
-      const pf = ST.profile || {}, list = (k, ph, labels) => `<div data-plist="${k}">${(pf[k] || []).map((x, i) => `<div class="krow">${labels ? `<select class="sel" data-pl="${k}" data-i="${i}">${labels.map(l => `<option ${x.label === l ? 'selected' : ''}>${l}</option>`).join('')}</select>` : `<input class="sinput" data-pl="${k}" data-i="${i}" placeholder="Label" value="${esc(x.label || '')}">`}<input class="sinput" data-pv="${k}" data-i="${i}" placeholder="${ph}" value="${esc(x.value || '')}"><button class="sbtn r" data-prm="${k}" data-i="${i}">✕</button></div>`).join('')}</div><button class="sbtn" data-padd="${k}">+ Add</button>`;
-      const biz = (pf.businesses || []).map((b, i) => `<div class="sgroup" style="padding:10px 14px;margin:8px 0">${['name', 'email', 'type', 'role', 'brand', 'address', 'phone', 'ein', 'website'].map(k => `<input class="sinput" data-bz="${i}" data-f="${k}" placeholder="${k === 'ein' ? 'EIN' : k[0].toUpperCase() + k.slice(1)}" value="${esc(b[k] || '')}" style="margin:3px 0">`).join('')}<button class="sbtn r" data-bzrm="${i}">Remove business</button></div>`).join('');
-      return `<h2>INFORMATION</h2><p class="sub2">Used first for bookings and sign-ups. Saved only on this Mac (data/profile.md, readable only by you). Chats read it when a form you asked for needs it and never send or post it.</p>
-        <div class="sgroup" style="padding:12px 16px"><div class="krow"><input class="sinput" id="pname" placeholder="Name" value="${esc(pf.name || '')}"><input class="sinput" id="pgoes" placeholder="Goes by" value="${esc(pf.goesBy || '')}"><span></span></div></div>
-        <h3>Profile</h3>${list('fields', 'Value', null)}<p class="sub2">Like Phone, Home city, Time zone, Birthday, Artist name, Instagram.</p>
-        <h3>Emails chats fill in on sign-ups</h3>${list('emails', 'name@example.com', null)}
-        <h3>Addresses</h3>${list('addresses', 'Street, city, state, zip', ['Shipping', 'Billing', 'Mailing', 'Business', 'Other'])}
-        <h3>Businesses (business forms only)</h3>${biz}<button class="sbtn" id="bzadd">+ Add business</button>
-        <div style="margin-top:16px"><button class="sbtn p" id="psave">Save information</button></div>`;
+      // laid out like the owner's LOYA Information screen (12-14): My card, Travel, Emails, Addresses, Businesses. Saves on its own.
+      const pf = ST.profile || {}, F = pf.fields || [], E = pf.emails || [], A = pf.addresses || [], B = pf.businesses || [];
+      const today = new Date().toISOString().slice(0, 10), dd = x => x ? new Date(x + 'T12:00').toLocaleString('en-US', { month: 'short', day: 'numeric' }).toUpperCase() : '';
+      const T = (pf.trips || []).map((t, i) => ({ ...t, i })).filter(t => (t.to || t.from || today) >= today).sort((x, y) => (x.from || '').localeCompare(y.from || ''));
+      const lines = 2 + F.length + E.length + A.length + B.reduce((n, b) => n + Object.keys(b).length, 0) + (pf.trips || []).length;
+      const X = (k, i) => `<button class="ifx" data-prm="${k}" data-i="${i}" title="Remove">×</button>`;
+      const row = (k, i, x) => `<div class="ifr"><input class="ifl" data-pl="${k}" data-i="${i}" value="${esc(x.label || '')}" placeholder="Label"><input class="ifv${/^phone$/i.test(x.label) ? ' big' : ''}" data-pv="${k}" data-i="${i}" value="${esc(x.value || '')}" placeholder="Type it here">${X(k, i)}</div>`;
+      const empty = l => `<div class="ifr none"><span class="ifl">${l}</span><span class="ifv">Not added</span><button class="ifadd" data-fadd="${l}">Add</button></div>`;
+      const has = l => F.some(f => (f.label || '').toLowerCase() === l.toLowerCase());
+      const fi = F.map((f, i) => [f, i]), ph = fi.filter(([f]) => /^phone$/i.test(f.label)), rest = fi.filter(([f]) => !/^phone$/i.test(f.label));
+      const mine = [...ph.map(([f, i]) => row('fields', i, f)), ...(has('Phone') ? [] : [empty('Phone')]), ...(has('Email') ? [] : [empty('Email')]), ...(has('Home') ? [] : [empty('Home')]), ...rest.map(([f, i]) => row('fields', i, f))].join('');
+      const home = F.find(f => /^home$/i.test(f.label))?.value, now = T.find(t => t.from <= today && (t.to || t.from) >= today);
+      const plane = '<svg viewBox="0 0 24 24"><path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5z"/></svg>';
+      const trip = t => `<div class="itr"><div class="itd"><b>${dd(t.from)}</b>${t.to ? `<span>to ${dd(t.to)}</span>` : ''}</div><div class="itm"><div><strong>${esc(t.place || '')}</strong>${t.note && !/^(planning|not booked)/i.test(t.note) ? '' : t.note ? ` <strong class="itn">(${esc(t.note)})</strong>` : ''}${t.by ? `<span class="itby">Added by ${esc(t.by)}</span>` : ''}</div>${t.note && !/^(planning|not booked)/i.test(t.note) ? `<p>${/\bfrom\b|flight/i.test(t.note) ? plane : ''}${esc(t.note)}</p>` : ''}</div>${X('trips', t.i)}</div>`;
+      const BL = { email: 'Business email', type: 'Type', role: 'Your role', brand: 'Brand', address: 'Address', phone: 'Business phone', ein: 'EIN', website: 'Website', logo: 'Logo', other: 'Other' };
+      const biz = B.map((b, i) => `<div class="ibz"><div class="ibh"><input class="ibn" data-bz="${i}" data-f="name" value="${esc(b.name || '')}" placeholder="Business name"><span class="itby">Business forms only</span></div>
+        <div class="ibt">${Object.keys(BL).filter(k => k in b).map(k => `<label class="ibf"><em>${BL[k]}</em><input data-bz="${i}" data-f="${k}" value="${esc(b[k] || '')}" placeholder="Type it here"><button class="ifx" data-bzf="${i}" data-f="${k}" title="Remove">×</button></label>`).join('')}</div>
+        <div class="iadds">${Object.keys(BL).filter(k => !(k in b)).map(k => `<button data-bza="${i}" data-f="${k}">+ ${k === 'email' ? 'Business email' : BL[k]}</button>`).join('')}${i === B.length - 1 ? '<button id="bzadd">+ Add a business</button>' : ''}<button class="ibrm" data-bzrm="${i}">Remove this business</button></div></div>`).join('');
+      return `<div class="ihead"><span><b>${lines}</b> lines</span><span>${LOCKI}Only on this Mac. Never passwords, cards or SSNs.</span></div>
+        <section class="gbox icard"><div class="imh"><i class="iav">${esc((pf.goesBy || pf.name || '?')[0].toUpperCase())}</i><div><input id="pname" class="inm" value="${esc(pf.name || '')}" placeholder="Your name"><label class="igb">goes by <input id="pgoes" value="${esc(pf.goesBy || '')}" placeholder="name"></label></div><span class="ipill">Used first for bookings and sign-ups</span></div>
+          ${mine}<div class="iadds"><button data-fadd="Instagram">+ Socials</button><button data-fadd="">+ Other</button></div></section>
+        <section class="gbox"><div class="ish"><h4>TRAVEL</h4><b>${T.length}</b><span>every chat knows where you are</span></div>
+          <div class="inow"><i></i><div><em>NOW</em><strong>${now ? esc(now.place) : home ? `Home · ${esc(home)}` : 'Home · add your home address on My card'}</strong></div></div>
+          ${T.map(trip).join('')}
+          ${ITRIP ? `<div class="itadd"><input type="date" id="tfrom"><input type="date" id="tto" title="Back (optional)"><input id="tplace" placeholder="Where"><input id="tnote" placeholder="Flight or note (optional)"><button class="sbtn p" id="tsave">Add</button><button class="sbtn" id="tcancel">Cancel</button></div>` : '<div class="iadds"><button id="tripadd">+ Add a trip</button></div>'}</section>
+        <section class="gbox"><div class="ish"><h4>EMAILS</h4><span>chats fill these in on sign-ups · they never send</span></div>
+          <div class="ibt">${E.map((x, i) => `<label class="ibf"><em><input data-pl="emails" data-i="${i}" value="${esc(x.label || '')}" placeholder="Label"></em><input data-pv="emails" data-i="${i}" value="${esc(x.value || '')}" placeholder="name@example.com">${X('emails', i)}</label>`).join('')}<button class="ibf iadd1" data-padd="emails"><b>+ Add an email</b><span>Gmail, Workspace, any</span></button></div></section>
+        <section class="gbox"><div class="ish"><h4>ADDRESSES</h4></div>${A.map((x, i) => row('addresses', i, x)).join('')}
+          <div class="iadds">${['Shipping', 'Billing', 'Mailing', 'Business'].map(l => `<button data-padd="addresses" data-lab="${l}">+ ${l}</button>`).join('')}<button data-padd="addresses" data-lab="">+ Another address</button></div></section>
+        <section class="gbox"><div class="ish"><h4>BUSINESSES</h4><b>${B.length}</b><span>optional</span></div>${biz || '<div class="iadds"><button id="bzadd">+ Add a business</button></div>'}</section>`;
     }
     case 'notify': {
-      const qa = st.quietFrom, qb = st.quietTo, inQ = h => qa > qb ? (h >= qa || h < qb) : (h >= qa && h < qb);
-      return `<h2>NOTIFICATIONS</h2><p class="sub2">Mac banners only, and off until you turn them on. Inside HQ you always see everything.</p>
-        ${grp('', [r2('Mac banners', tg('notify'), 'A small macOS banner when something needs you.'), r2('Send a test buzz', '<button class="sbtn" id="testbuzz">Test</button>', 'Shows one banner even if banners are off.')])}
-        ${grp('What buzzes', [r2('Needs you', tg('notifyNeeds')), r2('Done', tg('notifyDone')), r2('Stopped with an error or plan limit', tg('notifyError'))])}
-        ${grp('Quiet hours', [r2('Quiet hours', tg('quietOn'), 'No banners in this window.'), r2('From', sel('quietFrom', [...Array(24).keys()].map(h => [h, hr(h)]))), r2('To', sel('quietTo', [...Array(24).keys()].map(h => [h, hr(h)]))),
-          `<div class="srow" style="display:block"><div class="hourbar">${[...Array(24).keys()].map(h => `<i class="${st.quietOn && inQ(h) ? 'q' : ''}" title="${hr(h)}"></i>`).join('')}</div></div>`])}
-        ${grp('', [r2('Evening recap', sel('eveningRecap', [[0, 'Off'], ...[17, 18, 19, 20, 21, 22].map(h => [h, hr(h)])]), 'One banner: chats worked today and decisions waiting.')])}
-        ${locked(['Phone buzzes need the HQ iPhone app (Apple Developer account, $99 a year). Not set up.'])}`;
+      // laid out like the owner's LOYA Notifications screen (12-14). HQ buzzes the Mac only; the phone needs the iPhone app.
+      const qa2 = st.quietFrom, qb = st.quietTo, inQ = h => qa2 > qb ? (h >= qa2 || h < qb) : (h >= qa2 && h < qb), nowH = new Date().getHours() + new Date().getMinutes() / 60;
+      const bz = ST.buzzes || [], cnt = re => bz.filter(x => re.test(x.title)).length, today = n => n ? `${n} today` : 'None today';
+      const LOGO = `<i class="nlogo">${esc((st.appName || 'HQ').slice(0, 2).toUpperCase())}</i>`;
+      const kind = (k, name, desc, emo, t1, t2, n, on, attr) => `<div class="nkind${on ? '' : ' off'}"><div class="nsamp">${LOGO}<div><div class="nsh"><em>${esc((st.appName || 'HQ').toUpperCase())}</em><u>SAMPLE</u></div><b>${emo} ${t1}</b><span>${t2}</span></div></div>
+        <div class="nkh"><b>${name}</b>${attr || tg(k)}</div><p>${desc}</p><small>${today(n)}</small></div>`;
+      const hrs = [...Array(24).keys()];
+      const lk = (t, d) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${d}</span></div><em class="lockp">${LOCKI} LOCKED</em></div>`;
+      return `<div class="ntop"><button class="sbtn" id="nreset">↺ Reset Notifications</button></div>
+        <section class="gbox"><div class="nqh"><div class="ish"><h4>QUIET HOURS</h4><span>${st.quietOn ? `${hr(qa2)} to ${hr(qb)}` : 'off'}</span></div>${tg('quietOn')}</div>
+          <div class="nbar">${hrs.map(h => `<i class="${st.quietOn && inQ(h) ? 'q' : ''}" title="${hr(h)}"></i>`).join('')}<s style="left:${(nowH / 24 * 100).toFixed(2)}%"></s></div>
+          <div class="nlab"><span>12 AM</span><span style="left:25%">6 AM</span><span style="left:50%">12 PM</span><span class="now" style="left:${(nowH / 24 * 100).toFixed(2)}%">Now</span><span style="left:75%">6 PM</span><span style="left:100%">12 AM</span></div>
+          ${st.quietOn ? `<div class="nft"><label>From ${sel('quietFrom', hrs.map(h => [h, hr(h)]))}</label><label>To ${sel('quietTo', hrs.map(h => [h, hr(h)]))}</label></div>` : ''}
+          <p class="nsub">${st.quietOn ? `On: no banners from ${hr(qa2)} to ${hr(qb)}. Everything still waits for you inside HQ.` : 'Off: a buzz comes any time. Turn it on to hold buzzes overnight.'}</p></section>
+        <section class="gbox"><div class="ish"><h4>WHAT BUZZES</h4><span>each kind on its own; a plan limit always buzzes</span></div>
+          <div class="nkinds">${kind('notifyNeeds', 'Needs you', 'A chat stopped to ask you something.', '💬', 'Landing page', 'Can I post the new hero image?', cnt(/needs you/i), st.notifyNeeds)}
+          ${kind('notifyDone', 'Done', 'A chat finished with nothing left for you.', '✅', 'Landing page', 'Done. Nothing in it waits on you.', cnt(/^done$/i), st.notifyDone)}
+          ${kind('notifyError', 'Stopped with an error', 'A chat hit an error and stopped.', '⚠️', 'Stopped with an error', 'Video export', cnt(/error|plan limit/i), st.notifyError)}
+          ${kind('', 'Evening recap', 'One buzz at night: chats worked today and decisions waiting.', '🌙', 'Evening recap', '6 chats worked today. 3 decisions waiting.', cnt(/recap/i), st.eveningRecap, `<label class="tg"><input type="checkbox" id="nrecap" ${st.eveningRecap ? 'checked' : ''}><i></i></label>`)}</div></section>
+        <div class="lcols ncols"><section class="gbox"><div class="ish"><h4>WHERE IT BUZZES</h4></div>
+          <div class="nwhere"><em>RIGHT NOW</em><span class="nchip dim"><svg viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2"/></svg>Phone</span><span class="nchip ${st.notify ? 'on' : 'dim'}"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>Mac</span><p>${st.notify ? 'Your Mac: a banner in the corner of the screen.' : 'Nowhere yet. Turn on Mac banners below.'}</p></div>
+          <div class="nrow"><div><b>Mac banners</b><span>A banner in the corner of your Mac. Off until you turn it on.</span></div>${tg('notify')}</div>
+          <div class="nrow dim"><div><b>Phone buzzes</b><span>Needs the HQ iPhone app on the App Store (Apple Developer account, $99 a year). Not set up.</span></div><em class="lockp">${LOCKI} NOT SET UP</em></div></section>
+        <div><section class="gbox"><div class="ish"><h4>TRY IT</h4></div>
+          <div class="ntry"><button class="sbtn p" id="testbuzz">🔔 Send a test buzz</button><span>Shows one banner on this Mac, even if banners are off or it's quiet hours.</span></div>
+          <div class="nrow"><div><b>Evening recap time</b><span>When the night buzz comes.</span></div>${sel('eveningRecap', [[0, 'Off'], ...[17, 18, 19, 20, 21, 22].map(h => [h, hr(h)])])}</div></section>
+        <section class="gbox"><div class="ish"><h4>KEPT THIS WAY</h4></div><div class="lkgrid">
+          ${lk('Plan-limit buzzes always come', 'A chat that stops on a limit with no buzz looks broken; you can\'t act on what you don\'t hear.')}
+          ${lk('Inside HQ you always see everything', 'Banners are extra. Turning them off never hides a chat, a card or a dot.')}</div></section></div></div>`;
     }
     case 'look': {
       const pal = PALETTES[st.sectionPalette] || PALETTES.ocean;
@@ -3319,35 +3919,94 @@ function paneHTML() {
       const job = `<div class="vjob"><b>1</b><div><strong>pick moved</strong><span>${esc(spec[2][1])} · ${esc(KITS.find(k => k[0] === st.kit)?.[1] || '')}</span><div class="vbar">${bars}</div></div></div>`;
       return card('THEME', `<div class="thg">${THEMES.map((t, i) => `<button class="th ${th === t ? 'on' : ''}" data-theme-i="${i}"><i style="background:radial-gradient(90% 120% at 0 0, ${t[5]}, ${t[4]} 65%)"><u style="background:${t[3]}"></u><u style="background:${t[3]};opacity:.55"></u></i><span>${t[0]}${th === t ? '<em>✓</em>' : ''}</span></button>`).join('')}</div>`)
       + card('PREVIEW', `<div class="pvw"><div class="vmac"><div class="vbarx"><s></s><s></s><s></s><em>${now}</em></div><div class="vin"><nav><b>${ICONS.doc.replace(/<path.*/, '')}</b><p class="on">Chats</p><p>Files</p><p>Needs you</p><p>Settings</p></nav><div class="vch"><h5>LOOK</h5><hr><hr><hr style="width:55%"><q>Make it pop</q>${job}<div class="vmsg">Message<i>↑</i></div></div></div></div><div class="vph"><div class="vst"><em>${now}</em><s></s></div><h5>CHATS</h5><div class="vr on"><i></i><u></u></div><div class="vr"><i></i><u></u></div><div class="vr"><i></i><u></u></div>${job}</div><dl>${spec.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')}</dl></div>`, 'Redraws as you pick')
-      + card('COLORS', `<b class="lk">Theme kit</b><p class="sub2">One tap sets the colors. Change any part below.</p><div class="kitg2">${KITS.map(([id, n, c]) => `<button class="kt ${st.kit === id ? 'on' : ''}" data-k="kit" data-v="${id}"><div class="kp" style="--a:${c[2]};--b:${c[0]};--c:${c[1]}"><nav><i></i><i></i><i></i><i></i></nav><div><u></u><u></u><u></u><em>Yes</em></div></div><b>${n}${st.kit === id ? '<em>✓</em>' : ''}</b><span>${KITD[id]}</span></button>`).join('')}</div>
-        ${grp('', [r2('Mode', seg('mode', [['light', 'Light'], ['dark', 'Dark'], ['system', 'System']])), r2('Background', seg('background', [['glass', 'Glass'], ['plain', 'Plain'], ['glow', 'Dark glow']])), r2('Style', seg('theme', [['community', 'Community'], ['loya', 'LOYA OS'], ['soft', 'Soft'], ['crisp', 'Crisp'], ['solid', 'Solid']])),
-          r2('Accent color', `<div class="swr">${['#3cc5f7', '#3ddc84', '#ffa36b', '#b18cff', '#ff7ab6', '#f5b343', '#ff5257', '#e9ecef'].map(c => `<button data-k="accent" data-v="${c}" class="${st.accent === c ? 'on' : ''}" style="background:${c}"></button>`).join('')}<input type="color" data-k="accent" value="${st.accent}"></div>`)])}`)
-      + `<div class="lcols">` + card('TYPE AND SPACE', grp('', [r2('Font', seg('font', [['inter', 'Inter'], ['sf', 'San Francisco'], ['rounded', 'Rounded'], ['serif', 'Serif']])), r2('Text size', rng('textScale', 85, 150, 5, v => v + '%')), r2('Icons', seg('iconWeight', [['thin', 'Thin'], ['line', 'Line'], ['bold', 'Bold']])), r2('Spacing', seg('spacing', [['compact', 'Compact'], ['normal', 'Normal'], ['roomy', 'Roomy']]))]))
-      + card('MOTION AND REPLIES', grp('', [r2('Animations', seg('animations', [['full', 'Full'], ['lite', 'Lite'], ['off', 'Off']])), r2('Reduce motion', seg('reduceMotion', [['device', 'Like my Mac'], ['on', 'On'], ['off', 'Off']])), r2('Clock', seg('clock', [['device', 'Device'], ['12', '12 h'], ['24', '24 h']])), r2('Replies', seg('replies', [['cards', 'Cards'], ['words', 'Words']]))])) + '</div>'
-      + card('SECTION COLORS', `<div class="chipsel" style="margin-bottom:12px">${Object.keys(PALETTES).map(p => `<button data-k="sectionPalette" data-v="${p}" class="${st.sectionPalette === p ? 'on' : ''}">${{ ocean: 'Ocean', sunset: 'Sunset', berry: 'Berry', forest: 'Forest', bluegold: 'Blue and gold', grays: 'Grays' }[p]}</button>`).join('')}</div>
-        ${grp('', S.sections.map((s, i) => r2(esc(s.name), `<div class="swr">${[...new Set([pal[i % pal.length], ...pal])].map(c => `<button data-sc="${s.id}" data-v="${c}" class="${(st.sectionColors[s.id] || pal[i % pal.length]) === c ? 'on' : ''}" style="background:${c}"></button>`).join('')}</div>`)).concat([r2('Buttons wear the section color', tg('buttonsSectionColor'), 'The tile and the selected chat take the section\'s color.')]))}`);
+      // below the preview: laid out like the owner's LOYA Look screen recording (12-14)
+      + lookRest(st, pal);
     }
     case 'keys': return keysPane();
-    case 'phone': return `<h2>PHONE & VOICE</h2>${grp('Voice', [r2('Voice replies', tg('voiceReplies'), 'Read new replies out loud.'), r2('Show words live', tg('liveWords'), 'Replies appear as they are written, not all at once.')])}
-      ${grp('Phone tabs', [r2('Tabs at the bottom', `<div class="chipsel">${[['chats', 'Chats'], ['needs', 'Needs you'], ['decisions', 'Decisions'], ['pages', 'Pages'], ['settings', 'Settings']].map(([v, l]) => `<button data-ptab="${v}" class="${st.phoneTabs.includes(v) || ['chats', 'settings'].includes(v) ? 'on' : ''}">${l}</button>`).join('')}</div>`, 'Chats and Settings always stay.'),
-        r2('Phone link', `<span class="${m.tailscale === 'on' ? 'okc' : 'warnc'}">${m.tailscale === 'on' ? 'Tailscale on' : 'Tailscale is off'}</span>`, 'Your phone reaches HQ through Tailscale.')])}
-      ${card('YOUR RECORDINGS', '<div id="recs"><p class="sub2">Loading…</p></div>', 'kept on this Mac for 14 days')}
-      <div id="pairbox"><p class="sub2">Checking your phone link…</p></div>
-      ${locked(['Lock screen and Dynamic Island need the HQ iPhone app (Apple Developer account). Not set up.'])}`;
-    case 'mac': { const d = ST.disk; return `<h2>THIS MAC</h2>${grp('', [r2('Keep awake while chats work', tg('keepAwake'), ST.awake ? '<span class="okc">Keeping awake now</span>' : 'Your Mac can sleep: no chat is working.'),
-        r2('Start HQ at login', `<label class="tg"><input type="checkbox" id="login"><i></i></label>`, 'Adds HQ to your Mac\'s login items.'),
-        r2('App name', `<input class="sinput sm" data-txt="appName" value="${esc(st.appName)}">`, 'The window title and tab name.'),
-        r2('Disk', d ? `<b>${d.pct}% used</b>` : '', d ? `${d.free} GB free of ${d.total} GB` : '')])}
-      <h3>Right now</h3>${grp('', [r2('HQ server', '<span class="okc">Online</span>', `port ${ST.port}, up ${Math.round((m.uptime || 0) / 60)} min`), r2('Claude', `<span class="${m.signedIn ? 'okc' : 'warnc'}">${m.signedIn ? 'Signed in' : 'Signed out'}</span>`, esc(m.version || '')),
-        r2('Chats working', `${ST.running}${ST.queued ? `, ${ST.queued} waiting` : ''}`), r2('Archived chats', String(ST.archived)), r2('Speech-to-text', `<span class="${m.voice ? 'okc' : 'warnc'}">${m.voice ? 'Ready' : 'Missing'}</span>`)])}
-      ${locked(['HQ restarts itself if it stops', 'Battery saver, CEO-anywhere hotkey and menu bar icon: not built yet'])}`; }
+    case 'phone': {
+      const tabs = ['chats', 'needs', 'decisions', 'pages', 'settings'].filter(v => (st.phoneTabs || []).includes(v) || ['chats', 'settings'].includes(v));
+      const ic = v => document.querySelector(`#mnav button[data-m="${v}"] svg`)?.outerHTML || '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/></svg>';
+      const need = (S.chats || []).filter(c => c.l === 'you').length;
+      const chip = (v, l) => `<button data-ptab="${v}" class="${tabs.includes(v) ? 'on' : ''}">${l}</button>`;
+      const prow = (t, d, ctl) => `<div class="lrow"><div><b>${t}</b><span>${d}</span></div><div class="lrc">${ctl}</div></div>`;
+      const ns = '<span class="lockp">NOT SET UP</span>';
+      return `<div class="pvtop"><section class="lcard pvprev"><div class="pvph"><div class="pvsb"><b>9:41</b><em>${need ? `● ${need} need${need === 1 ? 's' : ''} you` : '● All clear'}</em><i></i></div><h5>${{ needs: 'NEEDS YOU', decisions: 'DECISIONS', pages: 'PAGES' }[st.phoneOpen] || 'CHATS'}</h5>${[0, 1, 2, 3, 4].map(i => `<div class="pvrow"><span class="${i === 1 ? 'y' : ''}"></span><div><i></i><i></i></div></div>`).join('')}<nav>${tabs.map(ic).join('')}</nav></div><p>${tabs.length} tab${tabs.length === 1 ? '' : 's'} on the bar. The same chats as the Mac, wherever you are.</p></section>
+      <div class="pvright">${card('YOUR PHONE', prow('Shown in the menu', 'Chats and Settings always stay.', `<div class="chipsel pvchips">${chip('chats', 'Chats')}${chip('needs', 'Needs you')}${chip('decisions', 'Decisions')}${chip('pages', 'Pages')}${chip('settings', 'Settings')}</div>`)
+        + prow('Live card on the lock screen', 'A card on the lock screen and in the island while chats work. Needs the HQ iPhone app.', ns)
+        + prow('Phone opens on', 'Each time you open it fresh. Coming back mid-use keeps your place.', sel('phoneOpen', [['chats', 'Chats'], ['needs', 'Needs you'], ['decisions', 'Decisions'], ['pages', 'Pages']]))
+        + prow('Open links in', 'Websites in replies open here. Pages from your chats always open in HQ.', seg('phoneLinks', [['safari', 'Safari'], ['chrome', 'Chrome']]))
+        + prow('Use my Mac from my phone', 'See your Mac\'s screen on the phone and tap and type on it, for a sign-in or an Allow while you\'re away.', '<label class="tg"><input type="checkbox" id="pvmac"><i></i></label>')
+        + prow('Allow phone notifications', 'Buzzes on the phone need the HQ iPhone app. Your Mac still buzzes.', ns))}
+      ${card('CONNECT', `<div class="pvadd"><i><svg viewBox="0 0 24 24"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg></i><div><b>Add another phone</b><span>A code on this Mac, your iPhone's camera, and it's in. No password.</span></div></div><button class="glowbtn" id="showpair">Show a pairing code</button><div id="pairbox" hidden></div><p class="pvst">${m.tailscale === 'on' ? '<span class="okc">●</span> Your phone reaches HQ through Tailscale, which is on.' : '<span class="warnc">●</span> Tailscale is off, so your phone can\'t reach HQ.'}</p>`, 'a code pairs a phone for a year')}</div></div>
+      ${card('VOICE', `<div class="pvvoice">${prow('Voice replies', 'Read new replies out loud.', tg('voiceReplies'))}${prow('Show words live', 'Replies appear as they are written, not all at once.', tg('liveWords'))}</div><div class="pvtry"><div class="pvth"><h4>TRY IT</h4><button class="glowbtn" id="voicetry">› Hear a sample</button></div><div class="pvbar"><em>VOICE</em><i id="pvlvl"></i></div><span>Hear how a reply sounds when HQ reads it out loud.</span></div>`, 'hear replies, talk instead of typing')}
+      ${card('YOUR RECORDINGS', '<div id="recs"><p class="sub2">Loading…</p></div>', 'kept on this Mac for 14 days')}`;
+    }
+    case 'mac': {
+      const d = ST.disk, pw = PWR || {}, hr = new Date(pw.until || 0).getHours();
+      const now = new Date(), times = [18, 19, 20].map(h => { const t = new Date(now); t.setHours(h, 0, 0, 0); return [h, t.getTime()]; }).filter(([, t]) => t - Date.now() > 20 * 6e4);
+      const bchip = (on, attrs, l) => `<button class="bchip ${on ? 'on' : ''}" ${attrs}>${l}</button>`;
+      const bnow = pw.has ? (pw.onBattery ? `On battery, ${pw.pct}%.` : `On power${pw.pct != null ? `, ${pw.pct}%` : ''}.`) : '';
+      const mrow = (t, dd, ctl) => `<div class="lrow"><div><b>${t}</b><span>${dd}</span></div><div class="lrc">${ctl}</div></div>`;
+      const an = esc(st.appName || 'HQ');
+      return `<section class="lcard mcbat"><div class="mch"><i><svg viewBox="0 0 24 24"><rect x="3" y="7" width="16" height="10" rx="2"/><path d="M21 11v2"/><rect x="5" y="9" width="${pw.pct != null ? Math.max(1, Math.round(pw.pct / 100 * 12)) : 8}" height="6" rx="1" fill="currentColor" stroke="none"/></svg></i><div><b>Battery saver</b><span>Make the battery last until a time. Your chats keep working; heavy work waits till you're on power. ${bnow}</span></div></div>
+        <div class="bchips">${times.map(([h, t]) => bchip(pw.mode === 'until' && hr === h, `data-pwu="${t}"`, `${h - 12} PM`)).join('')}${bchip(pw.mode === 'plug', 'data-pwm="plug"', 'Till I plug in')}${bchip(pw.mode === 'off' || !pw.mode, 'data-pwm="off"', 'Off')}</div></section>
+      <section class="lcard mctidy"><i><svg viewBox="0 0 24 24"><path d="M14 4l6 6M4 20l9-9M12 6l6 6-7 7H5v-6z"/></svg></i><div><b>Tidy my Mac</b><span>${d ? `Disk ${d.pct}% full · ${d.free} GB free of ${d.total} GB. ` : ''}Looks first: nothing moves without your tap.</span></div><button class="sbtn op" id="tidymac">Look</button></section>
+      <section class="lcard mcmain"><div class="mcprev"><div class="mclap"><div class="mcscr"><div class="mcbar"><b>● ${an}</b><span>File</span><span>Edit</span><em>${tm(Date.now())}</em></div><p class="mclog" id="mclog" hidden>✓ Opens at login</p><div class="mcwin"><div></div><div><i></i><i></i><i></i><i></i></div></div><div class="mcdock"><span></span><span></span><span></span><span class="hq">HQ${(S.chats || []).some(c => c.l === 'you') ? `<b>${(S.chats || []).filter(c => c.l === 'you').length}</b>` : ''}</span></div></div></div><div class="mcbase"></div><p>In the Dock. ${st.keepAwake ? 'The Mac stays awake while chats work.' : 'The Mac can sleep while chats work.'}</p></div>
+        <div class="mcrows">${mrow('Keep the Mac awake while chats work', ST.awake ? '<span class="okc">Keeping awake now.</span> Sleeps once they\'re done.' : 'Stays awake while a chat works, lid open. Sleeps once they\'re done.', tg('keepAwake'))}
+        ${mrow(`Start ${an} at login`, `${an} starts when you log in, so chats keep working with the window closed.`, '<label class="tg"><input type="checkbox" id="login"><i></i></label>')}
+        ${mrow('Count on the Dock icon', 'The red number on the icon: every chat that needs you.', '<span class="okc">Always on</span>')}
+        ${mrow('App name', 'What your app is called: the window title, the tab and the Mac banners.', `<input class="sinput sm" data-txt="appName" value="${an}">`)}</div></section>
+      <div class="mcgrid"><section class="lcard"><h4>WHAT MACOS LETS IT DO <small id="mcpall"></small></h4><div id="mcperms">${[['scr', 'Your screen', 'Optional: chats see your screen when you ask'], ['ax', 'Click in your apps', 'Optional: chats click and type when you ask'], ['stt', 'Speech-to-text', 'Talk to your chats; runs on this Mac']].map(([k, t, dd]) => `<div class="mcperm" data-perm="${k}"><i></i><div><b>${t}</b><span>${dd}</span></div><em>…</em></div>`).join('')}</div></section>
+        <div class="mccol"><section class="lcard"><h4>RIGHT NOW</h4><div class="mctiles"><div><i class="mcd ok"></i><div><b>Online</b><span>127.0.0.1:${ST.port}</span></div></div><div><i class="mcd ${m.signedIn ? 'ok' : 'bad'}"></i><div><b>Claude ${m.signedIn ? 'signed in' : 'signed out'}</b><span>${esc(m.version || 'chats run on your plan')}</span></div></div><div><b class="n">${ST.archived}</b><span>archived chats</span></div><div><b class="n">${ST.running}${ST.queued ? `<small> +${ST.queued}</small>` : ''}</b><span>chats working${ST.queued ? ', some waiting' : ''}</span></div></div></section>
+        ${card('KEPT THIS WAY', `<div class="lkgrid mc1">${[[`${an} restarts itself if it stops`, 'Your phone and your chats lose the Mac the moment it stays down.'], ['Battery saver only holds back on battery', 'On power, everything runs at full speed.']].map(([t, dd]) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${dd}</span></div><span class="lockp">${LOCKI} LOCKED</span></div>`).join('')}</div>`)}</div></div>`;
+    }
     case 'help': return `<h2>ACCOUNT & HELP</h2>${grp('', [r2('Claude login', esc(a.email || 'Signed out'), esc((a.plan || '').toUpperCase())), r2('Signed out?', '<span class="sub2">In Terminal: claude auth login</span>'), r2('Something broke?', '<button class="sbtn" data-p="updates">Go back a version</button>', 'Every saved version can be restored.')])}`;
-    case 'updates': { const v = ST.version || {}; return `<h2>UPDATES</h2>${grp('', [r2('HQ version', `<b>${esc(v.version)}</b>`, v.unsaved ? `${v.unsaved} changed files not saved as a version yet` : 'Everything is saved'), r2('Claude engine', esc(m.version || ''))])}
-      <h3>What changed</h3>${(v.changes || []).map(c => `<div class="srow" style="padding:6px 0"><div><b>${esc(c.text)}</b><span>${new Date(c.at).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: H12() })} · ${esc(c.hash)}</span></div></div>`).join('')}
-      <p class="sub2">To go back to an older version, tell a System chat "roll HQ back to ${esc((v.changes || [])[1]?.hash || 'the last version')}".</p>`; }
-    case 'privacy': return `<h2>PRIVACY & DATA</h2>${grp('', [r2('Sent', '<span class="sub2">Your chats, to Claude (Anthropic) on your own login</span>'), r2('Never sent', '<span class="sub2">HQ itself sends nothing anywhere. Speech-to-text runs on this Mac.</span>')])}
-      ${grp('', [r2('Keep chats for', seg('keepChatsDays', [[90, '90 days'], [365, '1 year'], [3650, 'Forever']]), 'How long Claude keeps chat history on this Mac.'), r2('Export my chats', '<button class="sbtn" id="export">Export to Markdown</button>', 'Saves every chat to ~/HQ-Exports and opens the folder.')])}
-      <h3>Where things live</h3>${grp('', [['data', 'HQ data', m.data], ['transcripts', 'Claude chats', '~/.claude/projects'], ['pages', 'Pages', m.pages], ['exports', 'Exports', '~/HQ-Exports'], ['team', 'Team folders', homeRoot()]].map(([k, n, p]) => r2(n, `<button class="sbtn" data-reveal="${k}">Open</button>`, esc(p))))}`;
+    case 'updates': {
+      const v = ST.version || {}, vm = String(v.version || '').match(/^v?([\d.]+)(?:-(\d+)-g(\w+))?/), big = vm ? vm[1] + (vm[2] ? '.' + vm[2] : '') : (v.version || '?'), sm = vm?.[3] || (v.changes || [])[0]?.hash || '';
+      const an = esc(st.appName || 'HQ'), held = (ST.heldSkills || []).length, lately = (ST.skillsLately || []).filter(x => Date.now() - x.at < 7 * 864e5).length;
+      const day = t => new Date(t).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+      const short = t => { t = String(t).replace(/^Settings ?[>›] ?/, ''); return esc(t.length > 92 ? t.slice(0, 90).replace(/\s+\S*$/, '') + '…' : t); };
+      const lk = (t, dd) => `<div class="lkrow"><span class="lksq">${LOCKI}</span><div><b>${t}</b><span>${dd}</span></div><span class="lockp">${LOCKI} LOCKED</span></div>`;
+      const steps = [['Saved', 'Every change is a version, the moment it is made'], ['Checked', 'Tested on a copy of HQ, never on yours'], ['Waits', 'No chat working, so nothing gets cut off'], ['In', 'HQ restarts in a second, back on the same chat']];
+      return `<section class="lcard uphave"><div class="uph1"><small>YOU HAVE</small><div class="upv"><b>${esc(big)}</b>${sm ? `<em>(${esc(sm)})</em>` : ''}</div><span>${an} for Mac</span></div><div class="uph2"><button class="glowbtn" id="upback">Go back a version</button><p>${v.unsaved ? `${v.unsaved} change${v.unsaved === 1 ? ' is' : 's are'} being made right now; they're saved as a version when done.` : 'Everything is saved as a version.'} Server changes go in by themselves at a quiet moment.</p><p class="upbk" id="upbk" hidden>Tell a System chat: <q>roll HQ back to ${esc((v.changes || [])[1]?.hash || 'the last version')}</q>. Every version is kept, so this can be undone too.</p></div></section>
+      <section class="lcard upskl"><h4>SKILLS <span>From your Claude account and your own</span></h4><div class="upsk"><div class="upn"><b id="upskn">…</b><small>UP TO DATE</small></div><div class="upn"><b>${held}</b><small>WAITING ON YOU</small></div><div class="upck"><span>Claude engine ${esc(m.version || '')}</span><button class="sbtn op" data-p="skillsl">Open Skills</button></div></div><div class="upline"><span class="uppill">● ${lately ? `${lately} came in this week` : 'Nothing new this week'}</span><span>New skills go in by themselves. Ones held for a look wait in Skills for your yes.</span></div></section>
+      <div class="upgrid"><section class="lcard"><h4>HOW UPDATES GO IN</h4><div class="upsteps">${steps.map(([t, dd], i) => `<div><i>${i + 1}</i><b>${t}</b><span>${dd}</span></div>`).join('')}</div><div class="lkgrid mc1 upk">${lk('Updates go in at a quiet moment', 'HQ waits till no chat is working, then restarts by itself. Web changes show on your next reload.')}</div></section>
+      <section class="lcard upnew"><h4>WHAT'S NEW</h4>${(v.changes || []).slice(0, 3).map((c, i) => { const vn = vm && vm[2] ? `${vm[1]}.${+vm[2] - i}` : c.hash; const parts = String(c.text).replace(/^Settings ?[>›] ?/, '').replace(/^Settings: /, "").split(/;\s+/).slice(0, 3); return `<div class="upwn ${i ? '' : 'on'}"><i></i><div><b>${an} ${esc(vn)}<em>${i ? '' : 'you have this · '}${esc(day(c.at))}</em></b>${parts.map(t => `<p>${short(t[0].toUpperCase() + t.slice(1))}</p>`).join('')}</div></div>`; }).join('') || '<p class="sub2">No versions yet.</p>'}</section></div>
+      ${card('KEPT THIS WAY', `<div class="lkgrid mc1">${lk('Every change is kept as a version', `You can always step back. Now: ${esc(v.version || '')}, ${(v.changes || []).length} recent versions kept.`)}${lk('The Claude engine updates itself', `Claude Code keeps itself current. Now: ${esc(m.version || 'unknown')}.`)}${lk('An update never cuts a working chat', 'A chat mid-job finishes first; the restart waits for it.')}${lk('Friends get an update only when you ship it', 'Their copies change only after you say yes to a release.')}</div>`)}`;
+    }
+    case 'privacy': {
+      const I = d => `<svg viewBox="0 0 24 24">${d}</svg>`;
+      const ic = { chat: I('<path d="M4 5h16v11H9l-5 4z"/>'), file: I('<path d="M6 3h9l4 4v14H6z"/><path d="M14 3v5h5"/>'), key: I('<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M17 6l3 3"/>'), mic: I('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>'), up: I('<path d="M12 19V5M5 12l7-7 7 7"/>'), phone: I('<rect x="7" y="2.5" width="10" height="19" rx="2.5"/><path d="M11 18.5h2"/>'), web: I('<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>'), id: I('<rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="9" cy="11" r="2.5"/><path d="M14 10h4M14 14h4M6 16c1-2 5-2 6 0"/>'), box: I('<path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M4 7.5l8 4.5 8-4.5M12 12v9"/>'), fold: I('<path d="M3 7h6l2 2h10v10H3z"/>'), arrow: I('<path d="M7 17L17 7M9 7h8v8"/>'), shield: I('<path d="M12 3l8 3v6c0 5-3.5 8-8 9-4.5-1-8-4-8-9V6z"/><path d="M9 12l2 2 4-4"/>'), bug: I('<rect x="8" y="7" width="8" height="12" rx="4"/><path d="M12 7V4M9 4l1.5 2M15 4l-1.5 2M8 11H4M20 11h-4M8 15H4M20 15h-4"/>'), pulse: I('<path d="M3 12h4l2-6 4 12 2-6h6"/>'), eye: I('<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>'), tap: I('<path d="M12 3v3M5.6 5.6l2.1 2.1M3 12h3M18.4 5.6l-2.1 2.1M21 12h-3"/><path d="M11 11l9 3-4 1.5-1.5 4z"/>'), kbd: I('<rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/>'), inf: I('<path d="M7 8.5c-2 0-3.5 1.6-3.5 3.5S5 15.5 7 15.5c3.5 0 6.5-7 10-7 2 0 3.5 1.6 3.5 3.5S19 15.5 17 15.5c-3.5 0-6.5-7-10-7z"/>') };
+      const nrow = (i, t, dd) => `<div class="pvn"><i>${ic[i]}<u>×</u></i><div><b>${t}</b><span>${dd}</span></div></div>`;
+      const kd = +st.keepChatsDays, ks = kd >= 3650 ? 2 : kd >= 365 ? 1 : 0, home = homeRoot();
+      const place = (i, n, k, pth, dd) => `<div class="pvl"><div class="pvlh"><i>${ic[i]}</i><b>${n}</b><button class="sbtn op" data-reveal="${k}">Show</button></div><code>${esc(String(pth).replace(/^\/Users\/[^/]+/, '~'))}</code><span>${dd}</span></div>`;
+      const by = esc(PRB_ST.sharedBy || 'the person who shared HQ'), own = PRB_ST.line === false, on = st.problemReports !== false;
+      const prow = (i, t, dd) => `<div class="pvs"><i>${ic[i]}</i><div><b>${t}</b><span>${dd}</span></div><em class="${on && !own ? '' : 'off'}">${own ? 'Not from here' : on ? 'Sent' : 'Off'}</em></div>`;
+      return `<section class="lcard pvwrap"><div class="pvsent"><h4>${ic.arrow}SENT <span>${own ? 'from friends\' copies to you, so problems get fixed' : `to ${by}, so problems get fixed`}</span></h4>
+        <div class="pvsw"><div><b>Send problem reports</b><span>${own ? 'This is your own copy, so it sends nothing. Friends\' copies send theirs to you; this is what they see.' : on ? 'On. Problems get fixed without you writing in.' : 'Off. Nothing below is sent. Feedback still works when you write in.'}</span></div>${tg('problemReports')}</div>
+        ${prow('bug', 'Errors and crashes', 'What broke and where in HQ\'s code. Never what you were writing.')}
+        ${prow('pulse', 'Health once a day', 'Online or not, signed in, how full your plan is, disk space.')}
+        ${prow('eye', 'Which pages you open', 'Page names only, never what is on them.')}
+        ${prow('tap', 'Where the app felt rough', 'A page\'s name and a count when it froze or got tapped over and over. Never what you tapped.')}
+        ${prow('fold', 'The names you gave things', 'Your HQ\'s name and the names of its sections. Never what is in them.')}
+        <p class="pvfoot">Your choice: an update never turns sending back on.</p></div>
+        <div class="pvnever"><h4>${ic.shield}NEVER SENT <span>stays on this Mac, always</span><em class="lockp">${LOCKI} LOCKED</em></h4>
+        ${nrow('chat', 'Your chats', 'Not a word of any chat, ever.')}
+        ${nrow('file', 'Your files', 'Nothing your seats make or read.')}
+        ${nrow('key', 'Keys and sign-ins', 'No key, token or password.')}
+        ${nrow('kbd', 'What you type', 'Not a keystroke. Only the names you give things go, under Sent.')}
+        <p class="pvfoot">Every line that does leave is scrubbed first: your home folder, emails, addresses, keys and anything quoted are taken out.</p>
+        <p class="pvfoot">Your chats do go to Claude (Anthropic) on your own login, so they can be answered. A key you add is checked once with its own service.</p></div></section>
+      <div class="pvgrid"><section class="lcard pvkeep"><h4>KEEP CHATS FOR</h4><div class="pvkr"><div class="pvinf"><i>${ks === 2 ? ic.inf : `<b>${ks ? '1' : '90'}</b>`}</i><span>${['Kept 90 days', 'Kept 1 year', 'Kept forever'][ks]}</span></div><div class="wrng pvkrng" style="--v:${ks * 50}%"><input type="range" min="0" max="2" step="1" value="${ks}" id="keepdays"><div class="lmarks"><span style="left:0%">90 days</span><span style="left:50%">1 year</span><span style="left:100%">Forever</span></div></div></div>
+        <div class="pvknote"><b>${ks === 2 ? 'Every chat stays on this Mac until you delete it yourself.' : `Chats older than ${ks ? '1 year' : '90 days'} are cleared from this Mac.`}</b><span>Claude Code on its own deletes chats after 30 days. HQ sets it to this, for every account on this Mac.</span></div></section>
+        <section class="lcard pvexp"><h4>YOUR CHATS, COPIED</h4><div class="pvex"><i>${ic.box}</i><div><b>Export my chats</b><span>Every chat as a Markdown file, in a new folder under Exports. Nothing leaves this Mac.</span></div></div><div class="pvsaved">${ic.fold}<span>Saved in</span><code>~/HQ-Exports</code></div><button class="glowbtn" id="export">${ic.box} Export my chats</button></section></div>
+      <section class="lcard"><h4>WHERE YOUR THINGS LIVE <span>on this Mac</span></h4><div class="pvls">
+        ${place('fold', 'Your team\'s folder', 'team', home, 'Every seat\'s folder and every file they make. Yours to move, copy or back up.')}
+        ${place('chat', 'Your chats', 'transcripts', '~/.claude/projects', 'Claude Code\'s own record of every chat, kept as long as Keep chats for says.')}
+        ${place('box', 'Exports', 'exports', '~/HQ-Exports', 'Where Export my chats puts each copy, one folder per export.')}
+        ${place('file', 'Pages', 'pages', m.pages || '~/HQ-Pages', 'Every page your chats made, in the Pages tab.')}
+        ${place('id', 'HQ data', 'data', m.data || '~/HQ-App/data', 'Settings, your Information, recordings and logs.')}</div></section>`;
+    }
   }
   return '';
 }
@@ -3363,9 +4022,40 @@ const navChip = id => {
   if (id === 'apikeys' && ST.keys.length) return `<em>${ST.keys.length}</em>`;
   if (id === 'notify') return `<em>${st.notify ? 'On' : 'Off'}</em>`;
   if (id === 'mac') return '<em>Online</em>';
-  if (id === 'updates') return `<em>${esc(ST.version?.version || '')}</em>`;
+  if (id === 'updates') { const vm = String(ST.version?.version || '').match(/^v?([\d.]+)(?:-(\d+))?/); return `<em>${vm ? vm[1] + (vm[2] ? '.' + vm[2] : '') : ''}</em>`; }
   return '';
 };
+// what used the plan this week, by chat and by model (Settings > Usage)
+let SHARE = null, shareAsked = 0;
+function loadShare() {
+  if (Date.now() - shareAsked < 60e3) return; shareAsked = Date.now();
+  fetch('/api/usage/share').then(r => r.ok ? r.json() : null).catch(() => null).then(d => { SHARE = d || { error: true }; const el = $('#ushare'); if (el) { el.innerHTML = shareHTML(); wireShare(el); } });
+}
+function shareHTML() {
+  loadShare();
+  if (!SHARE) return '<p class="sub2">Adding up what used your week…</p>';
+  if (SHARE.error) return '<p class="sub2">The list by chat shows up after HQ next restarts.</p>';
+  if (!SHARE.chats.length) return '';
+  const bar = (name, p, id) => `<div class="ub"${id ? ` data-chat="${esc(id)}"` : ''}><div class="ubl"><span>${esc(name)}</span><b>${p < 1 ? '<1' : Math.round(p)}%</b></div><div class="ubt"><i style="width:${Math.min(100, p)}%"></i></div></div>`;
+  return `<div class="ubig">${SHARE.chats.map(c => bar(c.title, c.pct, c.id)).join('')}</div><h3>By model</h3><div class="ubig">${SHARE.models.map(m => bar(m.name, m.pct)).join('')}</div>
+    <p class="sub2">A rough split of everything Claude did on this Mac since the week started, counted the way it is priced. Chats on other devices are not in it.</p>`;
+}
+function wireShare(el) { el.querySelectorAll('[data-chat]').forEach(b => { b.style.cursor = 'pointer'; b.onclick = () => openChat(b.dataset.chat); }); }
+// settings dropdowns: our own menu instead of the Mac's (the owner Dec 14), the real select stays underneath and gets the change
+const closeDD = () => document.querySelectorAll('.dd.open').forEach(w => { w.classList.remove('open'); w.querySelector('.ddm')?.remove(); });
+document.addEventListener('click', closeDD);
+function ddify(root) {
+  root.querySelectorAll('select.sel').forEach(s => {
+    if (s.closest('.dd')) return;
+    const w = document.createElement('div'); w.className = 'dd'; s.after(w); w.appendChild(s);
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'ddb'; w.appendChild(b);
+    const lab = () => { b.innerHTML = `<span>${esc(s.selectedOptions[0]?.textContent || '')}</span><i></i>`; }; lab();
+    b.onclick = e => { e.stopPropagation(); const was = w.classList.contains('open'); closeDD(); if (was) return;
+      const m = document.createElement('div'); m.className = 'ddm'; m.innerHTML = [...s.options].map((o, i) => `<button type="button" data-i="${i}" class="${o.selected ? 'on' : ''}">${esc(o.textContent)}</button>`).join('');
+      w.appendChild(m); w.classList.add('open');
+      m.onclick = ev => { ev.stopPropagation(); const x = ev.target.closest('[data-i]'); if (!x) return; s.selectedIndex = +x.dataset.i; lab(); closeDD(); s.dispatchEvent(new Event('change')); }; };
+  });
+}
 function renderSettings() {
   const el = $('#settings'); if (!ST) { el.innerHTML = '<p class="sub2">Loading…</p>'; return; }
   const q = setQ.toLowerCase(), keepAt = el.querySelector(`.spane[data-pane="${setPane}"]`) ? $('#scroll').scrollTop : 0;
@@ -3373,13 +4063,14 @@ function renderSettings() {
   let k = 0;
   el.innerHTML = `<div class="shead">${$('#rail [data-view=settings] svg').outerHTML}<h1>SETTINGS</h1><span>${esc(PR.appName || 'HQ')} on this Mac</span></div><div class="sgrid"><nav class="snav"><label class="ssw"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input class="ssearch" type="search" placeholder="Search all settings" value="${esc(setQ)}"></label>${PANES.map(([g, items]) => {
     const vis = items.filter(([id, n, , , w]) => !q || `${n} ${w}`.toLowerCase().includes(q));
-    return vis.length ? `<div class="sg">${g}</div><div class="sgl">` + vis.map(([id, n]) => `<button class="${setPane === id ? 'on' : ''}" data-p="${id}"><span class="si ${k++ % 2 ? 'b' : 'a'}">${seti(id)}</span>${n}${navChip(id)}</button>`).join('') + '</div>' : '';
-  }).join('')}</nav><div class="spane" data-pane="${setPane}"><div class="sph"><span class="si b">${seti(setPane)}</span><div><h2>${esc(name.toUpperCase())}</h2><p>${esc(SETD[setPane] || '')}</p></div>${setPane === 'look' ? '<button class="sbtn" id="lookreset">↺ Reset Look</button>' : setPane === 'keys' ? '<button class="sbtn" id="keysreset">↺ Reset Sidebar & keys</button>' : ''}</div>${paneHTML().replace(/^\s*<h2>.*?<\/h2>/, '')}</div></div>`;
+    return vis.length ? `<div class="sg">${g}</div><div class="sgl">` + vis.map(([id, n]) => `<button class="${setPane === id ? 'on' : ''}" data-p="${id}"><span class="si ${k % 2 ? 'b' : 'a'}"${setIconColor(k++)}>${seti(id)}</span>${n}${navChip(id)}</button>`).join('') + '</div>' : '';
+  }).join('')}</nav><div class="spane" data-pane="${setPane}"><div class="sph"><span class="si b">${seti(setPane)}</span><div><h2>${esc(name.toUpperCase())}</h2><p>${esc(SETD[setPane] || '')}</p></div>${setPane === 'look' ? '<button class="sbtn" id="lookreset">↺ Reset Look</button>' : setPane === 'chats' ? '<button class="sbtn" id="chatsreset">↺ Reset Chats</button>' : setPane === 'keys' ? '<button class="sbtn" id="keysreset">↺ Reset Sidebar & keys</button>' : ''}</div>${paneHTML().replace(/^\s*<h2>.*?<\/h2>/, '')}</div></div>`;
   $('#scroll').scrollTop = keepAt;
   wireSettings(el);
 }
 function wireSettings(el) {
   const q = s => el.querySelector(s), qa = s => el.querySelectorAll(s);
+  if (q('#ushare')) wireShare(q('#ushare'));
   const ss = q('.ssearch'); ss.oninput = e => { setQ = e.target.value; const pos = e.target.selectionStart; renderSettings(); const n = $('.ssearch'); n.focus(); n.setSelectionRange(pos, pos); };
   qa('[data-p]').forEach(b => b.onclick = () => { if (b.dataset.p === 'apikeys') return go('#/tools'); setPane = b.dataset.p; if (isPhone()) return go('#/settings/' + setPane); history.replaceState(null, '', '#/settings/' + setPane); renderSettings(); });
   qa('[data-go]').forEach(b => b.onclick = e => { e.preventDefault(); go(b.dataset.go); });
@@ -3399,11 +4090,40 @@ function wireSettings(el) {
   qa('[data-list]').forEach(t => t.onchange = () => saveSet({ [t.dataset.list]: t.value.split('\n').map(x => x.trim()).filter(Boolean) }).then(renderSettings));
   qa('[data-txt]').forEach(t => t.onchange = () => saveSet({ [t.dataset.txt]: t.value.trim() || 'HQ' }));
   wirePanes(el);
+  qa('[data-onem]').forEach(b => b.onclick = e => { e.stopPropagation(); saveSet({ oneM: b.dataset.onem === 'true' }).then(renderSettings); });
+  qa('[data-who]').forEach(b => b.onclick = () => { MWHO = b.dataset.who; renderSettings(); });
+  qa('[data-mpick]').forEach(c => c.onclick = e => { if (e.target.closest('[data-onem]')) return; saveSet({ [MWHO === 'head' ? 'headModel' : 'workerModel']: c.dataset.mpick }).then(renderSettings); });
+  q('details.cmore') && q('details.cmore').addEventListener('toggle', e => { if (setPane === 'models') MMORE = e.target.open; });
+  ddify(el);
   qa('[data-ptab]').forEach(b => b.onclick = () => { if (['chats', 'settings'].includes(b.dataset.ptab)) return; const t = new Set(PR.phoneTabs); t.has(b.dataset.ptab) ? t.delete(b.dataset.ptab) : t.add(b.dataset.ptab); saveSet({ phoneTabs: [...t] }).then(renderSettings); });
+  qa('[data-lpaint]').forEach(b => b.onclick = () => { LPAINT = b.dataset.lpaint; renderSettings(); });
+  qa('[data-scclear]').forEach(b => b.onclick = () => { const c = { ...PR.sectionColors }; delete c[b.dataset.scclear]; saveSet({ sectionColors: c }).then(renderSettings); });
+  qa('[data-scpick]').forEach(b => b.onchange = () => saveSet({ sectionColors: { ...PR.sectionColors, [b.dataset.scpick]: b.value } }).then(renderSettings));
   qa('[data-sc]').forEach(b => b.onclick = () => saveSet({ sectionColors: { ...PR.sectionColors, [b.dataset.sc]: b.dataset.v } }).then(renderSettings));
   // goal
   qa('#gfor button, #ghow button').forEach(b => b.onclick = () => { b.parentElement.querySelectorAll('button').forEach(x => x.classList.remove('on')); b.classList.add('on'); });
-  q('#gsave') && (q('#gsave').onclick = async () => { const r = await post('/api/goal', { main: { text: q('#gtext').value, number: q('#gnum').value, unit: q('#gunit').value, for: q('#gfor .on')?.dataset.v || 'all' }, how: q('#ghow .on')?.dataset.v }); ST.goals = r.goals; toast('Goal saved'); renderSettings(); });
+  q('#chatsreset') && (q('#chatsreset').onclick = () => { if (confirm('Put the Chats settings back to the start?')) saveSet({ newChatSection: 'current', sort: 'needs', compactAt: 400000, idleCompact: true, msgWhileWorking: 'wait', keepMacFast: true, autoArchive: true, archiveAfterMin: 30, archiveOnlyOpened: true }).then(renderSettings); });
+  q('#sortneeds') && (q('#sortneeds').onchange = e => saveSet({ sort: e.target.checked ? 'needs' : 'az' }).then(renderSettings));
+  q('#cmpdef') && (q('#cmpdef').onclick = () => saveSet({ compactAt: 400000 }).then(renderSettings));
+  qa('.wrng input[type=range]').forEach(r => r.addEventListener('input', () => r.closest('.wrng').style.setProperty('--v', ((r.value - r.min) / (r.max - r.min) * 100) + '%')));
+  qa('[data-sndon]').forEach(b => b.onclick = () => { const c = sndCfg(); c.on = b.dataset.sndon === 'true'; sndSave(c); renderSettings(); if (c.on) hqSound('done'); });
+  qa('[data-sndplay]').forEach(b => b.onclick = () => hqSound(b.dataset.sndplay, true));
+  qa('input[data-snd]').forEach(r => r.onchange = () => { const c = sndCfg(); c.vol[r.dataset.snd] = +r.value; sndSave(c); hqSound(r.dataset.snd, true); });
+  qa('[data-jump]').forEach(b => b.onclick = () => { const t = q('#' + b.dataset.jump); t?.scrollIntoView({ behavior: 'smooth', block: 'center' }); t?.classList.add('flash'); setTimeout(() => t?.classList.remove('flash'), 1200); });
+  q('#acctadd') && (q('#acctadd').onclick = () => toast('Coming soon: a second Claude plan needs its own sign-in so both stay logged in.'));
+  const gf = q('#gform');
+  if (gf) {
+    const gm = ST.goals?.main, open = mode => { gf.dataset.mode = mode; gf.hidden = false; q('#gbtns').hidden = true;
+      q('#ghowwrap').hidden = mode !== 'switch' || !gm;
+      q('#gtext').value = mode === 'edit' ? gm?.text || '' : ''; q('#gnum').value = mode === 'edit' ? gm?.number || '' : ''; q('#gunit').value = mode === 'edit' ? gm?.unit || '' : '';
+      q('#gtext').focus(); };
+    q('#gswitch').onclick = () => open('switch'); q('#gedit') && (q('#gedit').onclick = () => open('edit'));
+    q('#gcancel').onclick = () => renderSettings();
+    q('#gsave').onclick = async () => { if (!q('#gtext').value.trim()) return q('#gtext').focus();
+      const r = await post('/api/goal', { main: { text: q('#gtext').value, number: q('#gnum').value, unit: q('#gunit').value, for: q('#gfor .on')?.dataset.v || 'all' }, how: q('#ghow .on')?.dataset.v, edit: gf.dataset.mode === 'edit' });
+      ST.goals = r.goals; toast('Goal saved'); renderSettings(); };
+  }
+  q('#gsecadd') && (q('#gsecadd').onclick = () => { q('#gsecs').hidden = false; q('#gsecadd').hidden = true; q('#gsecs input')?.focus(); });
   qa('[data-sg]').forEach(i => i.onchange = async () => { const r = await post('/api/goal', { section: { id: i.dataset.sg, text: i.value } }); ST.goals = r.goals; toast('Saved'); });
   // business
   // team
@@ -3429,24 +4149,50 @@ function wireSettings(el) {
   qa('[data-sy], [data-sn]').forEach(b => b.onclick = async () => { await post('/api/skill/decide', { name: b.dataset.sy || b.dataset.sn, yes: !!b.dataset.sy }); if (b.dataset.sy) ST.skillsLately = [{ name: b.dataset.sy, at: Date.now(), how: 'yes' }, ...(ST.skillsLately || [])]; ST.heldSkills = ST.heldSkills.filter(s => s.name !== (b.dataset.sy || b.dataset.sn)); toast(b.dataset.sy ? 'Turned on' : 'Kept off'); renderSettings(); });
   // information
   if (setPane === 'info') {
-    const pf = ST.profile;
+    const pf = ST.profile ||= {};
     const collect = () => {
-      pf.name = q('#pname').value; pf.goesBy = q('#pgoes').value;
-      for (const k of ['fields', 'emails', 'addresses']) pf[k] = (pf[k] || []).map((_, i) => ({ label: el.querySelector(`[data-pl="${k}"][data-i="${i}"]`)?.value || '', value: el.querySelector(`[data-pv="${k}"][data-i="${i}"]`)?.value || '' }));
-      pf.businesses = (pf.businesses || []).map((_, i) => Object.fromEntries([...el.querySelectorAll(`[data-bz="${i}"]`)].map(x => [x.dataset.f, x.value])));
+      if (q('#pname')) { pf.name = q('#pname').value; pf.goesBy = q('#pgoes').value; }
+      for (const k of ['fields', 'emails', 'addresses']) pf[k] = (pf[k] || []).map((x, i) => ({ label: el.querySelector(`[data-pl="${k}"][data-i="${i}"]`)?.value ?? x.label ?? '', value: el.querySelector(`[data-pv="${k}"][data-i="${i}"]`)?.value ?? x.value ?? '' }));
+      pf.businesses = (pf.businesses || []).map((b, i) => ({ ...b, ...Object.fromEntries([...el.querySelectorAll(`[data-bz="${i}"]`)].map(x => [x.dataset.f, x.value])) }));
     };
-    qa('[data-padd]').forEach(b => b.onclick = () => { collect(); (pf[b.dataset.padd] ||= []).push({ label: b.dataset.padd === 'addresses' ? 'Shipping' : '', value: '' }); renderSettings(); });
-    qa('[data-prm]').forEach(b => b.onclick = () => { collect(); pf[b.dataset.prm].splice(+b.dataset.i, 1); renderSettings(); });
-    q('#bzadd').onclick = () => { collect(); (pf.businesses ||= []).push({ name: '' }); renderSettings(); };
-    qa('[data-bzrm]').forEach(b => b.onclick = () => { collect(); pf.businesses.splice(+b.dataset.bzrm, 1); renderSettings(); });
-    q('#psave').onclick = async () => { collect(); const r = await post('/api/profile', pf); if (r.profile) { ST.profile = r.profile; toast('Saved on this Mac'); } else toast('Only from the Mac'); };
+    const save = async (re, quiet) => { const r = await post('/api/profile', pf); if (r.profile) { ST.profile = r.profile; quiet || toast('Saved on this Mac'); } else toast('Only from the Mac'); if (re) renderSettings(); };
+    const focusLast = sel => setTimeout(() => { const l = [...el.querySelectorAll(sel)].pop(); l?.focus(); }, 30);
+    el.querySelectorAll('input:not([type=date]):not(#tplace):not(#tnote)').forEach(i => i.onchange = () => { collect(); save(false); });
+    qa('[data-fadd]').forEach(b => b.onclick = () => { collect(); (pf.fields ||= []).push({ label: b.dataset.fadd, value: '' }); renderSettings(); focusLast(b.dataset.fadd ? '[data-pv="fields"]' : '[data-pl="fields"]'); });
+    qa('[data-padd]').forEach(b => b.onclick = () => { collect(); (pf[b.dataset.padd] ||= []).push({ label: b.dataset.lab ?? (b.dataset.padd === 'emails' ? 'Sign-ups' : ''), value: '' }); renderSettings(); focusLast(`[data-pv="${b.dataset.padd}"]`); });
+    qa('[data-prm]').forEach(b => b.onclick = () => { collect(); pf[b.dataset.prm].splice(+b.dataset.i, 1); save(true); });
+    q('#bzadd') && (q('#bzadd').onclick = () => { collect(); (pf.businesses ||= []).push({ name: '' }); renderSettings(); focusLast('.ibn'); });
+    qa('[data-bzrm]').forEach(b => b.onclick = () => { collect(); pf.businesses.splice(+b.dataset.bzrm, 1); save(true); });
+    qa('[data-bza]').forEach(b => b.onclick = () => { collect(); pf.businesses[+b.dataset.bza][b.dataset.f] = ''; renderSettings(); setTimeout(() => el.querySelector(`[data-bz="${b.dataset.bza}"][data-f="${b.dataset.f}"]`)?.focus(), 30); });
+    qa('[data-bzf]').forEach(b => b.onclick = e => { e.preventDefault(); collect(); delete pf.businesses[+b.dataset.bzf][b.dataset.f]; save(true); });
+    q('#tripadd') && (q('#tripadd').onclick = () => { ITRIP = true; renderSettings(); setTimeout(() => q('#tfrom')?.focus(), 30); });
+    q('#tcancel') && (q('#tcancel').onclick = () => { ITRIP = false; renderSettings(); });
+    q('#tsave') && (q('#tsave').onclick = () => { const from = q('#tfrom').value, place = q('#tplace').value.trim(); if (!from || !place) return toast('Add a date and a place'); collect(); (pf.trips ||= []).push({ from, to: q('#tto').value, place, note: q('#tnote').value.trim(), by: '' }); ITRIP = false; save(true); });
   }
+  q('#nrecap') && (q('#nrecap').onchange = e => saveSet({ eveningRecap: e.target.checked ? 20 : 0 }).then(renderSettings));
+  q('#nreset') && (q('#nreset').onclick = () => saveSet({ notify: false, notifyNeeds: true, notifyDone: false, notifyError: true, quietOn: false, quietFrom: 22, quietTo: 8, eveningRecap: 0 }).then(() => { toast('Back to the starting setup'); renderSettings(); }));
   q('#testbuzz') && (q('#testbuzz').onclick = () => post('/api/testbuzz', {}).then(() => toast('Sent. Look at the top right of your screen.', 2500)));
   q('#export') && (q('#export').onclick = async () => { toast('Exporting…'); const r = await post('/api/export', {}); toast(r.count != null ? `Exported ${r.count} chats` : (r.error || 'Only from the Mac'), 2500); });
   qa('[data-reveal]').forEach(b => b.onclick = () => post('/api/reveal', { what: b.dataset.reveal }));
   const lg = q('#login');
   if (lg) { post('/api/login-item', {}).then(r => { lg.checked = !!r.on; if (r.on === null) lg.parentElement.title = 'macOS needs to allow HQ under Privacy & Security > Automation'; }); lg.onchange = async () => { const r = await post('/api/login-item', { on: lg.checked }); if (r.error) { toast(r.error, 4000); lg.checked = !lg.checked; } else toast(r.on ? 'HQ starts at login' : 'Removed from login items'); }; }
-  if (setPane === 'phone') { recordings(el.querySelector('#recs')); phonePanel(el); const pb = el.querySelector('#pairbox'); if (pb && window.macCard) window.macCard(pb); }
+  if (setPane === 'privacy') { if (!PRB_ST.loaded) fetch('/api/problems').then(r => r.json()).then(x => { PRB_ST = { ...x, loaded: 1 }; if (setPane === 'privacy') renderSettings(); }).catch(() => {});
+    const kr = q('#keepdays'); if (kr) kr.onchange = () => saveSet({ keepChatsDays: [90, 365, 3650][+kr.value] }).then(renderSettings);
+  }
+  if (setPane === 'updates') { const ub = q('#upback'); if (ub) ub.onclick = () => { const p2 = q('#upbk'); p2.hidden = !p2.hidden; }; fetch('/api/skills').then(r => r.json()).then(d => { const n = q('#upskn'); if (n) n.textContent = (d.skills || []).length; }).catch(() => {}); }
+  if (setPane === 'mac') {
+    if (!PWR) loadPower().then(() => setPane === 'mac' && renderSettings());
+    qa('[data-pwu]').forEach(b => b.onclick = async () => { PWR = await post('/api/power', { mode: 'until', until: +b.dataset.pwu }); renderSettings(); });
+    qa('[data-pwm]').forEach(b => b.onclick = async () => { PWR = await post('/api/power', { mode: b.dataset.pwm }); renderSettings(); });
+    const tm2 = q('#tidymac'); if (tm2) tm2.onclick = async () => { const r = await post('/api/new', { project: $('#project').value, model: $('#model').value, text: 'Tidy my Mac: look at what is using disk space and show me a cleanup plan. Move nothing until I say yes.' }).catch(() => null); if (r?.chat) openChat(r.chat.id); };
+    const lg2 = q('#login'); if (lg2) lg2.addEventListener('change', () => { q('#mclog') && (q('#mclog').hidden = !lg2.checked); }); setTimeout(() => { if (q('#login') && q('#mclog')) q('#mclog').hidden = !q('#login').checked; }, 800);
+    fetch('/api/mac').then(r => r.json()).then(mc => { const set = (k, on, t) => { const r = q(`[data-perm=${k}]`); if (!r) return; r.classList.toggle('on', on); r.querySelector('em').textContent = t || (on ? 'On' : 'Off'); };
+      set('scr', !!mc.screen); set('ax', !!mc.ax); set('stt', !!ST.mac?.voice, ST.mac?.voice ? 'Ready' : 'Missing'); const all = mc.screen && mc.ax; q('#mcpall') && (q('#mcpall').textContent = all ? 'all on' : 'some off'); }).catch(() => {});
+  }
+  if (setPane === 'phone') { recordings(el.querySelector('#recs'));
+    const pm = q('#pvmac'); if (pm) { fetch('/api/mac').then(r => r.json()).then(mc => { pm.checked = !!mc.on; }).catch(() => {}); pm.onchange = async () => { pm.disabled = true; const mc = await (await post('/api/mac/set', { on: pm.checked })).json().catch(() => ({})); pm.checked = !!mc.on; pm.disabled = false; }; }
+    const sp = el.querySelector('#showpair'); if (sp) sp.onclick = () => { const pb = el.querySelector('#pairbox'); pb.hidden = !pb.hidden; sp.textContent = pb.hidden ? 'Show a pairing code' : 'Hide the code'; if (!pb.hidden) { pb.innerHTML = '<p class="sub2">Checking your phone link…</p>'; phonePanel(el); } };
+    const vt = el.querySelector('#voicetry'); if (vt) vt.onclick = () => { const was = speakOn; speakOn = true; speak('This is how HQ reads a reply out loud. Short and clear, then it stops.'); speakOn = was; const lv = q('#pvlvl'); if (lv) { lv.classList.remove('go'); void lv.offsetWidth; lv.classList.add('go'); } }; }
 }
 fetch('/api/settings').then(r => r.json()).then(d => { ST = d; PR = d.settings; applyLook(); setRing(d.usage); render(); }).catch(() => {});
 
@@ -3502,6 +4248,7 @@ function openDrawer() {
   if (!PD_TABS) fetch('/api/tabs').then(r => r.json()).then(t => { PD_TABS = (t.tabs || t || []); renderDrawer(); }).catch(() => { PD_TABS = []; });
 }
 function closeDrawer() { const d = $('#pdrawer'); d.classList.remove('show'); setTimeout(() => { d.hidden = true; }, 180); }
+const menuHas = k => !PR.phoneTabs || PR.phoneTabs.includes(k); // Settings > Phone & voice > Phone menu
 function renderDrawer() {
   const d = $('#pdrawer'); if (d.hidden) return;
   const need = +($('#mneed')?.textContent || 0), dec = +($('#ndec')?.textContent || 0);
@@ -3510,10 +4257,10 @@ function renderDrawer() {
   d.innerHTML = `<div class="pdin"><div class="pdsecs">${S.sections.map(s => {
       const n = S.chats.filter(c => secProjects(s).includes(c.project) && isWaiting(c) && !c.done).length, on = s.id === sec;
       return `<button class="pds${on ? ' on' : ''}" data-sec="${esc(s.id)}"><span class="pdic">${ICONS[s.icon] || ICONS.folder}</span><span class="pdn">${esc(s.name)}</span>${n ? `<b>${n}</b>` : ''}</button>` +
-        (on ? `<div class="pdsub">${it('chats', PD_ICON.chats, 'Chats', '')}${it('decisions', PD_ICON.tab, 'Decisions', '').replace('</button>', REV ? `<b class="rvn">${REV}</b></button>` : '</button>')}${tabs.map(t => it('tab:' + t.id, PD_ICON.tab, t.name).replace('</button>', isRevTab({ key: 'tab:' + t.id, name: t.name }) && RVW ? `<b class="rvn">${revTxt()}</b></button>` : '</button>')).join('')}</div>` : '');
+        (on ? `<div class="pdsub">${it('chats', PD_ICON.chats, 'Chats', '')}${menuHas('decisions') ? it('decisions', PD_ICON.tab, 'Decisions', '').replace('</button>', REV ? `<b class="rvn">${REV}</b></button>` : '</button>') : ''}${tabs.map(t => it('tab:' + t.id, PD_ICON.tab, t.name).replace('</button>', isRevTab({ key: 'tab:' + t.id, name: t.name }) && RVW ? `<b class="rvn">${revTxt()}</b></button>` : '</button>')).join('')}</div>` : '');
     }).join('')}</div>
     <div class="pdlbl">Everywhere</div>
-    ${need ? it('needs', PD_ICON.needs, 'Needs you', need, 'hot') : ''}${it('team', PD_ICON.team, 'Team')}${it('network', PD_ICON.network, 'Network')}${it('pages', PD_ICON.pages, 'Pages')}${it('apps', PD_ICON.apps, 'Apps')}${it('tools', PD_ICON.tools, 'Tools')}${it('skills', PD_ICON.skills, 'Skills')}
+    ${need && menuHas('needs') ? it('needs', PD_ICON.needs, 'Needs you', need, 'hot') : ''}${it('team', PD_ICON.team, 'Team')}${it('network', PD_ICON.network, 'Network')}${menuHas('pages') ? it('pages', PD_ICON.pages, 'Pages') : ''}${it('apps', PD_ICON.apps, 'Apps')}${it('tools', PD_ICON.tools, 'Tools')}${it('skills', PD_ICON.skills, 'Skills')}
     </div><div class="pdfoot"><button class="pdceo" data-pd="ceo">${ICONS.crown}CEO</button><span class="grow"></span><button class="pdr" data-pd="mac" title="Control your Mac"><svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/></svg></button><button class="pdr" data-pd="search" title="Search">${PD_ICON.search}</button><button class="pdr" data-pd="settings" title="Settings">${PD_ICON.gear}</button></div>`;
   d.querySelectorAll('[data-sec]').forEach(b => b.onclick = () => { sec = b.dataset.sec; store.set('hq.sec', sec); render(); renderDrawer(); });
   d.querySelectorAll('[data-pd]').forEach(b => b.onclick = () => { const k = b.dataset.pd; closeDrawer(); $('#needs').hidden = true;
@@ -3597,7 +4344,9 @@ function paintRev() {
 }
 // a note you're typing in Decisions is kept per card (it used to vanish when any chat changed the list, the owner 12-13)
 const NOTES = {};
-const typingNote = () => document.activeElement?.matches?.('#decisions .dnote input');
+// a playing video in Review held the same way (the owner 12-14): a redraw used to rebuild the player mid-play, so it stopped, restarted and jumped
+const playingVid = () => !!document.fullscreenElement || [...document.querySelectorAll('#decisions video')].some(v => !v.paused && !v.ended);
+const typingNote = () => document.activeElement?.matches?.('#decisions .dnote input') || playingVid();
 setInterval(() => { if (IBLATER && !typingNote() && view === 'decisions') renderDecisions(); }, 1500); // the redraw held back while you typed
 async function loadInbox() {
   // Decisions on the phone (the owner 12-12): a dropped or slow link used to show an empty "All clear". Now it times out, keeps the last list, says so and tries again.
@@ -3606,7 +4355,7 @@ async function loadInbox() {
   clearTimeout(to);
   IBERR = !Array.isArray(got);
   if (IBERR) { clearTimeout(window._ibr); window._ibr = setTimeout(loadInbox, 4000); if (view === 'decisions') renderDecisions(); return; }
-  IB = got;
+  WATCHED = true; WATCH = got.filter(x => x.from === 'HQ watch'); IB = got.filter(x => x.from !== 'HQ watch'); // the owner 12-14: Review is for things to look at, not HQ's own hiccups
   const open = IB.filter(x => x.status === 'open' && !HOLD.has(x.id)), need = open.filter(x => x.kind !== 'send').length;
   // One bubble only (the owner 12-11): the red one, counting Decide + Review. To Send keeps its own count inside the tab.
   $('#ndec').hidden = true; $('#ndec').textContent = need;
@@ -3656,20 +4405,8 @@ function renderDecisions() {
     }
     return;
   }
-  // stale ones go to the bottom, folded: you wrote to that chat since, or it's over 3 days old (the owner 12-13)
-  const staleOf = x => x.talkedSince ? 'talked' : Date.now() - x.createdAt > STALE_MS ? 'old' : '';
-  const fresh = list.filter(x => !staleOf(x)), stale = list.filter(x => staleOf(x));
-  for (const x of fresh) box.appendChild(dCard(x));
-  if (!fresh.length && stale.length) box.insertAdjacentHTML('beforeend', '<div class="dempty">Nothing new. Only older ones below.</div>');
-  if (stale.length) {
-    const on = openGroups.has('stale:' + dTab), gh = document.createElement('div'); gh.className = 'dstale';
-    const nt = stale.filter(x => x.talkedSince).length;
-    gh.innerHTML = `<button class="dsh"><b>${stale.length} maybe already handled</b><span>${nt ? `${nt} you've talked about in the chat since` : ''}${nt && stale.length - nt ? ' · ' : ''}${stale.length - nt ? `${stale.length - nt} over 3 days old` : ''}</span><em>${on ? 'Hide' : 'Show'}</em></button><button class="dbtn dclr">Clear all ${stale.length}</button>`;
-    gh.querySelector('.dsh').onclick = () => { on ? openGroups.delete('stale:' + dTab) : openGroups.add('stale:' + dTab); renderDecisions(); };
-    gh.querySelector('.dclr').onclick = () => { stale.forEach(x => answer(x, 'handled')); toast(`Cleared ${stale.length}. Undo is at the bottom.`); };
-    box.appendChild(gh);
-    if (on) { const w = document.createElement('div'); w.className = 'dgbody'; stale.forEach(x => w.appendChild(dCard(x))); box.appendChild(w); }
-  }
+  // every open card stays in the list until it's answered: no folding old ones away (the owner 12-14); the card's own stamp and "You wrote to" line still say it's old
+  for (const x of list) box.appendChild(dCard(x));
 }
 // every answer waits 8 seconds at the bottom of the screen with Undo before the chat hears it, so a mis-tap never starts work
 function answer(x, choice, label, note) {
@@ -3751,7 +4488,7 @@ function dCard(x) {
   return d;
 }
 loadInbox();
-setInterval(loadInbox, 30000);
+setInterval(() => document.hidden || loadInbox(), 30000);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) loadInbox(); });
 
 // ---------- drag the sidebar edge to resize; width is remembered ----------
@@ -3795,7 +4532,21 @@ function renderPower() {
   $('#pwpct').textContent = s.pct + '%';
   $('#pwlast').textContent = (s.onBattery ? (s.lastsTo ? '· lasts to ~' + pwTime(s.lastsTo) : '· on battery') : '· on power') + (s.holding ? ` · ${s.holding} waiting` : '');
   const m = $('#pwmode'); m.textContent = pwLabel(s); m.classList.toggle('on', s.mode !== 'off');
+  const q = queued(), qb = $('#pwq'); qb.hidden = !q.length; qb.textContent = `${q.length} in line ›`; $('#pwlast').textContent = $('#pwlast').textContent.replace(/ · \d+ waiting$/, '');
 }
+// the queue battery saver makes: what waits to work, in order; Go next puts one in front, Start now runs it past the limit (the owner 12-13)
+const queued = () => (S.chats || []).filter(c => c.qpos && c.status === 'queued').sort((a, b) => a.qpos - b.qpos);
+async function queueDo(id, op) { const r = await post('/api/queue/' + op, { chatId: id }); if (r.ok === false) toast(r.error === 'already working' ? 'Already working' : "Couldn't start it", 2200); else toast(op === 'now' ? 'Starting now' : 'Next in line', 1800); }
+function queueSheet() {
+  const draw = () => { const q = queued(); if (!q.length) return closeModal();
+    c.querySelector('.qlist').innerHTML = q.map((x, i) => `<div class="qrow" data-id="${esc(x.id)}"><b>${i + 1}</b><span>${esc(x.title || 'Chat')}${x.mark === 'urgent' ? ' <em class="qurg">urgent</em>' : ''}${x.power ? ' <small>waits for power</small>' : ''}</span>${i ? '<button class="mbtn" data-op="next">Go next</button>' : ''}<button class="mbtn p" data-op="now">Start now</button></div>`).join(''); };
+  const c = modal(`<h3>Waiting to work</h3><p class="sub2">Battery saver lets only a few chats work at once. These go in this order. Chats marked Urgent go first.</p><div class="qlist"></div><div class="mbtns"><button class="mbtn" data-close>Close</button></div>`, 'qsheet');
+  draw(); c.querySelector('[data-close]').onclick = closeModal;
+  c.onclick = async e => { const b = e.target.closest('[data-op]'); if (b) { b.disabled = true; await queueDo(b.closest('.qrow').dataset.id, b.dataset.op); } const o = e.target.closest('.qrow span'); if (o && !b) { closeModal(); openChat(o.closest('.qrow').dataset.id); } };
+  window._qdraw = () => c.isConnected ? draw() : (window._qdraw = null);
+}
+$('#pwq').onclick = e => { e.stopPropagation(); queueSheet(); };
+document.addEventListener('click', e => { const b = e.target.closest('[data-qnow]'); if (b && S.current) { b.disabled = true; queueDo(S.current.id, 'now'); } });
 async function loadPower() { try { PWR = await fetch('/api/power').then(r => r.json()); } catch { return; } renderPower(); if (PWR.ask) askPower(); }
 async function setPower(mode, until) {
   const r = await post('/api/power', { mode, until });
@@ -3947,6 +4698,17 @@ function newGroup() {
 
 // ---------- header: skills this chat used, and what it made ----------
 const usedSkills = () => S.items.filter(i => i.kind === 'tool' && i.name === 'Skill');
+// a chat's ••• sheet: pages it made, then its folder's pages and apps (sites like Golf HQ), newest first, each link once
+function sheetPages(c) {
+  const proj = c.project && c.project !== 'ceo' ? c.project : '', own = p => p.chatId === c.id || p.fromId === c.id;
+  const pg = (S.pages || []).filter(p => !p.hidden && !p.id.startsWith('week:') && (own(p) || (proj && p.project === proj)))
+    .map(p => ({ page: p, title: p.title || 'Page', sub: p.link ? 'link' : 'page', url: p.url, at: p.at || 0, k: own(p) ? 1 : 0 }));
+  const me = String(splitE(c.title)[1] || c.title || '').trim().toLowerCase();
+  const ap = (AP?.apps || []).filter(a => !a.hidden && ((proj && a.area === proj) || (a.from && String(a.from).trim().toLowerCase() === me)))
+    .map(a => ({ app: a, title: a.name || 'App', sub: a.kind === 'local' ? 'on the Mac' : 'site', url: a.url, at: a.at || 0, k: 0 }));
+  const seen = new Set();
+  return pg.concat(ap).sort((x, y) => y.k - x.k || y.at - x.at).filter(x => !x.url || (!seen.has(x.url) && seen.add(x.url))).slice(0, 8);
+}
 const chatPages = () => S.current ? (S.pages || []).filter(p => !p.hidden && (p.chatId === S.current.id || p.fromId === S.current.id)).sort((a, b) => b.at - a.at) : [];
 function renderTopBits() {
   const on = view === 'chats' && !!S.current, sk = on ? usedSkills() : [], pg = on ? chatPages() : [];
@@ -3971,7 +4733,7 @@ function openSearch() {
   w.innerHTML = `<div class="sbox"><div class="sin"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="M20 20l-4.5-4.5"/></svg><input placeholder="Search chats, pages, tools" spellcheck="false"><kbd>esc</kbd></div><div class="sres"></div></div>`;
   document.body.appendChild(w); requestAnimationFrame(() => w.classList.add('in'));
   if (!TO) fetch('/api/tools').then(r => r.json()).then(d => { TO = d; draw(); }).catch(() => {});
-  const inp = w.querySelector('input'), res = w.querySelector('.sres'); let sel = 0, rows = [];
+  const inp = w.querySelector('input'), res = w.querySelector('.sres'); let sel = 0, rows = [], deep = { q: '', hits: [] };
   const BUB = '<svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/></svg>', TOOL = '<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5h6v2M3 12.5h18"/></svg>';
   const hit = (t, q) => { const i = t.toLowerCase().indexOf(q); return q && i >= 0 ? esc(t.slice(0, i)) + '<mark>' + esc(t.slice(i, i + q.length)) + '</mark>' + esc(t.slice(i + q.length)) : esc(t); };
   const draw = () => {
@@ -3981,13 +4743,19 @@ function openSearch() {
       ...(q ? (S.pages || []).filter(p => !p.hidden && m(p.title)).slice(0, 10).map(p => ({ icon: ICONS.doc, t: p.title, at: ago(p.at), go: () => { go('#/pages'); setTimeout(() => openPage(p), 60); } })) : []),
       ...(q ? (TO?.tools || []).filter(t => m(t.name)).slice(0, 6).map(t => ({ icon: TOOL, t: t.name, at: 'Tool', go: () => go('#/tools') })) : []),
     ];
+    // inside messages, archived chats too (the server reads them)
+    if (q && deep.q === q) rows.push(...deep.hits.filter(h => h.snippet || h.archived).map(h => ({ icon: BUB, em: splitE(h.title)[0], t: splitE(h.title)[1], sn: (h.mine ? 'You: ' : '') + h.snippet, at: (h.archived ? 'Archived · ' : '') + ago(h.at), go: () => openChat(h.id) })));
     sel = Math.min(sel, Math.max(0, rows.length - 1));
-    res.innerHTML = rows.map((r, i) => `<button class="${i === sel ? 'on' : ''}" data-i="${i}">${r.icon}${r.em ? emoEl(r.em) : ''}<span>${hit(r.t, q)}</span><em>${esc(r.at)}</em></button>`).join('') || '<p>Nothing matches.</p>';
+    res.innerHTML = rows.map((r, i) => `<button class="${i === sel ? 'on' : ''}${r.sn ? ' deep' : ''}" data-i="${i}">${r.icon}${r.em ? emoEl(r.em) : ''}<span>${hit(r.t, q)}${r.sn ? `<small>${hit(r.sn, q)}</small>` : ''}</span><em>${esc(r.at)}</em></button>`).join('') || (q.length >= 3 && deep.q !== q ? '<p>Looking inside messages…</p>' : '<p>Nothing matches.</p>');
     res.querySelectorAll('button').forEach(b => { b.onclick = () => pick(+b.dataset.i); b.onmousemove = () => { if (sel !== +b.dataset.i) { sel = +b.dataset.i; mark(); } }; });
   };
   const mark = () => { res.querySelectorAll('button').forEach((b, i) => b.classList.toggle('on', i === sel)); res.querySelector('.on')?.scrollIntoView({ block: 'nearest' }); };
   const pick = i => { const r = rows[i]; closeSearch(); r?.go(); };
-  inp.oninput = () => { sel = 0; draw(); };
+  let deepT = 0;
+  inp.oninput = () => {
+    sel = 0; draw(); clearTimeout(deepT); const q = inp.value.trim().toLowerCase(); if (q.length < 3) return;
+    deepT = setTimeout(async () => { const r = await fetch('/api/search?q=' + encodeURIComponent(q)).then(x => x.json()).catch(() => null); if (inp.isConnected && inp.value.trim().toLowerCase() === q) { deep = { q, hits: r?.hits || [] }; draw(); } }, 220);
+  };
   inp.onkeydown = e => {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSearch(); }
     else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); sel = (sel + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % (rows.length || 1); mark(); }

@@ -140,6 +140,13 @@ final class DragBar: NSView {
     override var mouseDownCanMoveWindow: Bool { true }
 }
 
+// web links leave HQ in Chrome (the owner works in Chrome); mail, Outlook and other links use their own app
+func browse(_ u: URL) {
+    let chrome = URL(fileURLWithPath: "/Applications/Google Chrome.app")
+    if ["http", "https"].contains(u.scheme?.lowercased() ?? ""), FileManager.default.fileExists(atPath: chrome.path) {
+        NSWorkspace.shared.open([u], withApplicationAt: chrome, configuration: NSWorkspace.OpenConfiguration())
+    } else { NSWorkspace.shared.open(u) }
+}
 let safariUA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
 // Pages inside HQ: a native web view laid over the page area (claude.ai pages can't load in a plain iframe),
@@ -170,10 +177,10 @@ final class PagePanel: NSObject, WKNavigationDelegate, WKUIDelegate {
         if shown != u { shown = u; v.load(URLRequest(url: u)) }
     }
     func hide() { view?.isHidden = true }
-    func open(_ u: URL) { NSWorkspace.shared.open(u) }
+    func open(_ u: URL) { browse(u) }
     // a link inside a page that opens a new tab goes to the real browser
     func webView(_ webView: WKWebView, createWebViewWith c: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
-        if let u = action.request.url { NSWorkspace.shared.open(u) }
+        if let u = action.request.url { browse(u) }
         return nil
     }
 
@@ -243,6 +250,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         if cmd == "openPage", let s = body["url"] as? String, let u = URL(string: s), u.scheme == "https" { openPage(u, title: body["title"] as? String ?? "Page") }
     }
 
+    // the red number on the Dock icon, like the iPhone's: chats asking you plus open Decide cards. No banners, no sounds.
+    func badgeTick() {
+        URLSession.shared.dataTask(with: url.appendingPathComponent("api/island")) { data, _, _ in
+            guard let data = data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let n = j["badge"] as? Int else { return }
+            DispatchQueue.main.async { NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil }
+        }.resume()
+    }
+
     // Pages open in their own HQ window (signed in to claude.ai once, then it remembers).
     var pageWindows: [NSWindow] = []
     func openPage(_ u: URL, title: String) {
@@ -262,6 +277,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func applicationDidFinishLaunching(_ note: Notification) {
         startServer()
         buildMenu()
+        badgeTick()
+        Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.badgeTick() }
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = .default()
         cfg.userContentController.add(self, name: "hq")
@@ -351,14 +368,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         if let u = action.request.url, u.host != "127.0.0.1", u.host != "localhost", action.navigationType == .linkActivated || action.targetFrame == nil {
-            NSWorkspace.shared.open(u); decisionHandler(.cancel); return
+            browse(u); decisionHandler(.cancel); return
         }
         decisionHandler(.allow)
     }
     func webView(_ webView: WKWebView, createWebViewWith c: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // links that open a new tab: claude.ai pages stay in HQ, everything else goes to the browser
         if let u = action.request.url {
-            if u.host == "claude.ai", u.path.hasPrefix("/artifact/") { openPage(u, title: "Page") } else { NSWorkspace.shared.open(u) }
+            if u.host == "claude.ai", u.path.hasPrefix("/artifact/") { openPage(u, title: "Page") } else { browse(u) }
         }
         return nil
     }
