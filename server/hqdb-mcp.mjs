@@ -12,7 +12,7 @@ const call = async (method, p, body) => {
   return r.json();
 };
 
-const PATH_NOTE = 'Paths alternate collection/document, e.g. "projects/handoff/decisions" is a collection and "projects/handoff/decisions/first-tap" a document.';
+const PATH_NOTE = 'Paths alternate collection/document, e.g. "projects/bizapp/decisions" is a collection and "projects/bizapp/decisions/first-tap" a document.';
 const TOOLS = [
   { name: 'hqdb_read', description: 'Read one document from HQ (the client dashboard data on this Mac). Returns its data and version. ' + PATH_NOTE,
     inputSchema: { type: 'object', properties: { path: { type: 'string', description: 'Document path' } }, required: ['path'] } },

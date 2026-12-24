@@ -6116,7 +6116,7 @@ const chatPages = () => {
   return own.sort(by); // only pages made for this chat, never its group's (the owner 12-22: Bizapp and mixes showed in a Golf chat)
 };
 // a manager also gets every page made in its part of the sidebar (the owner 12-23, DAYJOB): its reports all the way down and its folder's chats;
-// the section's lead (DAYJOB in Dayjob, HANDOFF in Bizapp) gets every folder in that section. Life has no lead, so MONEY keeps to its own folder.
+// the section's lead (DAYJOB in Dayjob, BIZAPP in Bizapp) gets every folder in that section. Life has no lead, so MONEY keeps to its own folder.
 const isMgrChat = c => !!c && c.kind === 'ceo' && c.id !== ceoChat()?.id;
 function teamOf(c) {
   const ids = new Set([c.id]), projs = new Set(); if (!isMgrChat(c)) return [ids, projs];

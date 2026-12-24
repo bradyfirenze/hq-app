@@ -1912,7 +1912,7 @@ function withExtras(list) {
 const CHROME = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const shotQueue = new Map(), shotMiss = new Map(); let shooting = false; // shotMiss: ones that came out blank, left alone for 6 hours
 // a picture Chrome left over from an HQ that stopped mid-picture (its 20s limit went with it) is closed on start: one ran 32 hours and
-// caught the 'tell Google Chrome' scripts meant for the owner's own Chrome (HANDOFF 12-21). Only Chromes on HQ's own picture profile.
+// caught the 'tell Google Chrome' scripts meant for the owner's own Chrome (BIZAPP 12-21). Only Chromes on HQ's own picture profile.
 spawn('/usr/bin/pkill', ['-9', '-f', `user-data-dir=${path.join(DATA, 'shot-profile')}`], { stdio: 'ignore' }).on('error', () => {});
 function queueShots(list) {
   if (!fs.existsSync(CHROME)) return new Set();
@@ -2153,11 +2153,11 @@ setTimeout(() => { try { for (const it of listInbox()) if (it.sending) { delete 
 const listInbox = () => { const names = fs.readdirSync(INBOX).filter(f => f.endsWith('.json')); if (itemRaw.size > names.length + 50) { const on = new Set(names); for (const k of itemRaw.keys()) if (!on.has(k)) itemRaw.delete(k); } return names.map(readItem).filter(Boolean).map(it => { if (!it.link && it.email && /^(email|gmail)$/i.test(it.via || '')) it.auto = autoLink(it); return it; }).sort((a, b) => (b.backAt || b.createdAt) - (a.backAt || a.createdAt)); };
 const saveItem = it => { SV.save(path.join(INBOX, it.id + '.json'), JSON.stringify(it, null, 1)); broadcast('inbox', { id: it.id }); };
 const enc = encodeURIComponent;
-const GMAIL_FOR = { handoff: 'gethandoff.ai@gmail.com' }; // which Gmail a section's email cards open in; others use the default signed-in account
+const GMAIL_FOR = { bizapp: '' }; // which Gmail a section's email cards open in; others use the default signed-in account
 function autoLink(it) {
   if (it.link) return { url: it.link, label: it.linkLabel || 'Open' };
   const via = (it.via || '').toLowerCase();
-  // email cards open a Gmail draft in Chrome on the right account; a bare mailto opened Apple Mail (the owner 12-23 via HANDOFF). Dayjob mail stays Outlook (his rule).
+  // email cards open a Gmail draft in Chrome on the right account; a bare mailto opened Apple Mail (the owner 12-23 via BIZAPP). Dayjob mail stays Outlook (his rule).
   if ((via === 'email' || via === 'gmail') && it.email && it.area !== 'dayjob') { const acct = GMAIL_FOR[it.area] || ''; return { url: `https://mail.google.com/mail/${acct ? '?authuser=' + enc(acct) + '&' : '?'}view=cm&fs=1&to=${enc(it.email)}&su=${enc(it.subject || '')}&body=${enc(it.msg || '')}`, label: 'Open in Gmail' }; }
   if ((via === 'outlook' || via === 'email' || via === 'gmail') && it.email) return { url: `mailto:${it.email}?subject=${enc(it.subject || '')}&body=${enc(it.msg || '')}`, label: 'Open in Outlook' };
   if (via === 'instagram' && it.handle) return { url: `https://ig.me/m/${String(it.handle).replace(/^@/, '')}`, label: `Open ${it.to || '@' + it.handle}'s DM` };

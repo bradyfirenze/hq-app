@@ -139,7 +139,7 @@ export const connCheck = needs => `[HQ check, before anything else] This job nee
 const guard = (c, text) => { const needs = connNeeds(text); if (!needs.length) return text; c.connNeeds = needs; c.connJob = text; c.connTries = 0; return connCheck(needs) + text; };
 
 // business sections a job can belong to, by a word in its title. Only these: generic words (money, content, travel) name a kind of work, not a business.
-const BIZ = [['handoff', /\bhand ?off\b/i], ['dayjob', /\bdayjob\b/i], ['raceway', /\braceway\b/i], ['sideshow', /\b(internet )?sideshow\b/i]];
+const BIZ = [['bizapp', /\bhand ?off\b/i], ['dayjob', /\bdayjob\b/i], ['raceway', /\braceway\b/i], ['sideshow', /\b(internet )?sideshow\b/i]];
 export const bizOf = (title, from) => { const hits = BIZ.filter(([, re]) => re.test(String(title || ''))); if (hits.length !== 1) return ''; const [proj] = hits[0]; return proj !== from && live().some(c => c.kind === 'ceo' && c.project === proj) ? proj : ''; };
 
 // a new chat under a manager, with its whole brief

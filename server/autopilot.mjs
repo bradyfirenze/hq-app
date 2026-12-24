@@ -91,10 +91,10 @@ export function status() {
 const KINDS = {
   raceway: [['posts', 'Posts', 'Race videos and reels'], ['comments', 'Comment replies', ''], ['renders', 'Renders', 'Race video drafts, stills and covers'], ['cars', 'Custom cars', 'Orders and builds']],
   music: [['posts', 'Posts and reels', ''], ['renders', 'Renders', 'Lyric videos and clips']],
-  handoff: [['posts', 'Posts', ''], ['renders', 'Renders', 'Sales and ad videos']],
+  bizapp: [['posts', 'Posts', ''], ['renders', 'Renders', 'Sales and ad videos']],
   dayjob: [['posts', 'Posts', 'Content week posts'], ['emails', 'Emails', 'Each new email gets started on, with a draft reply ready for you. You send it']],
 };
-const ROUTINE_KIND = { 'ims-comment-replies': 'comments', 'handoff-daily-content': 'posts', 'dayjob-content-refresh': 'posts', 'dayjob-hq-inbox-pull': 'emails', 'packaging-leads-email': 'emails' };
+const ROUTINE_KIND = { 'ims-comment-replies': 'comments', 'bizapp-daily-content': 'posts', 'dayjob-content-refresh': 'posts', 'dayjob-hq-inbox-pull': 'emails', 'packaging-leads-email': 'emails' };
 const LOCKED = { 'recurring-expenses-refresh': 'Money always waits for you', 'dayjob-expense-packet': 'Money always waits for you' };
 const REMINDERS = ['instagram-post-key-renewal', 'linkedin-premium-trial-check']; // one-time reminders, not steady work
 export function itemsOf(area) {

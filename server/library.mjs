@@ -1,4 +1,4 @@
-// Videos in Pages (the owner 12-22, via HANDOFF: "search 'HQ tour' and it would return me a card just like the rest of the pages").
+// Videos in Pages (the owner 12-22, via BIZAPP: "search 'HQ tour' and it would return me a card just like the rest of the pages").
 // Finished videos in the folders listed in data/library.json show in Pages under Videos, with a cover, searchable, and play on the Mac
 // and on the phone. The files never move: archived ones stay findable. Working files (build/out folders, names without a space) are left out.
 import fs from 'node:fs';
@@ -8,9 +8,9 @@ import { spawn } from 'node:child_process';
 let DATA = '', HOME = '', FF = '', CL = null, THUMBS = '', thumbName = x => x, broadcast = () => {}, log = () => {};
 const VID = /\.(mp4|m4v|mov|webm)$/i, SKIP = /^(build|out|tmp|temp|frames|cache|parts|segments|look|node_modules|jobs|old-versions|renders?)$/i;
 // where a video belongs when its folder doesn't say: by words in its name and folders
-const GUESS = [[/golf/i, 'golf-tournament-planning'], [/raceway|\brace\b|day \d+ voiced/i, 'raceway'], [/dayjob/i, 'dayjob'], [/sideshow|timp/i, 'sideshow'], [/hq tour|handoff|harvey|invoice chaser|week of content|\bad \d/i, 'handoff']];
+const GUESS = [[/golf/i, 'golf-tournament-planning'], [/raceway|\brace\b|day \d+ voiced/i, 'raceway'], [/dayjob/i, 'dayjob'], [/sideshow|timp/i, 'sideshow'], [/hq tour|bizapp|harvey|invoice chaser|week of content|\bad \d/i, 'bizapp']];
 const SEED = [
-  { dir: '~/Bizapp/Media', project: 'handoff' },
+  { dir: '~/Bizapp/Media', project: 'bizapp' },
   { dir: '~/Notes/HQ/Ventures/CONTENT VIDEOS', project: 'auto' },
   { dir: '~/Desktop/Right Now', project: 'auto' },
   { dir: '~/Notes/HQ/Archive/Right Now', project: 'auto', label: 'Archive' },
