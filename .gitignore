@@ -10,3 +10,4 @@ clock/state.json
 clock/logs/
 clock/locks/
 clock/relays/logs/
+dist/LAST-RELEASE.txt
