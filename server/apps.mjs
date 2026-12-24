@@ -13,7 +13,7 @@ const HOME = os.homedir();
 const DESK = path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code-sessions');
 let FILE = '';
 export function init(dataDir) { FILE = path.join(dataDir, 'apps.json'); }
-const blank = () => ({ items: [], hidden: [], pinned: [], names: {}, used: {} });
+const blank = () => ({ items: [], hidden: [], pinned: [], names: {}, used: {}, sections: {}, areaMap: {} });
 const db = () => { try { return { ...blank(), ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; } catch { return blank(); } };
 const save = d => { fs.writeFileSync(FILE + '.tmp', JSON.stringify(d, null, 1)); fs.renameSync(FILE + '.tmp', FILE); };
 const ls = d => { try { return fs.readdirSync(d, { withFileTypes: true }); } catch { return []; } };
@@ -52,7 +52,7 @@ function titleOf(dir) {
   const h = (read(path.join(dir, 'README.md')) || read(path.join(dir, 'README.txt'))).match(/^#\s+(.+)$/m);
   return h ? h[1].replace(/\s*\(.*?\)/g, '').replace(/:.*$/, '').replace(/\s+[—–-]\s+/, ': ').trim() : '';
 }
-// "Dashboard" alone says little: put the nearest named folder in front ("Speedway Dashboard")
+// "Dashboard" alone says little: put the nearest named folder in front ("Raceway Dashboard")
 const VAGUE = new Set(['tools', 'apps', 'app', 'src', 'content-studio', 'projects', 'install', 'package']);
 const cap = s => s.replace(/[-_]+/g, ' ').replace(/\b\w/g, c => c.toUpperCase());
 function fuller(name, dir) {
@@ -92,8 +92,16 @@ const up = port => new Promise(ok => { if (!port) return ok(false); const s = ne
 
 // ---------- the list ----------
 // areas: [{id, name}] from HQ's folders, to sort each app under the part of life it belongs to
-export async function list(areas = []) {
+// secs: the sidebar's sections [{id, name, folders: [{project}]}]. An app sits in one of them: where the owner moved it, else the
+// section its own name says, else its folder's section (areaMap in apps.json overrides a folder), else '' (Other)
+export async function list(areas = [], secs = []) {
   const d = db(), byId = new Map();
+  const secIds = new Set(secs.map(s => s.id)), folderSec = {}; for (const s of secs) for (const f of s.folders || []) folderSec[f.project] ??= s.id;
+  const sectionOf = (id, name, area) => {
+    if (id in d.sections) return secIds.has(d.sections[id]) ? d.sections[id] : '';
+    const said = secs.find(s => new RegExp(`(^|[^a-z0-9])${s.name.toLowerCase().replace(/[^a-z0-9 ]/g, '')}([^a-z0-9]|$)`).test(name.toLowerCase()));
+    return said?.id || d.areaMap[area] || folderSec[area] || (secIds.has(area) ? area : '');
+  };
   for (const a of artifacts().values()) byId.set(a.id, a);
   for (const a of locals().values()) byId.set(a.id, a);
   for (const a of d.items) { const id = a.id; byId.set(id, { ...(byId.get(id) || {}), ...a }); }
@@ -104,7 +112,7 @@ export async function list(areas = []) {
     // the area named deepest in the path wins (~/Work/…/shop/… is Shop)
     let area = a.area || '', best = -1;
     if (!area) for (const x of words) for (const w of x.w) { const i = hay.lastIndexOf(w); if (i > best) { best = i; area = x.id; } }
-    out.push({ ...a, name: d.names[a.id] || a.name, area, hidden: d.hidden.includes(a.id), pinned: d.pinned.includes(a.id), usedAt: d.used[a.id] || 0 });
+    out.push({ ...a, name: d.names[a.id] || a.name, area, section: sectionOf(a.id, d.names[a.id] || a.name, area), hidden: d.hidden.includes(a.id), pinned: d.pinned.includes(a.id), usedAt: d.used[a.id] || 0 });
   }
   await Promise.all(out.filter(a => a.kind === 'local').map(async a => { a.running = await up(a.port); }));
   return out.sort((x, y) => (y.pinned - x.pinned) || Math.max(y.usedAt, y.at || 0) - Math.max(x.usedAt, x.at || 0));
@@ -142,6 +150,7 @@ const flip = (key, id, on) => { const d = db(); d[key] = d[key].filter(x => x !=
 export const hide = (id, on = true) => flip('hidden', id, on);
 export const pin = (id, on = true) => flip('pinned', id, on);
 export function rename(id, name) { const d = db(); name = String(name || '').trim().slice(0, 80); if (name) d.names[id] = name; else delete d.names[id]; save(d); }
+export function setSection(id, section) { const d = db(); d.sections[id] = String(section || ''); save(d); }
 export function used(id) { const d = db(); d.used[id] = Date.now(); save(d); }
 
 // open a Mac app: if it's already running, its page; if not, its launcher (it opens in Terminal), then its page

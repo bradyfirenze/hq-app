@@ -69,6 +69,11 @@ export function level() {
 // How many chats may work at once under the saver
 export const cap = max => ({ none: max, light: Math.min(max, 2), strict: 1 }[level()]);
 export const on = () => level() !== 'none';
+// heavy jobs start once the Mac is on power AND has at least this much in it, so it doesn't just die again (the owner 12-16)
+const ENOUGH = 5;
+export const low = () => batt.has && batt.pct != null && batt.pct < ENOUGH;
+export const heavyOk = () => !!batt.at && (!batt.has || (!batt.onBattery && !low()));
+export const onBattery = () => batt.onBattery;
 
 export function status(extra = {}) {
   const r = rate(), now = new Date(), opts = [];
@@ -79,11 +84,11 @@ export function status(extra = {}) {
   return {
     has: batt.has, pct: batt.pct, onBattery: batt.onBattery, charging: batt.charging,
     lastsTo: batt.onBattery && r ? Date.now() + (batt.pct / r) * 6e4 : null,
-    mode: state.mode, until: state.until || null, level: level(), options: opts, ...extra,
+    low: low(), heavyOk: heavyOk(), mode: state.mode, until: state.until || null, level: level(), options: opts, ...extra,
   };
 }
 
 export function promptLine(owner) {
   if (!on()) return '';
-  return `Battery saver is on: ${owner}'s Mac is on battery. Keep working on normal chat work, but do not start heavy local jobs (video renders, Blender, big builds or installs, model downloads, long scripts). Tell ${owner} they wait till the Mac is on power, and do them then.`;
+  return `Battery saver is on: ${owner}'s Mac is on battery. Keep working on normal chat work, but do not start heavy local jobs (video renders, Blender, big builds or installs, model downloads, long scripts). Tell ${owner} they wait till the Mac is on power, set \`hq wake power "what to run"\` and finish your turn: HQ wakes you the minute it is plugged in with at least ${ENOUGH}%. Never re-check the battery on a clock.`;
 }

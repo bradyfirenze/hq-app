@@ -26,10 +26,13 @@ let running = null;
 export async function setLimits(b = {}) {
   const day = money(Number(b.day)), week = money(Number(b.week)), month = money(Number(b.month));
   if (day === null || week === null || month === null) return { error: 'Each limit is a dollar amount.' };
+  // a share of what's left after rent and bills (0.5 = 50%); MONEY's spend.py then works day, week and month out from it. Empty clears it.
+  const pct = b.pct === null || b.pct === undefined || b.pct === '' ? null : Number(b.pct);
+  if (pct !== null && !(isFinite(pct) && pct > 0 && pct <= 1)) return { error: 'The percent is a number from 1 to 100.' };
   const f = files();
   fs.mkdirSync(path.dirname(f.limits), { recursive: true });
   const tmp = f.limits + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify({ day, week, month, at: new Date().toISOString(), by: 'phone' }, null, 1)); fs.renameSync(tmp, f.limits);
+  fs.writeFileSync(tmp, JSON.stringify({ day, week, month, ...(pct !== null && { pct: Math.round(pct * 1000) / 1000 }), at: new Date().toISOString(), by: 'phone' }, null, 1)); fs.renameSync(tmp, f.limits);
   const rebuilt = await rebuild();
   return { ...get(), rebuilt };
 }

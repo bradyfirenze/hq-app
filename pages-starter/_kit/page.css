@@ -29,3 +29,7 @@ table { border-collapse: collapse; width: 100%; }
 th { text-align: left; font-size: 11px; letter-spacing: 1px; text-transform: uppercase; color: var(--sub); }
 td, th { border-bottom: 1px solid var(--line); padding: 10px 12px 10px 0; }
 a { color: var(--blue); }
+/* dropped down from the strip over a chat: the strip already shows the day and the bar */
+html.hqstrip main { padding: 18px 18px 14px; } html.hqstrip :is(.top:has(+ .bar + .line), .top + .bar:has(+ .line)) { display: none; } html.hqstrip main > :last-child { margin-bottom: 0; } html.hqstrip .line { margin-bottom: 12px; }
+/* long links and words break onto the next line instead of running off the card or the screen */
+body { overflow-wrap: anywhere; } td, th { overflow-wrap: break-word; } pre { white-space: pre-wrap; } img, video { max-width: 100%; }

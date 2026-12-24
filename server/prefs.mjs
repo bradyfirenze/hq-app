@@ -1,6 +1,7 @@
 // HQ preferences: one schema, validated saves, and the helpers that turn each setting into real behavior.
 import fs from 'fs';
 import path from 'path';
+import * as SV from './safe.mjs';
 import os from 'os';
 import { execFileSync, execFile } from 'child_process';
 
@@ -8,7 +9,7 @@ const HOME = os.homedir();
 export const DATA = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'data');
 const F = n => path.join(DATA, n);
 const readJ = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
-const writeJ = (f, v) => fs.writeFileSync(f, JSON.stringify(v, null, 2));
+const writeJ = (f, v) => SV.save(f, JSON.stringify(v, null, 2));
 
 // Every setting, its default, and (for choices) the allowed values. Saving anything not in here is ignored.
 export const SCHEMA = {
@@ -52,7 +53,7 @@ export const SCHEMA = {
   extraDirs: [[]], allowRules: [[]], denyRules: [[]],
   // skills and rules
   holdNewSkills: [true], ownSkillsOn: [true],
-  rulesMonthly: [false],
+  rulesMonthly: [false], rulesNightly: [true], // nightly since 12-18: the owner wants the day's new patterns picked up overnight
   // notifications (Mac banners only; off unless the owner turns them on)
   notify: [false], notifyNeeds: [true], notifyDone: [false], notifyError: [true],
   quietOn: [false], quietFrom: [22, [0, 23]], quietTo: [8, [0, 23]],
@@ -77,6 +78,7 @@ export const SCHEMA = {
   settingsIcons: ['kit', ['kit', 'two', 'one', 'set', 'own']], iconColor1: ['#1aa3c9'], iconColor2: ['#3349ac'],
   // sidebar and keys
   railHidden: [[]],
+  railOrder: [[]], chatsTop: [true], // the rail's order, dragged in Sidebar & keys; Chats stays first unless chatsTop is off (the owner 12-22)
   secHidden: [[]],
   pageWidth: [0, [0, 960]],
   sort: ['needs', ['needs', 'az']],
@@ -86,6 +88,7 @@ export const SCHEMA = {
   unreadDots: [true], counts: [true],
   groupsStart: ['open', ['open', 'folded']],
   pinnedTop: [true],
+  moveNotes: [false],
   numKeysAnswer: [true],
   // phone and voice
   smartStops: [true], tidyDictation: [true], voiceReplies: [false], liveWords: [true],
@@ -102,7 +105,7 @@ export const DEFAULTS = Object.fromEntries(Object.entries(SCHEMA).map(([k, [d]])
 
 const OLD = { permissionMode: v => ({ access: v === 'auto' ? 'auto' : v === 'acceptEdits' ? 'full' : 'ask' }), textSize: v => ({ textScale: Math.round(v / 15 * 100) }) };
 export function load() {
-  const raw = readJ(F('settings.json'), {});
+  const raw = SV.readKept(F('settings.json'), {});
   const out = { ...DEFAULTS };
   for (const [k, v] of Object.entries(raw)) {
     if (k in SCHEMA) out[k] = v;
@@ -162,7 +165,7 @@ export function setProfile(p) {
   // the file chats read when a form needs the owner's details (stays on this Mac)
   const lines = [`# ${out.goesBy || out.name || 'Owner'}'s details for forms and sign-ups`, `Use only to fill a form or sign-up they asked for. Never send, post or share these.`, '', `Name: ${out.name}${out.goesBy ? ` (goes by ${out.goesBy})` : ''}`,
     ...out.fields.map(f => `${f.label}: ${f.value}`), ...out.emails.map(e => `Email (${e.label || 'sign-ups'}): ${e.value}`),
-    ...out.addresses.map(a => `${a.label || 'Address'}: ${a.value}`), ...(out.trips.length ? ['\n## Travel (where I am)', ...out.trips.map(t => `${t.from}${t.to ? ` to ${t.to}` : ''}: ${t.place}${t.note ? ` (${t.note})` : ''}`)] : []), ...out.businesses.flatMap(b => [`\n## Business: ${b.name}`, ...Object.entries(b).filter(([k]) => k !== 'name').map(([k, v]) => `${k}: ${v}`)])];
+    ...out.addresses.map(a => `${a.label || 'Address'}: ${a.value}`), ...(out.trips.length ? ['\n## Travel (where I am)', ...out.trips.map(t => `${t.from}${t.to ? ` to ${t.to}` : ''}: ${t.place}${t.note ? ` (${t.note})` : ''}${[['airline', 'airline'], ['flight', 'flight'], ['leaves', 'leaves'], ['lands', 'lands'], ['conf', 'confirmation'], ['back', 'return']].filter(([k]) => t[k]).map(([k, l]) => `; ${l}: ${t[k]}`).join('')}`)] : []), ...out.businesses.flatMap(b => [`\n## Business: ${b.name}`, ...Object.entries(b).filter(([k]) => k !== 'name').map(([k, v]) => `${k}: ${v}`)])];
   fs.writeFileSync(F('profile.md'), lines.join('\n') + '\n', { mode: 0o600 });
   return out;
 }
@@ -172,10 +175,16 @@ export function setOwners(list) { const out = (Array.isArray(list) ? list : []).
 
 // ---------- what chats are told, from the settings ----------
 const STYLE = { plain: 'Answer plainly and briefly.', why: 'Answer plainly, and add one short line on why when you make a choice.', teach: 'Answer plainly, and teach as you go: explain each step in simple words so the owner learns it.' };
-export function promptLines(chat, prefs, ctx) {
-  const g = goals(), b = business(), L = [], o = ownerName();
+// the owner's goals for a chat in a section, and what to do with them (the owner 12-23: chats didn't sound like they knew the goals)
+export function goalLines(sectionId) {
+  const g = goals(), L = [], o = ownerName();
   if (g.main) L.push(`${o}'s main goal: ${g.main.text}${g.main.number ? ` (target ${g.main.number} ${g.main.unit})` : ''}.`);
-  const sg = ctx.sectionId && g.sections[ctx.sectionId]; if (sg) L.push(`This section's goal: ${sg.text}.`);
+  const sg = sectionId && g.sections?.[sectionId]; if (sg) L.push(`This section's goal: ${sg.text}.`);
+  if (L.length) L.push(`Work toward ${sg ? 'this section\'s goal' : 'that goal'}: pick the next step that moves it most. Every answer you give ${o}, even to an unrelated question, closes with one short line tying it to the goal: what your work moves, or the next step toward it. One line, no lecture.`);
+  return L;
+}
+export function promptLines(chat, prefs, ctx) {
+  const b = business(), L = goalLines(ctx.sectionId), o = ownerName();
   const bl = [['Business', b.name], [`What ${o} does`, b.what], ['Who it is for', b.who], ['Why people pick them', b.why], ['Brand voice', b.voice], ['Working hours', b.hours], ['North star', b.northStar], ['Daily focus', b.dailyFocus], ['Biggest bottleneck', b.bottleneck]].filter(([, v]) => v && v.trim());
   if (bl.length) L.push('About the business: ' + bl.map(([k, v]) => `${k}: ${v.trim()}`).join(' | '));
   L.push(STYLE[prefs.answerStyle] || STYLE.plain);
@@ -255,8 +264,12 @@ function endOfTell(c, i) { // -1 when the message could run something itself
   }
   return i;
 }
+// a connector step that only reads, or changes a post already in the schedule, is never a stop: "post" in list_scheduled_posts sent the owner
+// a card every time (12-18: "you can always look up scheduled post and Queue and adjust them. We don't have to ask every time")
+const MCP_READ = /__(list|get|read|search|show|find|fetch|describe|whoami)_?[\w-]*$/i, MCP_QUEUE = /__(update|cancel)_scheduled_posts?$/i;
 export function stopFor(tool, input, prefs) {
   if (CHATTOOL.test(tool)) return null;
+  if (tool.startsWith('mcp__') && (MCP_READ.test(tool.replace(/^mcp__[^_]+(?:_[^_]+)*?__/, '__')) || MCP_QUEUE.test(tool))) return null;
   const text = tool === 'Bash' ? withoutChatter(input?.command) : tool.startsWith('mcp__') ? tool + ' ' + JSON.stringify(input || {}).slice(0, 2000) : '';
   if (!text) return null;
   for (const [k, re] of Object.entries(STOPS)) {
@@ -297,6 +310,51 @@ export function keyEnv(project) {
   if (sec) for (const k of keysMeta().filter(k => k.scope === sec)) { const v = readKey(sec, k.name); if (v) env[k.name] = v; }
   return env;
 }
+// Keys the chats saved outside this page (the owner 12-19: the page said none, while Plaid, Instagram and Postiz keys were all in use). Names and dates only:
+// the value is never read. `hq key` adds one a chat saves later (data/keys-elsewhere.json).
+const ELSE = [
+  { item: 'meta-br80-post-bot', name: 'Instagram posting (BR80 Post Bot)', use: 'Posts and comment replies for Raceway', scope: 'raceway' },
+  { item: 'meta-owner-login', name: 'Instagram posting (@owner)', use: 'Reels on your own page', scope: 'music' },
+  { item: 'plaid', name: 'Plaid', use: 'Reads your bank accounts for Money', scope: 'life' },
+  { item: 'hq-inbox-gmail', name: 'Gmail for the HQ inbox', use: 'Picks up mail you forward to HQ', scope: 'ventures' },
+  { item: 'gh:github.com', name: 'GitHub', use: 'Saves and publishes code', scope: 'global' },
+  { file: '.config/dayjob-studio/.env', key: 'POSTIZ_API_KEY', name: 'Postiz', use: 'Schedules Dayjob posts', scope: 'dayjob' },
+  { file: 'DAYJOB/Apps/design-portal/.env', key: 'NUTSHELL_API_KEY', name: 'Nutshell', use: 'Customer list for the Dayjob design portal', scope: 'dayjob' },
+  // the rest of what he made over the year (the owner 12-19: "start by remembering all the keys we've created and used"); see System/memory/keys-inventory.md
+  { file: '.claude/settings.json', json: 'env.BRAVE_API_KEY', name: 'Brave Search', use: 'Web search for Claude Code and OpenClaw', scope: 'global' },
+  { file: '.zshrc', key: 'FAL_KEY', name: 'fal.ai', use: 'AI images and video, set up for OpenClaw and Hermes', scope: 'global' },
+  { file: '.zshrc', key: 'AGENTOPS_API_KEY', name: 'AgentOps', use: 'Tracking for the older AI agents', scope: 'global' },
+  { file: '.openclaw/openclaw.json', json: 'models.providers.openai.apiKey', name: 'OpenAI', use: 'Older setup: OpenClaw, including its voice', scope: 'global' },
+  { file: '.openclaw/openclaw.json', json: 'channels.telegram.botToken', name: 'Telegram bot (OpenClaw)', use: 'Older setup: OpenClaw messages', scope: 'global' },
+  { file: '.openclaw/opensky-credentials.json', json: 'clientSecret', name: 'OpenSky', use: 'Older setup: flight tracking in OpenClaw', scope: 'global' },
+  { file: '.hermes/.env', key: 'ANTHROPIC_API_KEY', name: 'Anthropic', use: 'Older setup: Hermes', scope: 'global' },
+  { file: '.hermes/.env', key: 'OPENROUTER_API_KEY', name: 'OpenRouter', use: 'Older setup: Hermes', scope: 'global' },
+  { file: '.hermes/.env', key: 'TAVILY_API_KEY', name: 'Tavily', use: 'Older setup: web search in Hermes', scope: 'global' },
+  { file: '.hermes/.env', key: 'TELEGRAM_BOT_TOKEN', name: 'Telegram bot (Hermes)', use: 'Older setup: Hermes messages', scope: 'global' },
+  { file: '.config/gws/client_secret.json', json: 'installed.client_secret', name: 'Google Workspace', use: 'Google sign-in for the command line tools', scope: 'global' },
+  { file: 'Runner/app/.env', key: 'EXPO_PUBLIC_SUPABASE_KEY', name: 'Supabase', use: 'Database for the Runner app', scope: 'ventures' },
+];
+const jsonHas = (t, p) => { const v = p.split('.').reduce((o, k) => o?.[k], JSON.parse(t)); return typeof v === 'string' && v.length > 8; };
+// without -w: says whether it is there and when it was saved, not what it is
+const inKeychain = item => new Promise(r => execFile('/usr/bin/security', ['find-generic-password', '-s', item], { timeout: 5000 }, (e, out) => { if (e) return r(0); const m = String(out).match(/"mdat"<timedate>=\S+\s+"(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)/); r(m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5]) : 1); }));
+export async function keysElsewhere() {
+  const more = readJ(F('keys-elsewhere.json'), []), all = [...ELSE.filter(k => !more.some(x => x.item && x.item === k.item)), ...more];
+  const out = await Promise.all(all.map(async k => {
+    let at = 0;
+    if (k.item) at = await inKeychain(k.item);
+    else try { const p = `${HOME}/${k.file}`, t = fs.readFileSync(p, 'utf8'); if (k.json ? jsonHas(t, k.json) : new RegExp(`^\\s*(export )?${k.key}=\\s*["']?[^\\s"']`, 'm').test(t)) at = fs.statSync(p).mtimeMs; } catch {}
+    return at && { name: k.name, use: k.use, scope: k.scope, at: k.item && at > 1 ? at : 0, where: k.item ? 'Keychain' : "The app's own settings file" };
+  }));
+  return out.filter(Boolean);
+}
+export async function noteKey({ item, name, use, scope }) {
+  item = String(item || '').trim().slice(0, 80); name = String(name || '').trim().slice(0, 60); scope = String(scope || 'global').trim().toLowerCase();
+  if (!item || !name) throw new Error('Say the Keychain item and a plain name for it.');
+  if (!/^[\w-]+$/.test(scope)) throw new Error('That area does not look right.');
+  if (!await inKeychain(item)) throw new Error(`Nothing called "${item}" is in the Keychain. Save it there first.`);
+  writeJ(F('keys-elsewhere.json'), [...readJ(F('keys-elsewhere.json'), []).filter(k => k.item !== item), { item, name, use: String(use || '').slice(0, 100), scope }]);
+  return keysElsewhere();
+}
 // "Check all": is it still in the Keychain, and, for the few services with a free question to ask, does the service still take it
 const ASK = [
   [/^(GITHUB|GH)_/, v => ['https://api.github.com/user', { authorization: `Bearer ${v}`, 'user-agent': 'HQ' }]],
@@ -317,7 +375,7 @@ export async function checkKeys() {
 // ---------- Claude Code's own settings file (keep chats for) ----------
 export function setClaudeSetting(key, value) {
   const f = `${HOME}/.claude/settings.json`, bak = F('claude-settings.backup.json');
-  const s = readJ(f, {}); if (!fs.existsSync(bak)) writeJ(bak, s);
+  const s = readJ(f, fs.existsSync(f) ? null : {}); if (!s) return; /* there but unreadable: never save over Claude's own settings */ if (!fs.existsSync(bak)) writeJ(bak, s);
   if (s[key] === value) return; s[key] = value; writeJ(f, s);
 }
 
@@ -329,14 +387,25 @@ export function keepAwake(on) {
 }
 export const awake = () => !!caff;
 const APP = `${HOME}/Applications/HQ.app`;
+const LOGIN_ASK = ['-e', 'tell application "System Events" to get the name of every login item'];
 export function loginItem(on) {
-  const list = () => { try { return execFileSync('/usr/bin/osascript', ['-e', 'tell application "System Events" to get the name of every login item'], { encoding: 'utf8', timeout: 8000 }); } catch { return null; } };
+  const list = () => { try { return execFileSync('/usr/bin/osascript', LOGIN_ASK, { encoding: 'utf8', timeout: 8000 }); } catch { return null; } };
   if (on === undefined) { const l = list(); return l === null ? null : /\bHQ\b/.test(l); }
+  loginMemo = null;
   try {
     if (on) execFileSync('/usr/bin/osascript', ['-e', `tell application "System Events" to make login item at end with properties {path:"${APP}", hidden:false}`], { timeout: 8000 });
     else execFileSync('/usr/bin/osascript', ['-e', 'tell application "System Events" to delete login item "HQ"'], { timeout: 8000 });
   } catch (e) { throw new Error('macOS did not allow it. Allow HQ under System Settings > Privacy & Security > Automation.'); }
-  return loginItem();
+  const now = loginItem(); loginMemo = { at: Date.now(), on: now }; return now;
+}
+// The Settings > Mac switch asks on every redraw of the screen, and every letter typed in Settings search: asked in the background and kept a minute.
+// Asking with the blocking call held up all of HQ (chats, the phone) 140 to 360 ms each time, up to 8 s while macOS waits on its Automation prompt.
+let loginMemo = null;
+export function loginItemNow() {
+  if (loginMemo && Date.now() - loginMemo.at < 6e4) return Promise.resolve(loginMemo.on);
+  return new Promise(r => execFile('/usr/bin/osascript', LOGIN_ASK, { encoding: 'utf8', timeout: 8000 }, (e, out) => {
+    const on = e ? null : /\bHQ\b/.test(String(out)); loginMemo = { at: Date.now(), on }; r(on);
+  }));
 }
 // what buzzed today, for the Notifications page (kept in memory, cleared on restart)
 const BUZZ = [];

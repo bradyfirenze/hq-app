@@ -29,8 +29,10 @@ function change(t, fn) {
 export function call(id, op, args = {}) {
   const t = get(id); if (!t) throw new Error('No tab like that.');
   const key = String(args.key || '');
+  // "more" lends whole extra files by name, look only (the Bank screen reads MONEY's spend and tax numbers this way, 12-23)
+  if (op === 'data.get' && t.more?.[key] && !(key in load(t))) { try { return JSON.parse(fs.readFileSync(t.more[key], 'utf8')); } catch { return null; } }
   if (op === 'data.get') return load(t)[key] ?? null;
-  if (op === 'data.list') return Object.keys(load(t));
+  if (op === 'data.list') return [...new Set([...Object.keys(load(t)), ...Object.keys(t.more || {})])];
   if (op === 'theme') return { dark: true };
   if (!key) throw new Error('Needs a key.');
   if (t.ro) throw new Error('This screen is look only.');

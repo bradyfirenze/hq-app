@@ -32,15 +32,16 @@ export function chunk(id, at, buf) {
 export const begin = (id, words) => { if (!okId(id)) return { error: 'bad id' }; get(id, words); X.ready?.(); return { ok: true }; };
 const join = a => a.map(x => x.trim()).filter(Boolean).join(' ').replace(/\s+/g, ' ');
 const text = s => join([...s.parts, s.tail]);
-// where a sentence ends: the middle of the last real pause, or the quietest spot if nobody has paused for a long time
+// Where to cut. Never before 20 seconds: whisper takes as long for 2 seconds as for 28, and every cut can lose the word next to it
+// ('my AI voice clone' came out 'my AI voice. Thank you.', the owner 12-16). Then at the longest pause, or the quietest spot if nobody has paused.
 export function cutAt(b) {
-  const v = new Int16Array(b.buffer, b.byteOffset, b.length >> 1), n = Math.floor(v.length / FR), e = new Float32Array(n);
+  const v = new Int16Array(b.buffer, b.byteOffset, b.length >> 1), n = Math.floor(v.length / FR), e = new Float32Array(n); if (n * 30 < 20000) return 0;
   for (let i = 0; i < n; i++) { let q = 0; for (let k = i * FR; k < (i + 1) * FR; k++) q += v[k] * v[k]; e[i] = Math.sqrt(q / FR); }
-  const sorted = Float32Array.from(e).sort(), lo = sorted[n * 0.1 | 0], hi = sorted[n * 0.9 | 0], th = Math.max(60, Math.min(lo * 2.5, lo + (hi - lo) * 0.2)), min = 4000 / 30 | 0;
-  let best = -1, run = 0;
-  for (let i = 0; i < n; i++) { if (e[i] < th) { run++; if (run >= 15 && i - 7 > min) best = i - (run >> 1); } else run = 0; } // 450 ms of quiet
-  if (best > 0) return best * FR * 2;
-  if (n * 30 > 24000) { let m = n - 1; for (let i = n - (9000 / 30 | 0); i < n - 10; i++) if (e[i] < e[m]) m = i; return m * FR * 2; }
+  const sorted = Float32Array.from(e).sort(), lo = sorted[n * 0.1 | 0], hi = sorted[n * 0.9 | 0], th = Math.max(60, Math.min(lo * 2.5, lo + (hi - lo) * 0.2)), from = 6000 / 30 | 0, to = n - 60;
+  let best = 0, at = -1, run = 0;
+  for (let i = 0; i <= to; i++) { if (i < to && e[i] < th) run++; else { const m = i - (run >> 1); if (run >= 15 && m > from && run > best) { best = run; at = m; } run = 0; } } // 450 ms of quiet or more
+  if (at > 0 && (best >= 25 || n * 30 > 24000)) return at * FR * 2;
+  if (n * 30 > 26000) { let m = to - 1; for (let i = n - (9000 / 30 | 0); i < to; i++) if (e[i] < e[m]) m = i; return m * FR * 2; }
   return 0;
 }
 const hint = s => `${s.words ? s.words + '. ' : ''}${s.parts.slice(-2).join(' ').slice(-160)}`;
@@ -49,15 +50,24 @@ async function hear(s, from, to) { // silence never becomes words; one retry bef
   const pad = b.length < BPS * 1.1 ? Buffer.concat([b, Buffer.alloc(BPS * 1.1 - b.length & ~1)]) : b;
   try { return await X.hear(wav(pad), hint(s)); } catch { await new Promise(r => setTimeout(r, 400)); return X.hear(wav(pad), hint(s)); }
 }
+// Whisper makes words up out of near silence, and now and then gets stuck repeating itself
+const JUNK = /^(thank you( (so|very) much)?|thanks( for watching)?|bye|i'll see you (soon|next time)|please subscribe)?[.!,\s]*$/i;
+const tidy = t => String(t || '').replace(/(^|\s)-\s+(?=[A-Z])/g, '$1').trim();
+const loops = t => { const w = t.toLowerCase().match(/[\p{L}\p{N}']+/gu) || [], n = new Map(); for (let i = 0; i + 5 <= w.length; i++) { const k = w.slice(i, i + 5).join(' '), c = (n.get(k) || 0) + 1; if (c > 2) return true; n.set(k, c); } return false; };
+async function settle(s, from, to) {
+  let t = tidy(await hear(s, from, to));
+  if (loops(t) && to - from > BPS * 4) { const m = from + (((to - from) / 4 | 0) * 2); const a = tidy(await hear(s, from, m)), b = tidy(await hear(s, m, to)); if (!loops(a + ' ' + b)) t = join([a, b]); }
+  return t;
+}
 function pump(s) { if (!s.busy && !s.ending) s.busy = step(s).catch(() => {}).finally(() => { s.busy = null; }); return s.busy; }
 async function step(s) {
   let len = s.len;
-  while (len - s.at > BPS * 5) { // whole sentences: written once, for good
+  while (len - s.at > BPS * 20) { // a long stretch: written once, for good
     const n = cutAt(read(s.id, s.at, Math.min(len, s.at + BPS * 27))); if (!n) break;
-    s.parts.push(await hear(s, s.at, s.at + n)); s.at += n; s.tail = ''; s.tailAt = 0; len = s.len;
+    s.parts.push(await settle(s, s.at, s.at + n)); s.at += n; s.tail = ''; s.tailAt = 0; len = s.len;
     fs.writeFileSync(txt(s.id), join(s.parts), { mode: 0o600 });
   }
-  if (!s.ending && s.len - Math.max(s.at, s.tailAt) > BPS * 0.8) { const to = s.len, t = await hear(s, s.at, Math.min(to, s.at + BPS * 27)); s.tail = t; s.tailAt = to; } // live words for the sentence still going
+  if (!s.ending && s.len - Math.max(s.at, s.tailAt) > BPS * 0.8) { const to = s.len, t = await hear(s, s.at, Math.min(to, s.at + BPS * 27)); s.tail = s.parts.length && JUNK.test(tidy(t)) ? '' : tidy(t); s.tailAt = to; } // live words for the sentence still going
 }
 export async function finish(id, len) {
   if (!okId(id)) return { error: 'bad id' };
@@ -69,8 +79,8 @@ export async function finish(id, len) {
     try {
       await s.busy;
       while (s.at < s.len) {
-        const left = s.len - s.at, n = left > BPS * 20 ? cutAt(read(id, s.at, Math.min(s.len, s.at + BPS * 27))) || BPS * 24 : left;
-        if (n === left && s.tail && s.tailAt >= s.len - BPS * 0.1) s.parts.push(s.tail); else s.parts.push(await hear(s, s.at, s.at + n));
+        const left = s.len - s.at, n = left > BPS * 28 ? cutAt(read(id, s.at, Math.min(s.len, s.at + BPS * 27))) || BPS * 24 : left;
+        if (n === left && s.tail && s.tailAt >= s.len - BPS * 0.1 && !loops(s.tail)) s.parts.push(s.tail); else { const t = await settle(s, s.at, s.at + n); s.parts.push(s.parts.length && left < BPS * 4 && JUNK.test(t) && t !== s.tail ? '' : t); }
         s.at += n; s.tail = '';
         fs.writeFileSync(txt(id), join(s.parts), { mode: 0o600 });
       }

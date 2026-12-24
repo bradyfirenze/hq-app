@@ -47,7 +47,9 @@ export function read(root, rel) {
   if (st.isDirectory()) return { error: 'That is a folder.' };
   const name = path.basename(f);
   if (!TEXT.test(name) && st.size > 0) {
-    const head = fs.readFileSync(f, { encoding: null }).subarray(0, 4096);
+    // only the first 4 KB: reading the whole file to look at its start held a 600 MB video in memory (and a file over 2 GB failed)
+    const head = Buffer.alloc(Math.min(st.size, 4096)), hf = fs.openSync(f, 'r');
+    try { fs.readSync(hf, head, 0, head.length, 0); } finally { fs.closeSync(hf); }
     if (head.includes(0)) return { name, size: st.size, at: st.mtimeMs, binary: true };
   }
   const cap = 400 * 1024, buf = Buffer.alloc(Math.min(st.size, cap));

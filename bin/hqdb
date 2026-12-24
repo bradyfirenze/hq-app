@@ -1,0 +1,24 @@
+#!/usr/bin/env node
+// hqdb in the shell: the same reads and writes as the hqdb tool (server/hqdb-mcp.mjs), for chats that don't have that tool.
+// It runs that file, so the rules (versions, all or nothing) are the same.
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+const HELP = `hqdb: HQ's dashboard data on this Mac
+  hqdb read <collection/doc>                         data and version
+  hqdb list <collection> [--prefix x] [--out folder] --out saves each doc as a file, plus a versions file
+  hqdb write <file.json>                             a list of {op: set|update|delete, path, data, if_version}, 1 to 50, all or nothing
+                                                     if_version is needed for a doc that exists (read it first)`;
+const [cmd, arg, ...rest] = process.argv.slice(2), opt = k => { const i = rest.indexOf('--' + k); return i >= 0 ? rest[i + 1] : undefined; };
+const job = !arg ? null : cmd === 'read' ? ['hqdb_read', { path: arg }]
+  : cmd === 'list' ? ['hqdb_list', { collection: arg, prefix: opt('prefix'), out_dir: opt('out') && path.resolve(opt('out')) }]
+  : cmd === 'write' ? ['hqdb_write', { writes_file: path.resolve(arg) }] : null;
+if (!job) { console.log(HELP); process.exit(cmd && cmd !== 'help' ? 1 : 0); }
+const p = spawn(process.execPath, [path.join(path.dirname(fileURLToPath(import.meta.url)), '../server/hqdb-mcp.mjs')], { stdio: ['pipe', 'pipe', 'inherit'] });
+let buf = '';
+p.stdout.on('data', d => {
+  buf += d; const i = buf.indexOf('\n'); if (i < 0) return;
+  const r = JSON.parse(buf.slice(0, i)).result; console.log(r.content[0].text);
+  process.exitCode = r.isError ? 1 : 0; p.stdin.end(); p.kill();
+});
+p.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: job[0], arguments: job[1] } }) + '\n');

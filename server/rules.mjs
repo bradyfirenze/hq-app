@@ -181,5 +181,7 @@ export function act(op, id) {
 function write(f, t) { const mode = fs.statSync(f).mode, tmp = f + '.hq-tmp'; fs.writeFileSync(tmp, t, { mode }); fs.chmodSync(tmp, mode); fs.renameSync(tmp, f); }
 
 export const open = () => (load().changes || []).filter(x => x.status === 'open').length;
+// nightly (12-18): once a day, in the small hours by the Mac's clock, at least 20 hours after the last try
+export const dueNight = () => { const h = new Date().getHours(), s = load(), last = Math.max(s.v === 2 ? s.last || 0 : 0, s.tried || 0); return h >= 2 && h < 7 && Date.now() - last > 20 * 36e5; };
 export const due = () => Date.now() - Math.max(load().v === 2 ? load().last || 0 : 0, load().tried || 0) > 30 * 864e5;
 export const state = () => { const s = load(), v2 = s.v === 2; return { busy, last: v2 ? s.last || 0 : 0, error: s.error && (s.tried || 0) > (s.last || 0) ? s.error : '', stats: s.stats || null, changes: v2 ? (s.changes || []).map(({ hashAfter, backup, ...x }) => x) : [], next: (v2 && s.last ? s.last : Date.now()) + 30 * 864e5 }; };

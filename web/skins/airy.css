@@ -1,0 +1,111 @@
+/* Airy: HQ's second look (the owner 12-23). Everything here only applies at the /airy link (skin.js sets html[data-skin=airy]).
+   Bright photo behind white frosted glass, dark text, serif headings, orange accent,
+   colored icon tiles on the side bar in a new order (Decisions first, sections lower down). */
+
+html[data-skin=airy] { --blue: #e2582f !important; --blue-ink: #fff !important; --skin-photo: none; }
+html[data-skin=airy], html[data-skin=airy] body { background: #e9e4dc var(--skin-photo) center / cover fixed no-repeat !important; }
+/* a soft white wash over the photo so text on the glass always reads, whatever the picture */
+html[data-skin=airy] body::before { content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none; background: linear-gradient(180deg, rgb(255 255 255 / .18), rgb(255 255 255 / .08) 40%, rgb(255 255 255 / .22)); }
+html[data-skin=airy] #app { background: transparent !important; }
+
+/* the panels: white frosted glass, big soft corners, a small gap so the photo shows between them */
+html[data-skin=airy] body #app :is(#side, #pageside, .snav, #main) {
+  background-image: none !important; background: rgb(255 255 255 / .76) !important;
+  backdrop-filter: blur(30px) saturate(1.6) !important; -webkit-backdrop-filter: blur(30px) saturate(1.6) !important;
+  border: 1px solid rgb(255 255 255 / .85) !important; border-radius: 26px !important;
+  box-shadow: 0 20px 50px -20px rgb(0 0 0 / .35) !important;
+}
+@media (min-width: 861px) {
+  html[data-skin=airy] body #app :is(#side, #main) { margin: 10px 10px 10px 0 !important; }
+}
+
+/* headings: serif, no shouting caps */
+html[data-skin=airy] :is(#secname, .chatsrow .h, #main h1, .shead h1) { font-family: "New York", Georgia, serif !important; letter-spacing: 0 !important; text-transform: none !important; font-weight: 600 !important; }
+html[data-skin=airy] #main h1 { color: #15171a !important; background: none !important; -webkit-text-fill-color: #15171a !important; }
+
+/* ---------- the side bar ---------- */
+html[data-skin=airy] #rail { width: 84px !important; background: rgb(255 255 255 / .55) !important; backdrop-filter: blur(26px) saturate(1.6); -webkit-backdrop-filter: blur(26px) saturate(1.6); gap: 4px !important; }
+@media (min-width: 861px) {
+  html[data-skin=airy] #rail { margin: 10px !important; border-radius: 26px; border: 1px solid rgb(255 255 255 / .85); box-shadow: 0 20px 50px -20px rgb(0 0 0 / .3); padding-top: calc(var(--topgap, 0px) + 12px) !important; }
+}
+/* new order: what needs you first, then the people, then the work, sections lower down */
+html[data-skin=airy] #rail > * { order: 40; }
+html[data-skin=airy] #rail > .rb[data-view=decisions] { order: 1; }
+html[data-skin=airy] #rail > .rb[data-view=chats] { order: 2; }
+html[data-skin=airy] #rail > .rb[data-view=team] { order: 3; }
+html[data-skin=airy] #rail > .rb[data-view=pages] { order: 4; }
+html[data-skin=airy] #rail > .rb[data-view=apps] { order: 5; }
+html[data-skin=airy] #rail > :is(#stabs, #newtab), html[data-skin=airy] #rail #stabs > * { order: 6; }
+html[data-skin=airy] #rail > .rb[data-view=tools] { order: 7; }
+html[data-skin=airy] #rail > .rb[data-view=skills] { order: 8; }
+html[data-skin=airy] #rail > .rb[data-view=network] { order: 9; }
+html[data-skin=airy] #rail > :is(#prod, #fbk) { order: 10; }
+html[data-skin=airy] #rail > #secs { order: 20; margin-top: 8px; padding-top: 10px; border-top: 1px solid rgb(0 0 0 / .08); }
+html[data-skin=airy] #rail > #new { order: 21; }
+html[data-skin=airy] #rail > :is(.grow, .sep.low) { order: 30; }
+html[data-skin=airy] #rail > :is(#railphone, #airyphoto, #speak, .rb[data-view=settings]) { order: 31; }
+html[data-skin=airy] #rail > #me { order: 50; }
+
+/* icons sit on soft colored tiles, each its own color; the one you're on fills in */
+html[data-skin=airy] #rail .rb { width: 70px !important; color: #2b2f36 !important; font-size: 10.5px !important; font-weight: 600 !important; gap: 3px !important; padding: 2px 0 !important; background: none !important; }
+html[data-skin=airy] #rail .rb svg { --t: #6b7686; width: 18px !important; height: 18px !important; padding: 7px; box-sizing: content-box; border-radius: 13px; color: var(--t) !important; background: color-mix(in srgb, var(--t) 14%, white); filter: none !important; transition: background .15s, color .15s, transform .15s; }
+html[data-skin=airy] #rail .rb:hover svg { transform: translateY(-1px); background: color-mix(in srgb, var(--t) 24%, white); }
+html[data-skin=airy] #rail .rb.on svg { color: #fff !important; background: var(--t); box-shadow: 0 6px 14px -6px var(--t); }
+html[data-skin=airy] #rail .rb.on { color: #15171a !important; }
+html[data-skin=airy] #rail .rb[data-view=decisions] svg { --t: #e2582f; }
+html[data-skin=airy] #rail .rb[data-view=chats] svg { --t: #2f7de2; }
+html[data-skin=airy] #rail .rb[data-view=team] svg { --t: #8a5cf6; }
+html[data-skin=airy] #rail .rb[data-view=pages] svg { --t: #1fa67a; }
+html[data-skin=airy] #rail .rb[data-view=apps] svg { --t: #d99512; }
+html[data-skin=airy] #rail .rb[data-view=tools] svg { --t: #0e9fb3; }
+html[data-skin=airy] #rail .rb[data-view=skills] svg { --t: #d6458f; }
+html[data-skin=airy] #rail .rb[data-view=network] svg { --t: #5b6b7f; }
+html[data-skin=airy] #rail :is(#fbk, #prod) svg { --t: #c0563a; }
+html[data-skin=airy] #rail #stabs .rb svg { --t: #3b8f6f; }
+html[data-skin=airy] #rail :is(#railphone, #speak, #airyphoto, .rb[data-view=settings]) svg { --t: #7a838f; width: 16px !important; height: 16px !important; padding: 6px; }
+/* sections: round white buttons instead of squares */
+html[data-skin=airy] #rail #secs .tile, html[data-skin=airy] #rail #new { width: 40px !important; height: 40px !important; border-radius: 50% !important; background: #fff !important; border: 1px solid rgb(0 0 0 / .07) !important; box-shadow: 0 4px 10px -6px rgb(0 0 0 / .3); }
+html[data-skin=airy] #rail #secs .tile svg { filter: none !important; }
+html[data-skin=airy] #rail #secs .tile.on { outline: 2.5px solid #e2582f; outline-offset: 2px; }
+
+/* ---------- phone ---------- */
+@media (max-width: 860px) {
+  html[data-skin=airy] #mnav { background: rgb(255 255 255 / .82) !important; border-top: 1px solid rgb(255 255 255 / .9) !important; backdrop-filter: blur(26px) saturate(1.6); -webkit-backdrop-filter: blur(26px) saturate(1.6); }
+  html[data-skin=airy] #mnav button { color: #2b2f36 !important; font-weight: 600; }
+  html[data-skin=airy] #mnav button svg { --t: #6b7686; color: var(--t) !important; background: color-mix(in srgb, var(--t) 14%, white); border-radius: 10px; padding: 4px; box-sizing: content-box; filter: none !important; }
+  html[data-skin=airy] #mnav button.on svg { color: #fff !important; background: var(--t); }
+  html[data-skin=airy] #mnav [data-m=decisions] { order: 1; } html[data-skin=airy] #mnav [data-m=decisions] svg { --t: #e2582f; }
+  html[data-skin=airy] #mnav [data-m=chats] { order: 2; } html[data-skin=airy] #mnav [data-m=chats] svg { --t: #2f7de2; }
+  html[data-skin=airy] #mnav [data-m=needs] { order: 3; } html[data-skin=airy] #mnav [data-m=needs] svg { --t: #8a5cf6; }
+  html[data-skin=airy] #mnav [data-m=pages] { order: 4; } html[data-skin=airy] #mnav [data-m=pages] svg { --t: #1fa67a; }
+  html[data-skin=airy] #mnav #airyphotom { order: 5; } html[data-skin=airy] #mnav #airyphotom[hidden] { display: flex !important; }
+  html[data-skin=airy] #mnav [data-m=settings] { order: 6; }
+  html[data-skin=airy] body #app :is(#side, #main) { border-radius: 0 !important; border-width: 0 !important; }
+}
+html:not([data-skin=airy]) :is(#airyphoto, #airyphotom) { display: none !important; }
+/* sections sit two to a row as small round buttons, so the whole side bar fits on a laptop screen */
+html[data-skin=airy] #rail > #secs { display: grid !important; grid-template-columns: repeat(2, 32px); gap: 7px; justify-content: center; }
+html[data-skin=airy] #rail #secs .tile, html[data-skin=airy] #rail #new { width: 32px !important; height: 32px !important; }
+html[data-skin=airy] #rail #secs .tile svg, html[data-skin=airy] #rail #new svg { width: 16px !important; height: 16px !important; }
+html[data-skin=airy] #rail #secs .tile b { transform: scale(.85); }
+/* on the Mac the side bar is two columns of tiles, like a phone's home screen: everything fits with no scrolling */
+@media (min-width: 861px) {
+  html[data-skin=airy] #rail { width: 140px !important; display: grid !important; grid-template-columns: 60px 60px; justify-content: center; align-content: start; column-gap: 4px; row-gap: 6px !important; }
+  html[data-skin=airy] #rail .rb { width: 60px !important; }
+  html[data-skin=airy] #rail #stabs { display: contents !important; }
+  html[data-skin=airy] #rail > :is(#secs, #new, .grow, .sep, #me, #lens) { grid-column: 1 / -1; justify-self: center; }
+  html[data-skin=airy] #rail > #secs { grid-template-columns: repeat(3, 32px); width: 100%; }
+  html[data-skin=airy] #rail > .grow { height: 0; }
+  html[data-skin=airy] #rail > :is(#railphone, #speak, #airyphoto, .rb[data-view=settings]) { justify-self: center; }
+  html[data-skin=airy] #rail #airyphoto span { display: none; }
+}
+html[data-skin=airy] #rail #lens { display: none !important; } /* the sliding highlight is drawn for one column; Airy shows the one you are on with a filled tile */
+/* bits that keep HQ's own blue: they take the Airy orange */
+html[data-skin=airy] #cseg button.on { background: #e2582f !important; background-image: none !important; color: #fff !important; }
+html[data-skin=airy] #cseg button.on * { color: #fff !important; }
+html[data-skin=airy] #wkcard .wki { background: color-mix(in srgb, #e2582f 16%, white) !important; color: #e2582f !important; }
+html[data-skin=airy] #wkcard u { background: #e2582f !important; background-image: none !important; color: #fff !important; }
+html[data-skin=airy] #pdrawer #airyphotod svg { color: #e2582f; }
+
+/* readability: small time stamps stay dark enough on white glass (12-23) */
+html[data-skin=airy] .tm { color: #5d6573 !important; }

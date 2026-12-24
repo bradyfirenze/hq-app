@@ -164,6 +164,7 @@ final class PagePanel: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func make(_ w: CGFloat, _ h: CGFloat) -> WKWebView {
         let cfg = WKWebViewConfiguration(); cfg.websiteDataStore = .default()
+        cfg.preferences.inactiveSchedulingPolicy = .none  // covers are drawn outside the window: keep them running
         let v = WKWebView(frame: NSRect(x: 0, y: 0, width: w, height: h), configuration: cfg)
         v.customUserAgent = safariUA; v.navigationDelegate = self; v.uiDelegate = self
         return v
@@ -184,36 +185,60 @@ final class PagePanel: NSObject, WKNavigationDelegate, WKUIDelegate {
         return nil
     }
 
-    // previews: one page at a time, a picture 4 seconds after it loads, sent to the HQ server
+    // covers: one page at a time. Looks every 2.5 seconds and keeps the first picture that has something on it and has
+    // stopped changing; a page that never draws sends nothing, so a blank never becomes a cover.
+    var started = Date()
+    var lastInk = -1.0
     func thumb(_ id: String, _ u: URL) { if !queue.contains(where: { $0.0 == id }) && current != id { queue.append((id, u)) }; next() }
     func next() {
         guard !busy, !queue.isEmpty, let root, let above else { return }
         busy = true
-        let (id, u) = queue.removeFirst(); current = id
-        if thumbView == nil { let v = make(1280, 800); thumbView = v; root.addSubview(v, positioned: .below, relativeTo: above) }
-        thumbView?.frame = NSRect(x: root.bounds.width + 40, y: 0, width: 1280, height: 800)  // just outside the window: rendered, never seen
+        let (id, u) = queue.removeFirst(); current = id; started = Date(); lastInk = -1
+        if thumbView == nil { let v = make(1100, 800); thumbView = v; root.addSubview(v, positioned: .below, relativeTo: above) }
+        thumbView?.frame = NSRect(x: root.bounds.width + 40, y: 0, width: 1100, height: 800)  // just outside the window: rendered, never seen
         thumbView?.load(URLRequest(url: u))
-        timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self] _ in self?.snap() }
+        look(5)
     }
-    func webView(_ webView: WKWebView, didFinish nav: WKNavigation!) {
-        guard webView === thumbView else { return }
+    func look(_ wait: TimeInterval) {
         timer?.invalidate()
-        timer = Timer.scheduledTimer(withTimeInterval: 7, repeats: false) { [weak self] _ in self?.snap() }
+        timer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in self?.snap() }
+    }
+    // how much of the picture is something other than its background, 0 to 1
+    func ink(_ rep: NSBitmapImageRep) -> Double {
+        guard let cg = rep.cgImage else { return 0 }
+        let w = 220, h = 150; var px = [UInt8](repeating: 0, count: w * h)
+        guard let c = CGContext(data: &px, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return 0 }
+        c.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        var hist = [Int](repeating: 0, count: 256); for p in px { hist[Int(p)] += 1 }
+        let mode = hist.indices.max { hist[$0] < hist[$1] } ?? 0
+        return Double(px.filter { abs(Int($0) - mode) > 5 }.count) / Double(px.count)
     }
     func snap() {
         guard let v = thumbView, let id = current else { busy = false; return }
-        let c = WKSnapshotConfiguration(); c.snapshotWidth = 640
+        // claude.ai turns away older versions of the Mac's web engine with a message: never keep that as a cover
+        v.evaluateJavaScript("/browser isn.t supported/i.test(document.body ? document.body.innerText : '')") { [weak self] r, _ in self?.shoot(v, id, refused: (r as? Bool) == true) }
+    }
+    func shoot(_ v: WKWebView, _ id: String, refused: Bool) {
+        let c = WKSnapshotConfiguration(); c.snapshotWidth = 900
+        if v.url?.host == "claude.ai" { c.rect = CGRect(x: 0, y: 50, width: 1100, height: 750) }  // without claude.ai's own top bar
         v.takeSnapshot(with: c) { [weak self] img, _ in
-            guard let self else { return }
-            if let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff), let png = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.72]) {
-                var q = URLComponents(string: "http://127.0.0.1:4800/api/thumb")!; q.queryItems = [URLQueryItem(name: "id", value: id)]
-                var req = URLRequest(url: q.url!); req.httpMethod = "POST"; req.setValue("1", forHTTPHeaderField: "x-hq"); req.httpBody = png
-                URLSession.shared.dataTask(with: req).resume()
+            guard let self, self.current == id else { return }
+            let late = Date().timeIntervalSince(self.started)
+            var good = false
+            if let img, let tiff = img.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) {
+                let i = self.ink(rep), signIn = v.url?.path.contains("login") == true
+                good = i > 0.02 && !signIn && !refused && (abs(i - self.lastInk) < 0.01 || late > 30)
+                self.lastInk = i
+                if good, let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.75]) {
+                    var q = URLComponents(string: "http://127.0.0.1:4800/api/thumb")!; q.queryItems = [URLQueryItem(name: "id", value: id)]
+                    var req = URLRequest(url: q.url!); req.httpMethod = "POST"; req.setValue("1", forHTTPHeaderField: "x-hq"); req.httpBody = jpg
+                    URLSession.shared.dataTask(with: req).resume()
+                }
             }
+            if !good && !refused && late < 40 { return self.look(2.5) }
+            if !good { NSLog("HQ cover: nothing to show for %@ (%.3f) %@", id, self.lastInk, v.url?.path ?? "") }
             self.current = nil; self.busy = false
-            v.loadHTMLString("", baseURL: nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self.next() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.next() }
         }
     }
 }
@@ -223,7 +248,7 @@ let appRoot = ProcessInfo.processInfo.environment["HQ_ROOT"] ?? "\(home)/HQ-App"
 let port = 4800
 let url = URL(string: "http://127.0.0.1:\(port)/")!
 
-final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var lastDown: NSEvent?
     var lastDownAt = Date.distantPast
@@ -232,6 +257,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     let panel = PagePanel()
     let dictation = Dictation()
     let mic = MacMic()
+    var statusItem: NSStatusItem?
+    var waiting: [(id: String, name: String)] = []
+    var badge = 0
 
     // messages from the page: {cmd: "dictStart", words: [...]} or {cmd: "dictStop"}
     func userContentController(_ uc: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -254,9 +282,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func badgeTick() {
         URLSession.shared.dataTask(with: url.appendingPathComponent("api/island")) { data, _, _ in
             guard let data = data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let n = j["badge"] as? Int else { return }
-            DispatchQueue.main.async { NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil }
+            let rows = (j["rows"] as? [[String: Any]] ?? []).compactMap { r -> (id: String, name: String)? in
+                guard r["need"] as? Bool == true, let id = r["id"] as? String, let name = r["name"] as? String,
+                      id.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil else { return nil }
+                return (id, name)
+            }
+            DispatchQueue.main.async {
+                NSApp.dockTile.badgeLabel = n > 0 ? String(n) : nil
+                self.badge = n; self.waiting = rows; self.statusTick()
+            }
         }.resume()
     }
+
+    // the icon at the top of the screen: the same number as the Dock, and one click to whatever is waiting
+    var menuBarOff: Bool { UserDefaults.standard.bool(forKey: "menuBarOff") }
+    func statusTick() {
+        if menuBarOff {
+            if let s = statusItem { NSStatusBar.system.removeStatusItem(s); statusItem = nil }
+            return
+        }
+        if statusItem == nil {
+            // a full menu bar drops the newest icon behind the camera notch, so the first time it starts near the
+            // system icons; after that macOS keeps wherever it was dragged to
+            let spot = "NSStatusItem Preferred Position HQMenu"
+            if UserDefaults.standard.object(forKey: spot) == nil { UserDefaults.standard.set(520.0, forKey: spot) }
+            let s = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            s.autosaveName = "HQMenu"
+            let img = NSImage(systemSymbolName: "square.grid.2x2.fill", accessibilityDescription: "HQ")
+            img?.isTemplate = true
+            s.button?.image = img
+            if img == nil { s.button?.title = "HQ" }
+            s.button?.imagePosition = .imageLeft
+            let m = NSMenu(); m.delegate = self; s.menu = m
+            statusItem = s
+        }
+        if statusItem?.button?.image != nil { statusItem?.button?.title = badge > 0 ? " \(badge)" : "" }
+    }
+    func menuNeedsUpdate(_ m: NSMenu) {
+        guard m === statusItem?.menu else { return }
+        m.removeAllItems()
+        func add(_ title: String, _ action: Selector, _ arg: String? = nil) {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: ""); i.target = self; i.representedObject = arg; m.addItem(i)
+        }
+        add("Open HQ", #selector(openHQ(_:)))
+        add("Decisions", #selector(openHQ(_:)), "#/decisions")
+        if !waiting.isEmpty {
+            m.addItem(.separator())
+            let head = NSMenuItem(title: "Waiting on you", action: nil, keyEquivalent: ""); head.isEnabled = false; m.addItem(head)
+            for w in waiting { add(w.name, #selector(openHQ(_:)), "#/c/\(w.id)") }
+        }
+        m.addItem(.separator())
+        add("Hide this icon", #selector(toggleMenuBar))
+    }
+    @objc func openHQ(_ item: NSMenuItem) {
+        NSApp.activate(ignoringOtherApps: true)
+        window.deminiaturize(nil); window.makeKeyAndOrderFront(nil)
+        if let h = item.representedObject as? String { web.evaluateJavaScript("location.hash = '\(h)'") }
+    }
+    @objc func toggleMenuBar() { UserDefaults.standard.set(!menuBarOff, forKey: "menuBarOff"); statusTick() }
 
     // Pages open in their own HQ window (signed in to claude.ai once, then it remembers).
     var pageWindows: [NSWindow] = []
@@ -277,6 +360,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     func applicationDidFinishLaunching(_ note: Notification) {
         startServer()
         buildMenu()
+        statusTick()
         badgeTick()
         Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in self?.badgeTick() }
         let cfg = WKWebViewConfiguration()
@@ -330,13 +414,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
             k.arguments = ["kickstart", "gui/\(getuid())/\(label)"]
             try? k.run(); k.waitUntilExit()
             for _ in 0..<20 { if serverUp() { return }; Thread.sleep(forTimeInterval: 0.25) }
+            // The service is set up and kept alive by the Mac; it is only slow (just after a restart). Starting a second copy here lost the race for the port and wiped the service's log (12-22 8:18).
+            return
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: nodePath())
         p.arguments = ["\(appRoot)/server/server.mjs"]
         p.currentDirectoryURL = URL(fileURLWithPath: appRoot)
         let logPath = "\(appRoot)/data/server.log"
-        FileManager.default.createFile(atPath: logPath, contents: nil)
+        if !FileManager.default.fileExists(atPath: logPath) { FileManager.default.createFile(atPath: logPath, contents: nil) }
         if let h = FileHandle(forWritingAtPath: logPath) { h.seekToEndOfFile(); p.standardOutput = h; p.standardError = h }
         try? p.run()
         server = p
@@ -357,7 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     }
 
     func loadWhenReady(tries: Int) {
-        if serverUp() || tries > 40 { web.load(URLRequest(url: url)); return }
+        if serverUp() || tries > 240 { web.load(URLRequest(url: url)); return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.loadWhenReady(tries: tries + 1) }
     }
 
@@ -406,6 +492,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let appItem = NSMenuItem(); main.addItem(appItem)
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Reload", action: #selector(reload), keyEquivalent: "r")
+        appMenu.addItem(withTitle: "Menu Bar Icon", action: #selector(toggleMenuBar), keyEquivalent: "")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Quit HQ", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
@@ -422,6 +509,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         NSApp.mainMenu = main
     }
     @objc func reload() { web.reload() }
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        if item.action == #selector(toggleMenuBar), item.title == "Menu Bar Icon" { item.state = menuBarOff ? .off : .on }
+        return true
+    }
 }
 
 let app = NSApplication.shared

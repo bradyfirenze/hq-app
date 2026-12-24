@@ -1,25 +1,39 @@
 #!/usr/bin/env node
 // hq: put things in the owner's HQ Decisions tab, and read their answers.
 // Inside an HQ chat it knows which chat you are (HQ_CHAT_ID), so his tap comes straight back to you.
-const [, , cmd, ...rest] = process.argv;
+let [, , cmd, ...rest] = process.argv;
 const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
 
   hq decide "Question, one line" [--why "2 short lines"] [--yes Yes] [--no No] [--link URL --link-label "Open"] [--due today|soon] [--area work]
           --option "Label | what happens, good and bad" (repeat 2 to 4 times) --pick "Label" --pick-why "why, one line"   always give a pick
           a question the owner already answered (on a card or in any chat) is not posted: you get their answer back instead
+          --hold "why"   this card must wait for the owner even when Autopilot is on (money, deleting, someone new, Dayjob, legal)
   hq review "What to look at" (--file /path/to/file | --link URL) [--why "..."]   only what he must look at and judge;
           a change notice ("HQ fix: ...", "now opens ...") is refused: say it in your chat (--needs-eyes if he truly must see it)
   hq send --to "Jeremy Smith" --via outlook|email|instagram|text|link --msg "full message"
           [--email x@y.com --subject "Re: ..."] [--handle somehandle] [--phone 3175550100] [--link URL]
           [--attach /path/file.pdf --attach /path/two.docx] [--group "Instagram DMs"] [--title "..."]
+  hq todo "What to do, one line" [--msg "the steps"] [--link URL]   a job only the owner can do himself (log in somewhere,
+          drag a file, make a call, sign something). Goes in its own To Do tab with a Did it button. Never use send for these:
+          send is only for a message he sends to someone
+  hq notify ""what you need, one line" [--title "..."]   buzz the owner's phone: only when someone outside is waiting on him
+          or you need his OK to act for him now (a card in Decisions already buzzes by itself)
   hq answers [--ack]     what the owner answered that you have not seen yet (--ack marks them seen)
+  hq answers --recent [words]   what the owner answered in the last 3 days, any chat (check a tap another chat passed on)
   hq list                everything still open
+  hq cards               your own open cards, with ids (a manager sees its whole area)
+  hq close-card <id or words from the title> [--why "posted 9:02am"] [--all]
+                         the moment you post, send or finish what a card asked about, close it (and older versions of it),
+                         so the owner never taps "already handled". decide/review/send also take --replaces <id> for a new version.
   hq tool list           the owner's tools (apps, sites, folders) and which are ready
   hq tool asked "Name"   a chat needs an ask-first tool (shows on Tools as Needs one step)
   hq tool ok "Name"      the owner said yes to using an ask-first tool
   hq tool add "Name"     add an app, site or link the owner works in
   hq app list            every app, dashboard and claude.ai page the owner has built
   hq app add "<link or folder>" --name "Name"   put an app you built on HQ's Apps screen
+  hq autopilot           is Autopilot on (the owner is away), till when, for which areas, and what it did; hq autopilot log for every step
+  hq key "<keychain item>" --name "plain name" --use "what it does" --area raceway   list a key you saved in the Keychain under Tools > Keys (never the key itself)
+  hq autopilot ooo "words"  save the Dayjob out-of-office reply, ONLY after the owner OK'd these exact words on a Decisions card
   hq power               battery and battery saver status
   hq power check         exits 3 when battery saver is on: heavy jobs (renders, builds) should wait for power
 
@@ -27,12 +41,23 @@ const HELP = `hq: the HQ Decisions tab (Decide, Review, To Send)
   hq tell <name or id> "message" [--fyi]   message another chat ("manager" = the one above you; --fyi wakes nobody)
   hq read <name or id> [--n 8]             a chat's latest messages
   hq start "Title" --brief "the whole job" [--under manager] [--cwd folder]   a new job chat (CEO and managers)
+  hq manager add "Group name" [--job "its main job, one line"] [--read "files it reads first"] [--name "Name"]
+  hq manager promote "<chat>" --group "Group name" [--under "<manager>"]   turn an existing chat into a manager with its own group, history kept
+                         give a group its own manager (new groups get one by themselves). Without --job it asks the owner what it is for.
+  hq manager job "its main job, one line" [--who <manager>]   set your own job line (the CEO can set anyone's)
   hq close <name or id>  put a finished job chat away
+  hq done [name or id]   mark this chat done (green) when its job is finished; or a job chat under you
   hq chat rename <name or id> "New name" | pin <name or id> | unpin <name or id> | unhide <name or id>
+  hq chat move <name or id> <manager>   move a job chat under another manager, into that manager's section
                          tidy a chat so the owner can find it (a big project gets its own pinned chat)
+  hq chat page <name or id> <~/HQ-Pages/kind/file.html | off | auto>   put that page first under the chat's Pages button (top right, opens beside the chat)
   hq routine list | on <id> | off <id> | run <id>   jobs that run on a clock
   hq wake <when> "what to do then"   wake this chat later: 4:59pm, 16:59, in 45m, tomorrow 9am, Dec 14 noon
+  hq wake power "what to run"         wake this chat when the Mac is plugged in with at least 5% (for heavy jobs)
   hq wake list | cancel <id>          this chat's alarms
+  hq session steps "step one" "step two" ...   a goal session you lead: the steps the owner sees, in order
+  hq session done <n> | undo <n> | note "one line" | show
+  hq session recap --got "done" --got "done" --learned "..." --next "next goal" --mins 60 --why "..."   when it ends
 
 Areas: a folder id from HQ, or ceo (defaults to your chat's area).
 Outside HQ, add --from "Your chat name" so the owner knows who asked. Never send anything yourself: To Send gets it ready, the owner presses the button.`;
@@ -43,7 +68,7 @@ for (let i = 0; i < rest.length; i++) {
   const a = rest[i];
   if (a.startsWith('--')) {
     const k = a.slice(2).replace(/-(\w)/g, (_, c) => c.toUpperCase()), v = rest[i + 1] && !rest[i + 1].startsWith('--') ? rest[++i] : true;
-    if (k === 'attach' || k === 'option') (opts[k] ||= []).push(v); else opts[k] = v;
+    if (k === 'attach' || k === 'option' || k === 'got') (opts[k] ||= []).push(v); else opts[k] = v;
   } else opts._.push(a);
 }
 const base = 'http://127.0.0.1:' + (process.env.HQ_PORT || 4800);
@@ -55,32 +80,69 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
 
 (async () => {
   try {
+    if (cmd === 'todo') { cmd = 'send'; opts.todo = true; opts.to = opts.to || 'You'; if (!opts.msg) opts.msg = opts.title || opts._.join(' '); }
     if (['decide', 'review', 'send'].includes(cmd)) {
       const title = opts.title || opts._.join(' ') || (cmd === 'send' ? `${opts.to || 'Message'}${opts.via ? ` (${opts.via})` : ''}` : '');
       if (!title) throw new Error('Give it a title.');
+      // "hq decide list" once posted a card titled just "list" that nobody could answer
+      if (!opts.title && opts._.length === 1 && /^(list|cards|help|show|open|answers|status|ls|all)$/i.test(title)) throw new Error(`"${title}" is not a question. To see cards: hq list (open ones) or hq cards (yours).`);
       if (cmd === 'send' && !opts.msg) throw new Error('send needs --msg "the full message".');
       if (cmd === 'review' && !opts.file && !opts.link) throw new Error('review needs --file or --link.');
       // Review is for something he must look at and judge (a draft, a design), never a notice that something changed
       if (cmd === 'review' && !opts.needsEyes && /^\s*(hq fix|fix(ed)?|changed?|updated?|done|shipped|live|now|heads up|fyi)\b|\b(now (opens?|shows?|works?|lists?)|no longer|is live|went live|goes live)\b/i.test(title))
         throw new Error('That reads like a change notice, not a review. the owner does not answer those: say it in one line in your chat instead.\nOnly if he must look at it and judge it (a draft, a design, a picture), add --needs-eyes.');
-      const { item, already } = await call('/api/inbox/add', { kind: cmd, ...opts, ...me, title, attach: opts.attach || [] });
+      const r0 = await call('/api/inbox/add', { kind: cmd, ...opts, ...me, title, attach: opts.attach || [] });
+      const { item, already, later } = r0;
+      if (later) { console.log(`Not posted: ${later}`); return; }
       if (already) { console.log(`Not posted: ${already}.\nUse that answer and carry on. Only if something really changed since, post again with --again and say what changed in --why.`); return; }
-      console.log(`Added to HQ > Decisions > ${cmd === 'send' ? 'To Send' : cmd === 'review' ? 'Review' : 'Decide'}: ${item.title}${item.auto ? `\nButton: ${item.auto.label}` : ''}\nid: ${item.id}`);
+      if (r0.autopilot) { console.log(`Autopilot is on (the owner is away), so HQ took your pick: "${r0.autopilot}". The answer arrives here as a message; do it then. id: ${item.id}`); return; }
+      console.log(`Added to HQ > Decisions > ${opts.todo ? 'To Do' : cmd === 'send' ? 'To Send' : cmd === 'review' ? 'Review' : 'Decide'}: ${item.title}${item.auto ? `\nButton: ${item.auto.label}` : ''}\nid: ${item.id}${item.chatId ? '' : `\nThis card has no chat, so the answer goes to that area's manager.${me.from ? ` You can read it with: hq answers --from "${me.from}" --ack` : ''}`}`);
+    } else if (cmd === 'key') {
+      const r = await call('/api/keys', { op: 'note', item: opts._[0], name: opts.name, use: opts.use, scope: opts.area });
+      if (r.error) throw new Error(r.error); console.log(`Listed under Tools > Keys: ${opts.name}.`);
+    } else if (cmd === 'autopilot' && opts._[0] === 'ooo') {
+      // only after the owner OK'd these exact words on a Decisions card: the reply speaks for them to Dayjob people
+      const text = opts._.slice(1).join(' ').trim(); if (!text) throw new Error('Give the approved out-of-office words.');
+      const r = await call('/api/autopilot', { op: 'ooo', text, ok: true });
+      console.log(`Saved. While Autopilot is on with Dayjob out-of-office ticked, the DAYJOB chat turns this on in Outlook, and off when it ends:\n${r.oooText}`);
+    } else if (cmd === 'autopilot') {
+      const a = await call('/api/autopilot'), till = t => new Date(t).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', weekday: 'short', hour: 'numeric', minute: '2-digit' }) + ' PT';
+      console.log(a.on ? `Autopilot is ON ${a.until ? 'until ' + till(a.until) : 'until the owner turns it off'} for: ${(a.choices || []).filter(x => (a.areas || []).includes(x.id)).map(x => `${x.name} (${(x.items || []).filter(i => i.on).map(i => i.name).join(', ')})`).join('; ') || 'nothing'}${a.oooLive ? ' (+ Dayjob out-of-office reply)' : ''}. Mark a pick on every card; anything on the never list waits (add --hold "why").` : `Autopilot is off${a.endedAt ? ` (last ran ${till(a.startedAt)} to ${till(a.endedAt)})` : ''}.`);
+      const es = opts._[0] === 'log' ? a.entries : a.entries.slice(0, 8);
+      for (const e of es) console.log(`- ${till(e.at)} ${e.kind === 'held' ? 'WAITED' : 'DID'}: ${e.chat ? e.chat + ': ' : ''}${e.title}${e.did ? ` -> ${e.did}` : ''}${e.why ? ` (${e.why})` : ''}${e.undone ? ' [undone]' : ''}`);
+    } else if (cmd === 'notify') {
+      const text = opts._.join(' ').trim(); if (!text) throw new Error('Say what you need in one line.');
+      const r = await call('/api/notify/send', { chatId: me.chatId, title: opts.title, text });
+      console.log(r.skipped ? `Not sent: ${r.skipped}.` : `Sent to the owner's phone${(r.sent || []).some(x => x !== 'ok') ? ` (${r.sent.join(', ')})` : ''}.`);
     } else if (cmd === 'answers') {
-      const all = (await call('/api/inbox')).filter(x => x.answer && !x.delivered && (!me.chatId || x.chatId === me.chatId) && (!opts.from || x.from === opts.from));
+      // --recent [words]: everything the owner answered in the last 3 days, from any chat, to check a tap another chat passed on
+      const words = [typeof opts.recent === 'string' ? opts.recent : '', ...opts._].join(' ').toLowerCase().split(/\s+/).filter(w => w.length > 2);
+      const all = opts.recent ? (await call('/api/inbox')).filter(x => x.answer && x.answer.choice !== 'handled' && Date.now() - (x.answer.at || 0) < 3 * 864e5 && words.every(w => x.title.toLowerCase().includes(w))).sort((a, b) => b.answer.at - a.answer.at).slice(0, 15)
+        : (await call('/api/inbox')).filter(x => x.answer && (!x.delivered || (opts.from && x.passedTo && !x.acked)) && (!me.chatId || x.chatId === me.chatId) && (!opts.from || x.from === opts.from));
       if (!all.length) console.log('No new answers.');
-      for (const x of all) console.log(`- ${x.title}\n  Answer: ${x.answer.label || x.answer.choice}${x.answer.note ? ` | note: ${x.answer.note}` : ''} (${new Date(x.answer.at).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })} PT)`);
-      if (opts.ack && all.length) await call('/api/inbox/acked', { ids: all.map(x => x.id) });
+      for (const x of all) console.log(`- ${x.title}\n  Answer: ${x.answer.label || x.answer.choice}${x.answer.by === 'Autopilot' ? ' (Autopilot took the pick while the owner was away)' : ''}${x.answer.note ? ` | note: ${x.answer.note}` : ''} (${new Date(x.answer.at).toLocaleString('en-US', { timeZone: 'America/Los_Angeles' })} PT)`);
+      if (opts.ack && !opts.recent && all.length) await call('/api/inbox/acked', { ids: all.map(x => x.id) });
     } else if (cmd === 'list') {
       const open = (await call('/api/inbox')).filter(x => x.status === 'open');
-      if (!open.length) console.log('Nothing open.');
+      const asked = (await call('/api/team/cards', { from: '' })).asked || [];
+      if (!open.length && !asked.length) console.log('Nothing open.');
       for (const x of open) console.log(`- [${x.kind}] ${x.title}${x.from ? ` (from ${x.from})` : ''}`);
+      for (const x of asked) console.log(`- [${x.kind}] ${x.title} (from ${x.from})`);
+    } else if (cmd === 'cards') {
+      const r = await call('/api/team/cards', { from: me.chatId || '' });
+      if (!r.cards.length && !r.asked?.length) console.log('No open cards of yours.');
+      for (const x of r.cards) console.log(`${x.id}  [${x.kind}] ${x.title.slice(0, 100)}${x.from ? ` (from ${x.from})` : ''}`);
+      for (const x of r.asked || []) console.log(`[${x.kind}] ${x.title.slice(0, 100)} (from ${x.from}). In Decisions by itself, clears when answered.`);
+    } else if (cmd === 'close-card') {
+      const r = await call('/api/team/close-card', { from: me.chatId || '', text: opts._.join(' '), why: opts.why || '', all: !!opts.all });
+      if (r.error) throw new Error(r.error);
+      for (const t of r.closed) console.log(`Closed: ${t}`);
     } else if (cmd === 'power') {
       // hq power: battery and saver status. hq power check: exit 3 when battery saver says heavy jobs should wait.
       const st = await call('/api/power');
       const line = st.has ? `${st.pct}% ${st.onBattery ? 'on battery' : 'on power'}; saver ${st.level === 'none' ? 'not holding' : st.level}` : 'no battery';
       console.log(line);
-      if (opts._[0] === 'check' && st.level && st.level !== 'none') process.exit(3);
+      if (opts._[0] === 'check' && ((st.level && st.level !== 'none') || st.low)) process.exit(3);
     } else if (cmd === 'tool') {
       const [op, ...n] = opts._, name = n.join(' ');
       if (op === 'list' || !op) { const { tools } = await call('/api/tools'); if (!tools.length) console.log('No tools yet.'); for (const t of tools) console.log(`- ${t.name} (${t.how}${t.url ? ' ' + t.url : ''}${t.path && t.kind !== 'app' ? ' ' + t.path : ''}): ${({ ready: 'ready', ask: 'ask first', missing: 'missing' })[t.status]}`); }
@@ -99,22 +161,40 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
         if (r.error) throw new Error(r.error);
         console.log(`Added to HQ > Apps: ${r.app.name}`);
       } else throw new Error('app needs list or add.');
+    } else if (cmd === 'session') {
+      const [op, ...w] = opts._, from = process.env.HQ_CHAT_ID || '';
+      const r = await call('/api/team/session', { op, from, steps: w, n: w[0], text: w.join(' '), got: opts.got || [], learned: opts.learned, next: opts.next, mins: opts.mins, why: opts.why });
+      if (r.error) throw new Error(r.error);
+      if (op === 'recap') console.log(`Recap saved for ${r.sec}.${r.next ? ' The next goal shows on the end screen.' : ''}`);
+      else if (!r.active) console.log(r.last ? `No session running. Last: ${r.last.secName}, ${r.last.goal} (${r.last.how})` : 'No session running.');
+      else { const a = r.active; console.log(`${a.secName}: ${a.goal} (${Math.max(0, Math.round((a.endsAt - Date.now()) / 6e4))} min left)`); a.steps.forEach((s, i) => console.log(`  ${i + 1}. [${s.done ? 'x' : ' '}] ${s.t}`)); }
     } else if (cmd === 'team') {
       const t = await call('/api/team');
       if (!t.on) console.log('Team messages are off in HQ.');
       for (const m of t.team) { console.log(`${m.name}  (${m.id})  ${m.title}${m.job ? '  ' + m.job : ''}`); for (const j of m.jobs) console.log(`    ${j.id}  ${j.title}${j.status === 'idle' ? '' : '  [' + j.status + ']'}`); }
+    } else if (cmd === 'done') {
+      const r = await call('/api/team/done', { from: process.env.HQ_CHAT_ID || '', to: opts._[0] || '' });
+      if (r.error) throw new Error(r.error);
+      console.log(`Marked done: ${r.title}`);
     } else if (['tell', 'read', 'start', 'close'].includes(cmd)) {
       const from = process.env.HQ_CHAT_ID || '', [to, ...w] = opts._;
       const r = await call('/api/team/' + cmd, cmd === 'start' ? { from, title: opts._.join(' '), text: opts.brief, under: opts.under, cwd: opts.cwd } : { from, fromName: opts.from || '', to, text: w.join(' '), fyi: !!opts.fyi, n: opts.n });
       if (r.error) throw new Error(r.error);
       if (cmd === 'tell') console.log(`Sent to ${r.to} (reads it ${r.when}).`);
-      else if (cmd === 'start') console.log(`Started "${r.title}" (${r.id}).`);
+      else if (cmd === 'start') console.log(`Started "${r.title}" (${r.id}).${r.section ? ` It sits in the ${r.section} section, reporting to you.` : ''}`);
       else if (cmd === 'close') console.log(`Put away: ${r.title}`);
       else for (const m of r.messages) console.log(`--- ${m.who}, ${new Date(m.at).toLocaleString('en-US')}\n${m.text}\n`);
+    } else if (cmd === 'manager') {
+      const [op, ...w] = opts._, from = process.env.HQ_CHAT_ID || '', words = w.join(' ');
+      if (!['add', 'job', 'promote'].includes(op) || !words) throw new Error('Use: hq manager add "Group name" --job "..."  or  hq manager job "..."  or  hq manager promote "<chat>" --group "Group name" [--under "<manager>"]');
+      const r = await call('/api/team/manager', op === 'job' ? { op, from, text: words, to: opts.who } : op === 'promote' ? { op, from, text: words, group: opts.group, under: opts.under, job: opts.job } : { op, from, group: words, name: opts.name, text: opts.job, read: opts.read });
+      if (r.error) throw new Error(r.error);
+      if (op === 'promote') { console.log(`Now a manager: ${r.title} (${r.id}), with its own group "${r.group}" in ${r.section}${r.under ? `, reporting to ${r.under}` : ''}. Its history stays. Move its jobs under it with hq chat move.`); return; }
+      console.log(op === 'job' ? `Job line saved for ${r.title}: ${r.job}` : r.already ? `That group already has a manager: ${r.title} (${r.id}).` : `New manager: ${r.title} (${r.id}).${r.job ? '' : ' It asks the owner what its main job is.'}`);
     } else if (cmd === 'chat') {
       const [op, to, ...w] = opts._, r = await call('/api/team/chat', { op, to, text: w.join(' ') });
       if (r.error) throw new Error(r.error);
-      console.log(op === 'rename' ? `Renamed: ${r.title} (${r.id})` : op === 'pin' ? `Pinned: ${r.title}` : op === 'unpin' ? `Unpinned: ${r.title}` : `Back in the list: ${r.title}`);
+      console.log(op === 'rename' ? `Renamed: ${r.title} (${r.id})` : op === 'pin' ? `Pinned: ${r.title}` : op === 'unpin' ? `Unpinned: ${r.title}` : op === 'move' ? `Moved: ${r.title} is now under ${r.under}` : op === 'page' ? (r.page ? `Page pinned on a strip over ${r.title}` : `Page taken off ${r.title}`) : `Back in the list: ${r.title}`);
     } else if (cmd === 'wake') {
       const from = process.env.HQ_CHAT_ID || opts.chat || '', [a, ...w] = opts._;
       let r;
@@ -123,13 +203,13 @@ const me = { chatId: process.env.HQ_CHAT_ID || opts.chat || null, from: opts.fro
       else {
         // the time is the first 1 to 3 words that read as a time; the rest is the note ("tomorrow 9am check the render")
         const words = [a, ...w]; let at = '', text = '';
-        for (let n = Math.min(4, words.length - 1); n >= 1; n--) { const t = words.slice(0, n).join(' '); if (/^(in \d|tomorrow|today|noon|midnight|\d{1,2}(:\d\d)? ?(am|pm|a|p)?$|\d{1,2}:\d\d|\d{4}-\d\d-\d\d|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d)/i.test(t)) { at = t; text = words.slice(n).join(' '); const r0 = await call('/api/team/wake', { from, op: 'check', at }); if (r0.ok) break; } }
+        for (let n = Math.min(4, words.length - 1); n >= 1; n--) { const t = words.slice(0, n).join(' '); if (/^(power$|in \d|tomorrow|today|noon|midnight|\d{1,2}(:\d\d)? ?(am|pm|a|p)?$|\d{1,2}:\d\d|\d{4}-\d\d-\d\d|(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d)/i.test(t)) { at = t; text = words.slice(n).join(' '); if (/^power$/i.test(t)) break; const r0 = await call('/api/team/wake', { from, op: 'check', at }); if (r0.ok) break; } }
         if (!at) throw new Error('Start with the time, like: hq wake 4:59pm "post the story"');
         r = await call('/api/team/wake', { from, at, text });
       }
       if (r.error) throw new Error(r.error);
       if (r.alarms) { if (!r.alarms.length) console.log('No alarms.'); for (const x of r.alarms) console.log(`${x.id} · ${new Date(x.at).toLocaleString('en-US')} · ${x.toName} · ${x.text.slice(0, 80)}`); }
-      else if (r.when) console.log(`Alarm ${r.id} set: this chat wakes ${r.when}. Finish your turn now.`);
+      else if (r.when) console.log(`Alarm ${r.id} set: this chat wakes ${r.when}.${r.early ? ' It also wakes the minute the Mac is on power with at least 5%.' : ''} Finish your turn now.`);
       else console.log('Okay.');
     } else if (cmd === 'routine') {
       const [op = 'list', id] = opts._, r = await call('/api/team/routine', { op, id });

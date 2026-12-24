@@ -1,0 +1,22 @@
+#!/usr/bin/env node
+// Runs before each commit. Stops a new feature from reusing a style name another page already has.
+// Why: 12-19 the Recent list reused rcm/rcd/rcx and squashed the rules check-up cards (the owner's screenshots).
+// Trips only when a commit adds NEW markup with a class, a bare ".class {" rule for it, and that class was already styled.
+// Meant to share the style? Commit with HQ_CSS_OK=1.
+const { execFileSync } = require('child_process');
+const git = (...a) => { try { return execFileSync('git', a, { encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return ''; } };
+if (process.env.HQ_CSS_OK) process.exit(0);
+const [from, to] = process.argv.slice(2); // two commits = check an old change
+const diff = f => git('diff', '-U0', ...(from ? [from, to] : ['--cached']), '--', f).split('\n');
+const pick = (d, c) => d.filter(l => l[0] === c && !l.startsWith(c.repeat(3))).map(l => l.slice(1)).join('\n');
+const bare = css => new Set([...css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(?:^|[},{])\s*\.([\w-]+)\s*(?=[,{])/gm)].map(m => m[1]));
+const used = js => new Set([...js.matchAll(/class(?:Name)?\s*=\s*\\?["'`]([^"'`]*)/g)].flatMap(m => m[1].split(/[^\w-]+/)).filter(Boolean));
+const CSS = ['web/app.css', 'web/glass.css'], cd = CSS.map(diff), jd = diff('web/app.js');
+const added = bare(cd.map(d => pick(d, '+')).join('\n')), touched = bare(cd.map(d => pick(d, '-')).join('\n'));
+const before = bare(CSS.map(f => git('show', `${from || 'HEAD'}:${f}`)).join('\n'));
+const now = used(pick(jd, '+')), was = used(pick(jd, '-'));
+const bad = [...added].filter(c => before.has(c) && !touched.has(c) && now.has(c) && !was.has(c));
+if (bad.length) {
+  console.error(`Stopped: these style names already belong to another part of HQ: ${bad.map(c => '.' + c).join(', ')}\nGive the new part its own names, or it will break that page. If sharing is on purpose: HQ_CSS_OK=1 git commit ...`);
+  process.exit(1);
+}

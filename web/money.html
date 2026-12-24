@@ -21,6 +21,8 @@ label { display: flex; align-items: center; justify-content: space-between; gap:
 label small { display: block; color: var(--soft); font-weight: 400; font-size: 13px; margin-top: 2px; }
 .amt { flex: none; display: flex; align-items: center; background: #000; border: 1px solid #1d3250; border-radius: 12px; padding: 0 12px; width: 132px; }
 .amt i { color: var(--soft); font-style: normal; }
+input[readonly] { color: var(--soft); }
+.pool { margin: 10px 0 0; padding-bottom: 12px; border-bottom: 1px solid var(--line); }
 input { width: 100%; background: none; border: 0; color: #fff; font: 600 18px -apple-system, system-ui, sans-serif; padding: 11px 0 11px 4px; text-align: right; outline: none; font-variant-numeric: tabular-nums; }
 button { margin-top: 16px; width: 100%; border: 0; border-radius: 99px; padding: 15px; background: var(--blue); color: #03131c; font: 700 17px -apple-system, system-ui, sans-serif; }
 button:disabled { opacity: .5; }
@@ -52,6 +54,8 @@ button:disabled { opacity: .5; }
 </form>
 <h2 class="lim">Limits</h2>
 <form id="f">
+  <label><div>Spending %<small>Share of what’s left after rent and bills. Leave empty to set your own amounts.</small></div><span class="amt"><input id="pct" inputmode="decimal" autocomplete="off" placeholder="—"><i>%</i></span></label>
+  <p class="note pool" id="pool" hidden></p>
   <label><div>Each day<small>Free to spend on anything</small></div><span class="amt"><i>$</i><input id="day" inputmode="decimal" autocomplete="off"></span></label>
   <label><div>Each week<small>Monday to Sunday</small></div><span class="amt"><i>$</i><input id="week" inputmode="decimal" autocomplete="off"></span></label>
   <label style="border:0"><div>Each month<small>From the 1st</small></div><span class="amt"><i>$</i><input id="month" inputmode="decimal" autocomplete="off"></span></label>
@@ -66,25 +70,43 @@ const usd = v => (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString('en-US', 
 const today = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles' }).format(new Date());
 function ring(b, label) {
   if (!b || typeof b.left !== 'number') return `<div class="ring"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" fill="none" stroke="#13233a" stroke-width="11"/></svg><b>…</b><span>${label}</span></div>`;
-  const over = b.left < 0, frac = b.limit > 0 ? Math.min(1, Math.max(0, b.spent / b.limit)) : (over ? 1 : 0), C = 2 * Math.PI * 42;
+  const over = b.left < 0, part = b.limit > 0 ? Math.min(1, Math.max(0, b.left / b.limit)) : 0, C = 2 * Math.PI * 42;
   const col = over ? 'var(--red)' : 'var(--green)';
   return `<div class="ring"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" fill="none" stroke="#13233a" stroke-width="11"/>
-    <circle cx="50" cy="50" r="42" fill="none" stroke="${col}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${(over ? 1 : frac) * C} ${C}" transform="rotate(-90 50 50)"/></svg>
+    ${part ? `<circle cx="50" cy="50" r="42" fill="none" stroke="${col}" stroke-width="11" stroke-linecap="round" stroke-dasharray="${part * C} ${C}" transform="rotate(${270 - 360 * part} 50 50)"/>` : ''}</svg>
     <b style="color:${col}">${over ? usd(-b.left) : usd(b.left)}</b><span>${over ? 'over ' : 'left '}${label}</span></div>`;
 }
 function show(d) {
   const s = d.spend, day = s && (s.days || []).find(x => x.date === today());
   $('rings').innerHTML = ring(day?.today, 'today') + ring(day?.week, 'this week') + ring(day?.month, 'this month');
   $('asof').textContent = s?.updated ? 'Bank numbers as of ' + new Date(s.updated).toLocaleString('en-US', { timeZone: 'America/Los_Angeles', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Your numbers show up after the next bank check.';
-  const lim = d.limits || (day ? { day: day.today?.limit, week: day.week?.limit, month: day.month?.limit } : {});
-  for (const k of ['day', 'week', 'month']) if (document.activeElement !== $(k)) $(k).value = typeof lim[k] === 'number' ? lim[k].toFixed(2).replace(/\.00$/, '') : '';
+  own = d.limits || (day ? { day: day.today?.limit, week: day.week?.limit, month: day.month?.limit } : {});
+  made = s?.limits || null;
+  const pct = typeof d.limits?.pct === 'number' ? d.limits.pct : s?.pool?.pct;
+  if (document.activeElement !== $('pct')) $('pct').value = pct ? String(Math.round(pct * 1000) / 10) : '';
+  fill();
+  const P = s?.pool;   // MONEY's pool: pay + side - rent and bills = left; pct of left is spending, the rest is stash
+  $('pool').hidden = !(P && P.pct);
+  if (P && P.pct) $('pool').textContent = `Spending ${Math.round(P.pct * 1000) / 10}% of ${usd0(P.left)} left after rent and bills = ${usd0(P.spend)} a month, stash ${usd0(P.stash)}`;
   const esc = t => String(t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
   $('logged').innerHTML = (d.logged || []).slice().reverse().map(m => `<li><span>${esc(m.what)} · ${new Date(m.date + 'T12:00').toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span><b>${usd(m.amount)}</b><button type="button" data-id="${esc(m.id)}">Undo</button></li>`).join('');
   $('note').textContent = d.limits ? 'Your widget follows these limits within a minute of saving.' : (s?.suggested ? 'These are your money manager’s suggestions until you save your own.' : '');
 }
+let own = {}, made = null;
+const usd0 = v => (v < 0 ? '-' : '') + '$' + Math.round(Math.abs(v)).toLocaleString('en-US');
+const pctOf = () => { const t = $('pct').value.replace(/[%\s]/g, ''); return t ? Number(t) : null; };
+// with a percent set, day, week and month follow from it (MONEY works them out), so the boxes only show them
+function fill() {
+  const on = pctOf() !== null, lim = on && made ? made : own;
+  for (const k of ['day', 'week', 'month']) { $(k).readOnly = on; if (document.activeElement !== $(k)) $(k).value = typeof lim[k] === 'number' ? lim[k].toFixed(2).replace(/\.00$/, '') : ''; }
+}
+$('pct').oninput = fill;
 async function load() { try { show(await (await fetch('/api/money', { cache: 'no-store' })).json()); } catch { $('asof').textContent = 'Can’t reach your Mac right now.'; } }
 $('f').onsubmit = async e => {
   e.preventDefault(); const body = {};
+  const pc = pctOf();
+  if (pc !== null && !(isFinite(pc) && pc > 0 && pc <= 100)) { $('msg').style.color = 'var(--red)'; $('msg').textContent = 'The percent is a number from 1 to 100.'; return; }
+  body.pct = pc === null ? null : Math.round(pc * 10) / 1000;
   for (const k of ['day', 'week', 'month']) { const v = Number($(k).value.replace(/[$,\s]/g, '')); if (!$(k).value.trim() || !isFinite(v) || v < 0) { $('msg').style.color = 'var(--red)'; $('msg').textContent = 'Put a dollar amount in each box.'; return; } body[k] = v; }
   $('save').disabled = true; $('msg').style.color = 'var(--soft)'; $('msg').textContent = 'Saving…';
   try {

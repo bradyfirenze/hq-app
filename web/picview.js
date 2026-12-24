@@ -7,6 +7,13 @@
     close();
     const v = document.createElement('div'); v.id = 'picv';
     v.innerHTML = `<img alt=""><button class="pvx" title="Close (Esc)" aria-label="Close">✕</button>`;
+    // save a picture that lives on the Mac (not in an older phone app, which can't)
+    if (src.startsWith('/api/media?') && window.hqSaveMedia && (!window.webkit?.messageHandlers?.hqp || window.hqCanSave)) {
+      const d = document.createElement('a'); d.className = 'pvx pvs'; d.textContent = '↓'; d.title = 'Save'; d.setAttribute('aria-label', 'Save');
+      d.href = src; d.download = new URL(src, location.href).searchParams.get('path')?.split('/').pop() || '';
+      d.onclick = e => { e.stopPropagation(); if (window.webkit?.messageHandlers?.hq || window.webkit?.messageHandlers?.hqp) { e.preventDefault(); window.hqSaveMedia(src); } };
+      v.append(d);
+    }
     const img = v.querySelector('img'); img.src = src; img.alt = alt;
     document.body.append(v); box = v; requestAnimationFrame(() => v.classList.add('in'));
     let s = 1, x = 0, y = 0, drop = 0;

@@ -3,12 +3,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { DATA } from './prefs.mjs';
+import * as SV from './safe.mjs';
 
 const HOME = os.homedir();
 const HOME_FILE = path.join(DATA, 'home.json');
 const PROJECTS_FILE = path.join(DATA, 'projects.json');
-const readJ = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
-const writeJ = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify(v, null, 2)); };
+const readJ = SV.readKept;
+const writeJ = (f, v) => { fs.mkdirSync(path.dirname(f), { recursive: true }); SV.saveKept(f, JSON.stringify(v, null, 2)); };
 export const tilde = p => String(p || '').replace(/^~(?=\/|$)/, HOME);
 
 // a new install starts empty; the first-run setup fills home.json, projects.json and sections.json

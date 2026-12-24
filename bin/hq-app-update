@@ -1,0 +1,128 @@
+#!/usr/bin/python3
+"""Put a newly built HQ app in place without getting in the owner's way. Nothing here builds anything.
+
+  hq-app-update mac <new HQ.app>     wait for a quiet moment, then swap the Mac app and restart HQ's server together
+  hq-app-update phone <HQ.app> <udid> wait until that iPhone can be reached, then install over Wi-Fi or cable
+
+mac waits for ALL of: no chat working, nobody at the Mac for 3 minutes, no recording or sound in HQ, LOYA not open.
+The old app is kept beside the new build. If the new one doesn't stay open, the old one goes back.
+Both run in the background, tell HQ Fixes when done, and give up by themselves (mac 12 hours, phone 3 days).
+"""
+import json, os, re, shutil, subprocess, sys, time, urllib.request
+
+HOME = os.path.expanduser('~'); E = os.environ.get
+APP = E('AU_APP', f'{HOME}/Applications/HQ.app')
+DIR = E('AU_DIR', f'{HOME}/HQ-App/data/app-update')
+BASE = E('AU_BASE', 'http://127.0.0.1:4800')
+RESTART = E('AU_RESTART', f'launchctl kickstart -k gui/{os.getuid()}/com.brady.hq.server')
+IDLE, POLL = float(E('AU_IDLE', '180')), float(E('AU_POLL', '2'))
+HQ, CHAT = E('AU_HQ', f'{HOME}/HQ-App/bin/hq'), '5a5c282d'
+
+def log(*a):
+    os.makedirs(DIR, exist_ok=True)
+    with open(f'{DIR}/log.txt', 'a') as f: f.write(time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(map(str, a)) + '\n')
+
+def sh(*a, timeout=30):
+    try: return subprocess.run(a, capture_output=True, text=True, timeout=timeout)
+    except Exception as e: return subprocess.CompletedProcess(a, 1, '', str(e))
+
+def tell(text):
+    log('SAID:', text); env = {k: v for k, v in os.environ.items() if not k.startswith('HQ_CHAT')}
+    for _ in range(20):      # the server may still be coming back
+        r = subprocess.run([HQ, 'tell', CHAT, f'HQ app update: {text}'], capture_output=True, text=True, env=env)
+        if r.returncode == 0 and 'Sent' in r.stdout: return
+        time.sleep(3)
+    log('could not tell HQ Fixes', r.stdout, r.stderr)
+
+def get(p):
+    with urllib.request.urlopen(BASE + p, timeout=5) as r: return json.load(r)
+
+def app_pids(app=None):
+    exe = tuple({(app or APP) + '/Contents/MacOS/', os.path.realpath(app or APP) + '/Contents/MacOS/'})
+    return [int(l.split()[0]) for l in sh('/bin/ps', '-axo', 'pid=,command=').stdout.splitlines() if l.split(None, 1)[1:] and l.split(None, 1)[1].startswith(exe)]
+
+def why_wait():
+    """the first reason not to do it now, or ''"""
+    if E('AU_WAIT_FILE') and os.path.exists(E('AU_WAIT_FILE')): return 'test says wait'
+    try: n = get('/api/account').get('busy')
+    except Exception: return 'HQ is not answering'
+    if n != 0: return 'a chat is working'
+    m = re.search(r'"HIDIdleTime" = (\d+)', sh('/usr/sbin/ioreg', '-c', 'IOHIDSystem', '-d', '4').stdout)
+    if not m or int(m[1]) / 1e9 < IDLE: return 'someone is at the Mac'
+    for pid in re.findall(r'Created for PID: (\d+)', sh('/usr/bin/pmset', '-g', 'assertions').stdout):
+        c = sh('/bin/ps', '-o', 'command=', '-p', pid).stdout
+        if APP in c or 'com.apple.WebKit' in c: return 'HQ is recording or playing something'
+    if any('/LOYA OS.app/Contents/MacOS/' in l for l in sh('/bin/ps', '-axo', 'command=').stdout.splitlines()): return 'LOYA is open'
+    return ''
+
+def stays_open(app, secs=12):
+    sh('/usr/bin/open', '-g', app); end = time.time() + 15
+    while not app_pids(app) and time.time() < end: time.sleep(0.2)
+    first = app_pids(app)
+    if not first: return False
+    time.sleep(secs)
+    return bool(set(first) & set(app_pids(app)))
+
+def quit_app():
+    for sig in ('-TERM', '-KILL'):
+        for p in app_pids(): sh('/bin/kill', sig, str(p))
+        end = time.time() + 5
+        while app_pids() and time.time() < end: time.sleep(0.1)
+    return not app_pids()
+
+def swap(new):
+    old = f'{DIR}/HQ-before-{time.strftime("%Y-%m-%d-%H%M%S")}.app'; was_open = bool(app_pids())
+    if not quit_app(): return False, 'the running app would not quit, nothing changed'
+    shutil.move(APP, old)
+    restarted = sh('/bin/sh', '-c', RESTART)
+    try:
+        if sh('/usr/bin/ditto', new, APP).returncode or sh('/usr/bin/codesign', '-v', APP).returncode: raise RuntimeError('the copy did not check out')
+        end = time.time() + 90
+        while True:
+            try: get('/api/account'); break
+            except Exception:
+                if time.time() > end: raise RuntimeError('the server did not come back')
+            time.sleep(0.5)
+        if not stays_open(APP): raise RuntimeError('the new app did not stay open')
+    except Exception as e:
+        quit_app()
+        if os.path.exists(APP): shutil.move(APP, f'{DIR}/HQ-failed-{int(time.time())}.app')
+        sh('/usr/bin/ditto', old, APP); back = stays_open(APP, 3)
+        return False, f'{e}. The old app is back{"" if back else " but did NOT open"}. Server restart: {restarted.returncode}'
+    return True, f'the new Mac app is in and open (it was {"open" if was_open else "closed"} before), the server restarted in the same moment. Old app kept: {old}'
+
+def mac(new):
+    if sh('/usr/bin/codesign', '-v', new).returncode: raise SystemExit('The new app does not check out.')
+    log('mac: waiting'); end, last = time.time() + 12 * 3600, None
+    while time.time() < end:
+        why = why_wait()
+        if why != last: log('mac:', why or 'quiet'); last = why
+        if not why:
+            good, text = swap(new); log('mac:', 'DONE' if good else 'FAILED', text)
+            return tell(('Mac DONE: ' if good else 'Mac FAILED: ') + text + '. Check it now: build date, menu bar icon and its number.')
+        time.sleep(POLL if why == 'a chat is working' else max(POLL, min(5, POLL * 3)))
+    tell('Mac: no quiet moment in 12 hours, nothing changed. Server restart not done either.')
+
+def phone(app, udid):
+    log('phone: waiting for', udid); end, tries, wait = time.time() + 3 * 86400, 0, float(E('AU_PHONE_POLL', '60'))
+    while time.time() < end:
+        line = next((l for l in sh('/usr/bin/xcrun', 'devicectl', 'list', 'devices', timeout=60).stdout.splitlines() if udid in l), '')
+        usb = udid in sh('/opt/homebrew/bin/idevice_id', '-l').stdout
+        if usb or (line and 'unavailable' not in line):
+            r = sh('/usr/bin/xcrun', 'devicectl', 'device', 'install', 'app', '--device', udid, app, timeout=300)
+            if r.returncode and usb: r = sh('/opt/homebrew/bin/ideviceinstaller', '-u', udid, 'install', app, timeout=300)
+            log('phone: install', r.returncode, (r.stdout + r.stderr)[-600:].replace('\n', ' | '))
+            if not r.returncode: return tell('iPhone DONE: the new app installed. Check its build date and that alerts still arrive.')
+            tries += 1
+            if tries in (1, 10): tell(f'iPhone: it was reachable but the install failed (try {tries}), still trying. Last words: {(r.stderr or r.stdout)[-300:]}')
+        time.sleep(wait)
+    tell('iPhone: not reachable for 3 days, so nothing was installed.')
+
+if __name__ == '__main__':
+    a = sys.argv[1:]
+    if len(a) < 2 or a[0] not in ('mac', 'phone') or (a[0] == 'phone' and len(a) != 3 and '--bg' not in a): raise SystemExit(__doc__)
+    if a[-1] != '--bg':
+        os.makedirs(DIR, exist_ok=True)
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *a, '--bg'], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=open(f'{DIR}/{a[0]}.err', 'a'), start_new_session=True, cwd='/')
+        print(f'Waiting in the background, pid {p.pid} (log: {DIR}/log.txt).')
+    else: {'mac': mac, 'phone': phone}[a[0]](*a[1:-1])

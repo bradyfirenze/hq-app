@@ -4,18 +4,19 @@
 let M = null;
 const I = { apps: '<svg viewBox="0 0 24 24"><rect x="4" y="4" width="6.5" height="6.5" rx="1.8"/><rect x="13.5" y="4" width="6.5" height="6.5" rx="1.8"/><rect x="4" y="13.5" width="6.5" height="6.5" rx="1.8"/><rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.8"/></svg>', find: '<svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6"/><path d="M20 20l-5-5"/></svg>', dock: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 16.5h.01M10.3 16.5h.01M13.7 16.5h.01M17 16.5h.01" stroke-width="2.8"/></svg>', mc: '<svg viewBox="0 0 24 24"><rect x="3" y="5" width="10" height="8" rx="1.5"/><rect x="15" y="5" width="6" height="6" rx="1.5"/><rect x="6" y="15" width="6" height="5" rx="1.5"/><rect x="14" y="13" width="7" height="7" rx="1.5"/></svg>', kb: '<svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6.5 10h.01M10 10h.01M14 10h.01M17.5 10h.01M8 14h8"/></svg>', ret: '<svg viewBox="0 0 24 24"><path d="M20 6v6H5M9 8l-4 4 4 4"/></svg>', l: '<svg viewBox="0 0 24 24"><path d="M14 6l-6 6 6 6"/></svg>', r: '<svg viewBox="0 0 24 24"><path d="M10 6l6 6-6 6"/></svg>', full: '<svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>' };
 const WHY = { off: ['Mac Control is off', 'On your Mac, open HQ, then Settings, Phone & voice, and switch on Mac Control.'], missing: ['Not set up yet', 'The Mac Control helper is not on this Mac yet.'], helper: ['The helper did not answer', 'Check that your Mac is awake. Trying again…'], screen: ['One yes left', 'On your Mac: System Settings, Privacy & Security, Screen & System Audio Recording. Switch on HQ Mac Control.'] };
-const post = (u, b) => fetch(u, { method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/json' }, body: JSON.stringify(b) });
+const post = (u, b, ms) => fetch(u, { signal: ms ? AbortSignal.timeout?.(ms) : undefined, method: 'POST', headers: { 'x-hq': '1', 'content-type': 'application/json' }, body: JSON.stringify(b) });
 const turn = on => { try { window.webkit.messageHandlers.hqp.postMessage({ cmd: 'turn', on }); } catch {} };
 window.openMac = function () {
   if (M) return; document.querySelector('#needs').hidden = true;
   const el = document.createElement('div'); el.id = 'macv';
-  el.innerHTML = `<div class="ms"><canvas></canvas></div><div class="mmsg"></div><div class="mtop"><button class="mx2" aria-label="Close">✕</button><div class="mst"><i></i><span>Connecting</span></div><button class="mdsp" hidden></button></div>
-    <textarea class="mk" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Type on your Mac"></textarea>
+  el.innerHTML = `<div class="ms"><canvas></canvas><canvas class="mshp2"></canvas></div><div class="mmsg"></div><div class="mtop"><button class="mx2" aria-label="Close">✕</button><div class="mst"><i></i><span>Connecting</span></div><button class="mdsp" hidden></button></div>
+    <textarea class="mk" wrap="off" style="top:30%;bottom:auto" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" aria-label="Type on your Mac"></textarea>
     <div class="mbar"><div class="mrow big"><button data-m="apps">${I.apps}<em>Apps</em></button><button data-m="find">${I.find}<em>Spotlight</em></button><button data-m="dock">${I.dock}<em>Dock</em></button><button data-m="mc">${I.mc}<em>Windows</em></button><button data-m="kb">${I.kb}<em>Keyboard</em></button></div>
       <div class="mrow keys"><button data-m="esc">esc</button><button data-m="tab">tab</button><button data-m="ctrl" aria-label="Control">⌃</button><button data-m="alt" aria-label="Option">⌥</button><button data-m="cmd" aria-label="Command">⌘</button><button data-m="up" class="ak" aria-label="Up">↑</button><button data-m="down" class="ak" aria-label="Down">↓</button><button data-m="left" class="ak" aria-label="Left">←</button><button data-m="right" class="ak" aria-label="Right">→</button><button data-m="dl" class="dk" aria-label="Desktop to the left">${I.l}</button><button data-m="dr" class="dk" aria-label="Desktop to the right">${I.r}</button><button data-m="full" class="dk" aria-label="Whole screen">${I.full}</button><button data-m="return" aria-label="Return">${I.ret}</button></div></div>`;
   document.body.appendChild(el);
-  const $ = s => el.querySelector(s), cv = $('canvas'), g = cv.getContext('2d', { alpha: false });
-  M = { el, d: 0, on: true, w: 0, h: 0, s: 1, x: 0, y: 0, fit: true, seq: 0, next: 0, ep: 0, mod: new Set(), out: [], ax: true, got: false };
+  const $ = s => el.querySelector(s), cv = $('canvas'), g = cv.getContext('2d', { alpha: false }); // the whole screen, kept under the sharp part
+  const sv = $('.mshp2'), sg = sv.getContext('2d', { alpha: false }); sv.width = sv.height = 1; let sr = null; // sharp: exactly the points the Mac sends for the part being looked at
+  M = { el, d: 0, on: true, w: 0, h: 0, s: 1, x: 0, y: 0, fit: true, seq: 0, next: 0, ep: 1, ws: null, http: false, mod: new Set(), out: [], ax: true, got: false };
   const m = M, ctl = new Set();
   // ---------- where the picture sits ----------
   const room = () => { const b = $('.mbar').getBoundingClientRect(), r = el.getBoundingClientRect(), land = r.width > r.height; const sa = parseFloat(getComputedStyle($('.mtop')).top) || 0; return { x: land ? 0 : 0, y: land ? 0 : sa + 52, w: r.width, h: (land && !m.kb ? r.height : b.top - r.top - 8) - (land ? 0 : sa + 52) }; };
@@ -25,8 +26,8 @@ window.openMac = function () {
     m.x = W <= r.w ? r.x + (r.w - W) / 2 : Math.min(r.x, Math.max(r.x + r.w - W, m.x));
     m.y = H <= r.h ? r.y + (r.h - H) / 2 : Math.min(r.y, Math.max(r.y + r.h - H, m.y));
   }
-  function place(soon) { if (!m.w) return; if (m.fit) m.s = fitS(); clamp(); cv.style.transform = `translate(${m.x}px,${m.y}px) scale(${m.s})`; if (soon) look(); }
-  let lt = 0; const look = () => { clearTimeout(lt); lt = setTimeout(() => { m.ep++; m.next = 0; m.seq = 0; for (const c of ctl) c.abort(); }, 160); };
+  function place(soon) { if (!m.w) return; if (m.fit) m.s = fitS(); clamp(); cv.style.transform = `translate(${m.x}px,${m.y}px) scale(${m.s})`; if (sr) sv.style.transform = `translate(${m.x + sr[0] * m.w * m.s}px,${m.y + sr[1] * m.h * m.s}px) scale(${m.s})`; if (soon) look(); }
+  let lt = 0; const look = () => { clearTimeout(lt); lt = setTimeout(() => { const v = view(), k = JSON.stringify([m.d, v]); if (k === m.asked && !m.http) return; m.asked = k; m.ep++; m.next = 0; m.seq = 0; for (const c of ctl) c.abort(); tell({ t: 'view', ep: m.ep, d: m.d, ...v }); }, 120); };
   // only the part being looked at is sent, so a zoomed-in picture is sharp and quick
   function view() {
     const el2 = el.getBoundingClientRect(), dpr = Math.min(3, devicePixelRatio || 2);
@@ -37,14 +38,53 @@ window.openMac = function () {
   const stat = (t, on) => { const s = $('.mst'); s.classList.toggle('on', !!on); s.querySelector('span').textContent = t; };
   const msg = (a, b) => { const e = $('.mmsg'); e.innerHTML = ''; if (a) { const t = document.createElement('b'); t.textContent = a; e.append(t, b || ''); } };
   const rest = ms => new Promise(r => setTimeout(r, ms));
-  let slow = 0;
+  function shape(w, h) { if (w === m.w && h === m.h) return; m.w = w; m.h = h; const k = Math.min(1.5, 2600 / w); cv.width = Math.round(w * k); cv.height = Math.round(h * k); cv.style.width = w + 'px'; cv.style.height = h + 'px'; m.fit = true; place(); }
+  function shown(n) { const first = !m.got; m.got = true; msg(); if (first) hint(); stat(m.ax ? 'Live' : 'Live · watching only', true); const ds = $('.mdsp'); ds.hidden = n < 2; ds.textContent = `Screen ${m.d + 1} of ${n}`; m.n = n; }
+  // ---------- the live link: one open line, the Mac sends only what changed, taps go up without waiting ----------
+  let opened = false, tries = 0, draws = Promise.resolve(), dog = 0, again = 0;
+  const up = () => m.ws?.readyState === 1, tell = o => { if (up()) m.ws.send(JSON.stringify(o)); };
+  function link() {
+    clearTimeout(again); if (!m.on || m.http || m.ws || document.hidden) return;
+    const ws = m.ws = new WebSocket(`ws${location.protocol === 'https:' ? 's' : ''}://${location.host}/api/mac/live`); ws.binaryType = 'arraybuffer';
+    let heard = performance.now(), why = null, good = false; m.shows = [];
+    const drop = wait => { if (m.ws !== ws) return; m.ws = null; clearInterval(dog); ws.onopen = ws.onmessage = ws.onclose = null; try { ws.close(); } catch {} if (!m.on) return; if (T?.mode === 'drag') T.mode = 'lost'; m.out = []; if (!why && !document.hidden) stat('Reconnecting'); again = setTimeout(link, wait); };
+    m.drop = drop;
+    dog = setInterval(() => { const quiet = performance.now() - heard; if (quiet > (ws.readyState === 1 ? 4500 : 6000)) return drop(100); tell({ t: 'ping', c: Math.round(performance.now()) }); }, 1500);
+    ws.onopen = () => { opened = true; tries = 0; heard = performance.now(); const v = view(); m.asked = JSON.stringify([m.d, v]); tell({ t: 'view', ep: ++m.ep, d: m.d, ...v }); };
+    ws.onclose = async () => {
+      if (why === 'old') { m.ws = null; clearInterval(dog); return plain(); }
+      if (!opened && ++tries > 1) { const r = await fetch('/api/mac', { signal: AbortSignal.timeout?.(4000) }).catch(() => null); if (m.ws !== ws) return; if (r?.ok) { m.ws = null; clearInterval(dog); return plain(); } } // HQ answers but the line will not open: the older way still works
+      drop(why ? 2000 : 500);
+    };
+    ws.onmessage = e => {
+      heard = performance.now();
+      if (typeof e.data !== 'string') { const b = e.data, pics = open(b); draws = draws.then(() => paint(ws, b, pics)).catch(() => {}); return; }
+      const o = JSON.parse(e.data);
+      if (o.t === 'st') { m.ax = o.ax; m.shows = o.displays; if (good) shown(m.shows.length || 1); good = true; }
+      else if (o.t === 'end') { why = o.why; if (why === 'moved') { msg('Open on another screen', 'Tap ✕, then open it here again to take it back.'); stat('Paused'); m.ws = null; clearInterval(dog); return; } const w = WHY[why] || ['Trying again', o.error || '']; if (why !== 'old') { msg(w[0], w[1]); stat('Waiting'); } }
+    };
+  }
+  // one message: which view it belongs to, then one or more small pictures and where each goes
+  const open = b => { const d = new DataView(b), out = { ep: d.getUint32(0), n: d.getUint32(4), whole: d.getUint8(8) === 1, w: d.getUint32(10), h: d.getUint32(14), r: [18, 22, 26, 30].map(o => d.getFloat32(o)), p: [] }; let at = 34;
+    for (let i = d.getUint8(9); i > 0; i--) { const len = d.getUint32(at + 16); out.p.push({ at: [0, 4, 8, 12].map(o => d.getFloat32(at + o)), bm: out.ep === m.ep ? createImageBitmap(new Blob([new Uint8Array(b, at + 20, len)], { type: 'image/jpeg' })).catch(() => null) : null }); at += 20 + len; } return out; };
+  async function paint(ws, b, o) {
+    const l = await Promise.all(o.p.map(x => x.bm));
+    if (m.on && m.ws === ws && o.ep === m.ep && l.every(Boolean)) {
+      if (o.whole) { const s = m.shows[m.d] || m.shows[0] || { w: 16, h: 10 }; if (m.w === s.w && m.h === s.h && sr) keep(); else sr = null; shape(s.w, s.h); sv.width = o.w; sv.height = o.h; sr = o.r; sv.style.width = sr[2] * m.w + 'px'; sv.style.height = sr[3] * m.h + 'px'; place(); }
+      if (sr) { sg.imageSmoothingQuality = 'high'; o.p.forEach((x, i) => sg.drawImage(l[i], ...x.at)); if (o.whole) shown(m.shows.length || 1); }
+    }
+    l.forEach(x => x?.close?.()); if (m.ws === ws) tell({ t: 'ack', n: o.n });
+  }
+  const keep = () => g.drawImage(sv, sr[0] * cv.width, sr[1] * cv.height, sr[2] * cv.width, sr[3] * cv.height); // so moving the picture never shows a hole
+  const eyes = () => { if (document.hidden) { m.drop?.(0); } else link(); };
+  const plain = () => { if (m.http || !m.on) return; m.http = true; sr = null; sv.style.display = 'none'; pump(); rest(120).then(pump); };
+  // ---------- the older way, one request per picture: only when the live link cannot open ----------
   async function pump() {
     while (m.on) {
       if (document.hidden) { await rest(400); continue; }
-      const ep = m.ep, c = new AbortController(), v = view(), after = m.next ? Math.max(m.next, m.seq) : m.seq; m.next = after + 1; ctl.add(c);
-      const t0 = performance.now();
+      const ep = m.ep, c = new AbortController(), v = view(), after = m.next ? Math.max(m.next, m.seq) : m.seq; m.next = after + 1; ctl.add(c); const late = setTimeout(() => c.abort(new Error('late')), 14000); // a request that hangs never freezes the picture
       try {
-        const r = await fetch(`/api/mac/frame?after=${after}&d=${m.d}&r=${v.r.map(x => x.toFixed(4))}&px=${slow ? Math.min(v.px, 1100) : v.px}&q=${slow ? .38 : .52}`, { signal: c.signal, cache: 'no-store' });
+        const r = await fetch(`/api/mac/frame?after=${after}&d=${m.d}&r=${v.r.map(x => x.toFixed(4))}&px=${v.px}&q=.5`, { signal: c.signal, cache: 'no-store' });
         if (r.status === 204) { if (ep === m.ep) { m.next = 0; if (m.got) m.seq = Math.max(0, m.seq); } stat('Live', m.got); m.idle = (m.idle || 0) + 1; if (m.idle > 2) { m.seq = 0; m.idle = 0; } continue; }
         if (r.status === 403) { msg('Only on your paired phone', 'Open HQ on your iPhone to use Mac Control.'); stat('Not here'); await rest(5000); continue; }
         if (!r.ok) { const o = await r.json().catch(() => ({})), w = WHY[o.why] || ['Trying again', o.error || '']; msg(w[0], w[1]); stat('Waiting'); m.next = m.seq = 0; await rest(2000); continue; }
@@ -52,23 +92,20 @@ window.openMac = function () {
         const bm = await createImageBitmap(await r.blob());
         if (!m.on || ep !== m.ep || seq < m.seq) { bm.close?.(); continue; }
         m.idle = 0; m.seq = seq; m.next = Math.max(m.next, seq);
-        if (w !== m.w || h !== m.h) { m.w = w; m.h = h; const k = Math.min(1.5, 2600 / w); cv.width = Math.round(w * k); cv.height = Math.round(h * k); cv.style.width = w + 'px'; cv.style.height = h + 'px'; m.fit = true; place(); }
+        shape(w, h);
         g.imageSmoothingQuality = 'high'; g.drawImage(bm, rx * cv.width, ry * cv.height, rw * cv.width, rh * cv.height); bm.close?.();
-        if (!m.got) { m.got = true; msg(); hint(); } else msg();
-        stat(m.ax ? 'Live' : 'Live · watching only', true); const ds = $('.mdsp'); ds.hidden = n < 2; ds.textContent = `Screen ${m.d + 1} of ${n}`; m.n = n;
-        const took = performance.now() - t0; if (took > 1500 && took < 7000 && ++m.lag > 3) slow = 1;
+        shown(n);
       } catch (e) { if (e.name !== 'AbortError') { stat('Reconnecting'); await rest(900); } }
-      finally { ctl.delete(c); }
+      finally { clearTimeout(late); ctl.delete(c); }
     }
   }
-  m.lag = 0;
   function hint() { let h = null; try { if (localStorage.getItem('hq.machint')) { if (!m.ax) h = 'Watching only for now. To tap and type: on your Mac, System Settings, Privacy & Security, Accessibility, switch on HQ Mac Control.'; } else { h = 'Tap to click · drag to scroll · hold to right-click\nPinch to zoom · two fingers to move around\nTurn your phone sideways for a bigger picture'; localStorage.setItem('hq.machint', '1'); } } catch {} if (!h) return; const d = document.createElement('div'); d.className = 'mhint'; d.style.whiteSpace = 'pre-line'; d.textContent = h; el.appendChild(d); setTimeout(() => { d.style.opacity = 0; setTimeout(() => d.remove(), 500); }, 5000); }
   // ---------- sending taps and keys, in order ----------
   let busy = false;
-  const put = e => { const l = m.out.at(-1); if (e.k === 'scroll' && l?.k === 'scroll') { l.dx += e.dx; l.dy += e.dy; } else if (e.k === 'drag' && l?.k === 'drag') Object.assign(l, e); else m.out.push(e); flush(); };
-  async function flush() { if (busy || !m.out.length) return; busy = true; const e = m.out.splice(0, 100); try { await post('/api/mac/input', { d: m.d, e }); } catch {} busy = false; if (m.out.length) flush(); }
+  const put = e => { if (!m.http) { tell({ t: 'in', d: m.d, e: [e] }); return; } const l = m.out.at(-1); if (e.k === 'scroll' && l?.k === 'scroll') { l.dx += e.dx; l.dy += e.dy; } else if (e.k === 'drag' && l?.k === 'drag') Object.assign(l, e); else m.out.push(e); flush(); };
+  async function flush() { if (busy || !m.out.length) return; busy = true; const e = m.out.splice(0, 100); try { await post('/api/mac/input', { d: m.d, e }, 5000); } catch {} busy = false; if (m.out.length) flush(); }
   const mods = () => { const l = [...m.mod]; m.mod.clear(); for (const x of l) $(`[data-m=${x}]`).classList.remove('on'); return l; };
-  const at = (cx, cy) => ({ x: (cx - m.x) / (m.w * m.s), y: (cy - m.y) / (m.h * m.s) }), inside = p => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
+  const at = (cx, cy) => { const b = el.getBoundingClientRect(); return { x: (cx - b.left - m.x) / (m.w * m.s), y: (cy - b.top - m.y) / (m.h * m.s) }; }, inside = p => p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1;
   const ring = (x, y) => { const d = document.createElement('div'); d.className = 'mring'; d.style.left = x + 'px'; d.style.top = y + 'px'; el.appendChild(d); setTimeout(() => d.remove(), 380); };
   // ---------- fingers ----------
   let T = null, lastTap = { t: 0, x: 0, y: 0, n: 0 }, glide = 0;
@@ -106,15 +143,15 @@ window.openMac = function () {
   stage.addEventListener('touchend', end, { passive: false }); stage.addEventListener('touchcancel', end, { passive: false });
   el.addEventListener('touchmove', e => { if (!e.target.closest('.mshl')) e.preventDefault(); }, { passive: false }); // no pull-to-refresh in here
   // ---------- keyboard: whatever changes in a hidden box becomes typing on the Mac (dictation and autocorrect too) ----------
-  const k = $('.mk'), PAD = '··········'; let was = PAD; k.value = PAD;
+  const k = $('.mk'), PAD = '· '.repeat(60); let was = PAD; k.value = PAD;
   const key = (c, mm) => put({ k: 'key', c, m: mm || mods() });
   k.addEventListener('input', () => {
     const now = k.value; let i = 0; while (i < was.length && i < now.length && was[i] === now[i]) i++;
-    for (let n = was.length - i; n > 0; n--) key('delete', []);
-    const add = now.slice(i);
+    const cut = was.length - i; for (let n = cut; n > 0; n--) key('delete', cut === 1 && now.length === i ? mods() : []);
+    const add = now.slice(i).replace(/[“”]/g, '"').replace(/[‘’]/g, "'").replace(/—/g, '--').replace(/…/g, '...'); // the phone's curly quotes and long dashes break commands
     if (add && m.mod.size && add.length === 1) key(add);
     else add.split('\n').forEach((s, n) => { if (n) key('return', []); if (s) put({ k: 'text', s }); });
-    was = now; if (now.length < 4 || now.length > 400 || now.includes('\n')) { k.value = was = PAD; }
+    was = now; if (now.length < 12 || now.length > 600 || now.includes('\n')) { k.value = was = PAD; k.setSelectionRange(PAD.length, PAD.length); }
   });
   k.addEventListener('focus', () => { $('[data-m=kb]').classList.add('on'); el.classList.add('kbup'); m.kb = true; k.value = was = PAD; }); k.addEventListener('blur', () => { $('[data-m=kb]').classList.remove('on'); el.classList.remove('kbup'); m.kb = false; setTimeout(sit, 60); });
   const sit = () => { if (!m.on) return; const v = window.visualViewport, up = v ? Math.max(0, innerHeight - v.height - v.offsetTop) : 0; $('.mbar').style.bottom = up > 30 ? up + 6 + 'px' : ''; if (scrollY) scrollTo(0, 0); place(true); };
@@ -148,10 +185,11 @@ window.openMac = function () {
     inp.oninput = draw; inp.onkeydown = e => { if (e.key === 'Enter') box.querySelector('.mshg button')?.click(); }; draw();
     try { const r = await fetch('/api/mac/apps'); if (!r.ok) throw 0; APPS = await r.json(); draw(); } catch { if (!APPS) box.innerHTML = '<p>Could not reach your Mac</p>'; }
   }
-  $('.mdsp').onclick = () => { m.d = (m.d + 1) % (m.n || 1); m.seq = m.next = 0; m.w = 0; look(); };
-  $('.mx2').onclick = () => { m.on = false; M = null; k.blur(); turn(false); for (const c of ctl) c.abort(); removeEventListener('resize', sit); visualViewport?.removeEventListener('resize', sit); visualViewport?.removeEventListener('scroll', sit); el.remove(); };
+  $('.mdsp').onclick = () => { m.d = (m.d + 1) % (m.n || 1); m.seq = m.next = 0; m.w = 0; m.fit = true; sr = null; look(); };
+  document.addEventListener('visibilitychange', eyes);
+  $('.mx2').onclick = () => { m.on = false; M = null; clearTimeout(lt); clearTimeout(again); document.removeEventListener('visibilitychange', eyes); m.drop?.(0); k.blur(); turn(false); for (const c of ctl) c.abort(); removeEventListener('resize', sit); visualViewport?.removeEventListener('resize', sit); visualViewport?.removeEventListener('scroll', sit); el.remove(); };
   window._macT = { m, at, view, place }; // for tests
-  turn(true); pump(); rest(120).then(pump);
+  turn(true); stat('Connecting'); link();
 };
 // ---------- the switch, in Settings > Phone & voice on the Mac ----------
 window.macCard = async function (box) {

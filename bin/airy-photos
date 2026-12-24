@@ -1,0 +1,4 @@
+#!/bin/zsh
+# Rebuilds the Airy look's photo list from the pictures in web/skins/photos (jpg, jpeg, png, webp). Run after adding or removing photos.
+cd "${0:A:h}/../web/skins/photos" || exit 1
+python3 -c 'import json,os; l=sorted(f for f in os.listdir(".") if f.lower().endswith((".jpg",".jpeg",".png",".webp"))); json.dump(l,open("list.json","w")); print(len(l),"photos:",", ".join(l))'

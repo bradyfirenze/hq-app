@@ -85,25 +85,31 @@
       const body = kids().filter(x => !x.matches('.rcard, .rmore')), len = body.reduce((n, x) => n + x.textContent.length, 0);
       if (len < 620) return;
       const ask = body.findIndex(x => /report back:/i.test(x.textContent)), steps = ask >= 0; let kept = 0; const hide = [];
+      // the thing it made: a part under its own bold title or heading, and a copy box, always show (the owner 12-16: two drafts titled in bold, the second was tucked away and he saw one)
+      const titled = x => /^H\d$/.test(x.tagName) || (x.tagName === 'P' && x.firstChild?.nodeName === 'STRONG'), made = body.map((x, i) => titled(x) || x.tagName === 'PRE' || (i > 0 && titled(body[i - 1]) && body[i - 1].textContent.length < 80));
       body.forEach((x, i) => {
-        const keep = i === 0 || (kept < 200 && kept + x.textContent.length < 420) || (steps && (i >= ask || x.tagName === 'OL')) || x.matches('.prog, .tline, .card') || (i === body.length - 1 && /\?\s*$/.test(x.textContent.trim()));
+        const keep = i === 0 || made[i] || (kept < 200 && kept + x.textContent.length < 420) || (steps && (i >= ask || x.tagName === 'OL')) || x.matches('.prog, .tline, .card') || (i === body.length - 1 && /\?\s*$/.test(x.textContent.trim()));
         if (keep) kept += x.textContent.length; else hide.push(x);
       });
       if (hide.reduce((n, x) => n + x.textContent.length, 0) > 160) fold(key + ':more', 'Show the rest', hide, 'rmore');
     },
     // a newer note with the same name replaces the older ones: fold those and say so
-    latest(log) {
-      const seen = new Set(), all = [...log.querySelectorAll('.mcard.mdoc')].reverse();
-      for (const c of all) {
+    latest(log) { // older ones stay in the chat folded to a button like Show the rest, so the earlier steps can be read again (the owner 12-23, DAYJOB)
+      const seen = new Set(), all = [...log.querySelectorAll('.mcard.mdoc')], cnt = {};
+      all.forEach(c => { const k = c.dataset.title; cnt[k] = (cnt[k] || 0) + 1; c._nth = cnt[k]; });
+      for (const c of all.reverse()) {
         const k = c.dataset.title; if (!seen.has(k)) { seen.add(k); continue; }
         if (c.classList.contains('old')) continue;
-        c.classList.add('old'); const n = document.createElement('div'); n.className = 'mold'; n.textContent = 'Replaced by a newer one below. Tap to see it.'; c.prepend(n);
-        c.onclick = e => { if (e.target.closest('.mcopy')) return; c.classList.toggle('show'); };
+        const key = 'old:' + k + ':' + c._nth, lab = () => { n.textContent = c.classList.contains('show') ? 'Hide this earlier one' : `${c.querySelector('.mh b')?.textContent || 'Earlier note'} · earlier, ${c._nth} of ${cnt[k]}`; };
+        c.classList.add('old'); if (open.has(key)) c.classList.add('show');
+        const n = document.createElement('button'); n.className = 'mold'; lab(); c.prepend(n);
+        n.onclick = e => { e.stopPropagation(); c.classList.toggle('show') ? open.add(key) : open.delete(key); lab(); };
       }
     },
+    settle(log) { for (const d of log.querySelectorAll('.longb')) if (d._more && !d._more.isConnected) d.after(d._more); }, // Show more goes in before the chat scrolls: added after, it left the chat 75px short of the bottom on every redraw (the owner 12-16)
     bubble(d, key) { // the owner's own long message
       if (d.textContent.length < 300) return; d.classList.add('longb'); if (open.has(key + ':b')) d.classList.add('full');
-      const m = document.createElement('button'); m.className = 'bmore'; const lab = () => { m.textContent = d.classList.contains('full') ? 'Show less ⌃' : 'Show more ⌄'; }; lab(); queueMicrotask(() => d.parentElement && d.after(m));
+      const m = document.createElement('button'); m.className = 'bmore'; const lab = () => { m.textContent = d.classList.contains('full') ? 'Show less ⌃' : 'Show more ⌄'; }; lab(); d._more = m; queueMicrotask(() => d.parentElement && !m.isConnected && d.after(m));
       const flip = () => { d.classList.toggle('full') ? open.add(key + ':b') : open.delete(key + ':b'); lab(); };
       d.onclick = () => { if (String(getSelection())) return; flip(); }; m.onclick = flip;
     },

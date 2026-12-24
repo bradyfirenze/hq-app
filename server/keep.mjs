@@ -101,5 +101,18 @@ export function leftovers() {
   }
   return out;
 }
+// questions a chat is still paused on: asked in the part HQ already read, with no answer, cancel or result since
+export function openAsks(m) {
+  const open = new Map(); let text = '';
+  try { const fd = fs.openSync(F(m.id).out, 'r'); try { const b = Buffer.alloc(Math.min(m.out || 0, fs.fstatSync(fd).size)); fs.readSync(fd, b, 0, b.length, 0); text = b.toString('utf8'); } finally { fs.closeSync(fd); } } catch { return []; }
+  for (const l of text.split('\n')) {
+    if (!/control_request|control_cancel_request|tool_result/.test(l)) continue;
+    let d; try { d = JSON.parse(l); } catch { continue; }
+    if (d.type === 'control_request' && d.request?.subtype === 'can_use_tool') open.set(d.request_id, d.request);
+    else if (d.type === 'control_cancel_request') open.delete(d.request_id);
+    else if (d.type === 'user' && Array.isArray(d.message?.content)) for (const c of d.message.content) if (c.type === 'tool_result') for (const [k, q] of open) if (q.tool_use_id === c.tool_use_id) open.delete(k);
+  }
+  return [...open].filter(([k]) => m.said ? !m.said.includes(k) : m.status === 'waiting').map(([requestId, q]) => ({ requestId, ...q }));
+}
 export const attach = m => new Kept(m.id, m.pid, null, { out: m.out, err: m.err });
 export function clear(m) { if (m.alive) try { process.kill(-m.pid, 'SIGTERM'); } catch { try { process.kill(m.pid, 'SIGTERM'); } catch {} } for (const f of Object.values(F(m.id))) rm(f); }
